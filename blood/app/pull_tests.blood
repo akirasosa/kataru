@@ -1,0 +1,33 @@
+namespace app.tests
+
+/// What each place of a finger does to a list, where `true` is a list at its top, and how far down the sign was last.
+priv fn pulling(places: Vec<(app.Touch, i64, bool)>) -> (Vec<app.Pulled>, i64) {
+    let pull = app.Pull {}
+    let all: Vec<app.Pulled> = []
+    let far = 0i64
+    for (touch, at, is_ready) in places {
+        let (next, what) = app.pulled(pull, app.Finger { touch, at, ms: 0 }, is_ready, 8, 60)
+        pull = next
+        all.push(what)
+        if pull.is_held {
+            far = pull.by
+        }
+    }
+    (move all, far)
+}
+
+test "a list pulled far enough at its top is read again" {
+    assert pulling([(.Move, 100, true), (.Move, 110, true), (.Move, 230, true), (.Up, 230, true)]) == ([.Not, .Along, .Along, .Enough], 60)
+    assert pulling([(.Move, 100, true), (.Move, 110, true), (.Move, 226, true), (.Up, 226, true)]) == ([.Not, .Along, .Along, .Back], 59)
+    assert pulling([(.Move, 100, true), (.Move, 110, true), (.Move, 400, true), (.Lost, 400, true)]) == ([.Not, .Along, .Along, .Back], 90)
+}
+
+test "the way that brings the list to its top is no pull yet" {
+    assert pulling([(.Move, 100, false), (.Move, 300, false), (.Move, 305, true), (.Move, 320, true)]).0 == [.Not, .Not, .Not, .Along]
+    assert pulling([(.Move, 100, false), (.Move, 300, false), (.Up, 300, true)]).0 == [.Not, .Not, .Not]
+}
+
+test "a finger that goes up moves the list, and one that goes back up lets the sign go" {
+    assert pulling([(.Move, 100, true), (.Move, 60, true), (.Move, 66, true), (.Move, 70, true)]).0 == [.Not, .Not, .Not, .Along]
+    assert pulling([(.Move, 100, true), (.Move, 110, true), (.Move, 300, true), (.Move, 90, true), (.Up, 90, true)]) == ([.Not, .Along, .Along, .Along, .Back], 0)
+}

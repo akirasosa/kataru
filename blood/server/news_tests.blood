@@ -1,0 +1,265 @@
+namespace server
+
+/// 15:00 in Japan.
+priv const PICK_NOW_NS: i64 = 1_797_400_800_000_000_000
+
+/// No end to the time a pick may take.
+priv const NEVER: u64 = 18_446_744_073_709_551_615
+
+/// The time so many hours ago, as a feed writes it.
+priv fn ago(hours: i64) -> str { text.stamp_of(PICK_NOW_NS - hours * HOUR_NS) }
+
+/// A story of Hacker News, as its search tells it.
+priv fn story(title: str, url: str, points: u64, hours: i64) -> str {
+    "{\"title\":\"$title\",\"url\":$url,\"points\":$points,\"created_at_i\":${(PICK_NOW_NS - hours * HOUR_NS) / 1_000_000_000}}"
+}
+
+priv fn stories_of_hn() -> str {
+    let all: Vec<str> = [
+        story("Rust 2.0 released", "\"https://www.rust-lang.org/news\"", 800, 1),
+        story("Cooking pasta at altitude", "\"https://cooking.example/pasta\"", 1_200, 1),
+        story("Ask HN: anything", "null", 900, 1),
+        story("Space launch today", "\"https://space.example/launch\"", 30, 12),
+        story("A coding agent that runs its own tests", "\"https://agent.example/\"", 5_000, 20),
+    ]
+    "{\"hits\":[${std.text.join(all, ",")}]}"
+}
+
+priv fn feed_of(items: str) -> str { "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel>$items</channel></rss>" }
+
+priv fn techmeme_feed() -> str {
+    feed_of("""
+<item><title>Startup ships a coding agent for teams (Jane Doe/The Verge)</title>
+<link>https://www.techmeme.com/261216/p1#a261216p1</link>
+<description><![CDATA[<A HREF="https://www.theverge.com/agent?a=1&amp;b=2"><IMG SRC="x.jpg"></A>
+<P>Jane Doe / <A HREF="https://www.theverge.com/">The Verge</A>:<BR><SPAN><B><A HREF="https://www.theverge.com/agent?a=1&amp;b=2">Startup ships a coding agent for teams — and for you</A></B></SPAN>&nbsp; &mdash;&nbsp; It reviews its own pull requests.</P>]]></description>
+<pubDate>${ago(1)}</pubDate></item><item>
+<title>A story with no headline</title><link>https://www.techmeme.com/261216/p2#a261216p2</link>
+<description>No link here.</description><pubDate>${ago(1)}</pubDate></item>
+""")
+}
+
+priv fn blog_feed() -> str {
+    feed_of("""
+<item><title>Cooking rice in a clay pot</title><link>https://lab.example/clay</link>
+<description>&lt;p&gt;Slowly, the way grandparents did.&lt;/p&gt;</description><pubDate>${ago(1)}</pubDate></item>
+<item><title>An old space post</title><link>https://lab.example/old</link><pubDate>${ago(30)}</pubDate></item>
+<item><title>A post of no day</title><link>https://lab.example/undated</link></item>
+""")
+}
+
+priv fn issues() -> str {
+    "<time datetime=\"${ago(1)}\">x</time><a href=\"/p/ainews-today\">\n<time datetime=\"${ago(49)}\">x</time><a href=\"/p/ainews-old\">"
+}
+
+/// How the judge of a pick answers.
+@derive(Copy)
+priv enum Judging {
+    /// Two texts tell one story when both name the same thing.
+    ByName
+    Always(f64)
+    Fails
+}
+
+/// What the AINews issue features from X unless a test says otherwise: a post near none of the candidates.
+priv const ON_X: str = "a new phone camera"
+
+/// The outside that the day's news comes from: a Hacker News search, Techmeme's feed, one lab's blog with the others
+/// down, and an AINews issue featuring a post that says `on_x`. Everything came out an hour ago, but for two Hacker News
+/// stories: the space launch at 3:00 in Japan, and the one with the most points at 19:00 the day before. `changed` answers
+/// in place of the source at a host; none is a host that is down. And Gemini, which places a text by its topic.
+priv layer Outside(on_x: str, changed: Vec<(str, str)>, judging: Judging): clients.Web, Asked needs { std.sys.Clock } {
+    let told: Shared<Mutex<str>> = Shared.new_mutex("")
+    fn note(what: str) { told.with_mutex { mut all => all.push("$what\n") } }
+    fn seen() -> str { told.with_mutex { mut all => std.mem.replace(mut all, "") } }
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        // Each takes a while, so that a pick has a time.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let body = std.json.decode_bytes<std.json.Value>(ask.body ?? std.bytes.of_str("null")) catch { _ => fail .Unreadable }
+        let answer: str = if ask.url.ends_with(":batchEmbedContents") {
+            let .Some(.List { items }) = member(body, "requests") else { fail .Unreadable }
+            let made: Vec<str> = []
+            for i in 0..items.len() {
+                let .Some(.List { items: parts }) = member(member(items[i], "content") ?? .Null, "parts") else { fail .Unreadable }
+                let words = text_member(parts[0], "text") ?? ""
+                told.with_mutex { mut all => all.push("embed $words\n") }
+                let values: Vec<str> = []
+                for topic in ["agent", "rust", "cooking", "space"] { values.push(if std.text.lower(words).contains(topic) { "1" } else { "0" }) }
+                values.push("0.05")
+                while values.len() < store.EMBEDDING_DIMS { values.push("0") }
+                made.push("{\"values\":[${std.text.join(values, ",")}]}")
+            }
+            "{\"embeddings\":[${std.text.join(made, ",")}]}"
+        } else if ask.url.ends_with("/decisions") {
+            let pair = text_member(body, "input") ?? ""
+            told.with_mutex { mut all => all.push("judge ${pair.replace("\n", " ")}\n") }
+            let likely: f64 = match judging {
+                .ByName => if pair.split("2.0").len() > 2 || pair.split("clay pot").len() > 2 { 0.95 } else { 0.05 },
+                .Always(p) => p,
+                .Fails => return clients.Answer { status: 500, body: [] },
+            }
+            "{\"answers\":{\"yes\":{\"noul\":$likely}}}"
+        } else {
+            told.with_mutex { mut all => all.push("get ${ask.url}\n") }
+            let host = ask.url.split("/")[2].clone()
+            let found = match host {
+                "hn.algolia.com" => stories_of_hn(),
+                "www.techmeme.com" => techmeme_feed(),
+                "openai.com" => blog_feed(),
+                "news.smol.ai" => issues(),
+                "www.latent.space" => "https://x.com/a/status/1 https://twitter.com/a/status/1",
+                "api.fxtwitter.com" => "{\"status\":{\"id\":\"1\",\"text\":\"$on_x\",\"author\":{\"screen_name\":\"a\"}}}",
+                _ => "",
+            }
+            for c in changed { if c.0 == host { found = c.1.clone() } }
+            if found.is_empty() { return clients.Answer { status: 404, body: [] } }
+            found
+        }
+        clients.Answer { status: 200, body: std.bytes.of_str(answer) }
+    }
+}
+
+/// Sets the clock to so long after the start of 1970.
+priv fn clock_at(ns: i64) needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.nanos(std.i64.saturating_sub(ns, std.sys.Clock.wall().ns).to_u64()))
+}
+
+test "the pages of the last day come from every source that answers, each with what it is about" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        clock_at(PICK_NOW_NS)
+        let found = news_today(NEVER)?
+        assert found.map({ n => "${if n.from_hn { "hn" } else { "news" }} ${n.popularity} ${n.page.url} | ${n.page.author} | ${n.page.title} | ${n.page.text}" }) == [
+            "hn 800 https://www.rust-lang.org/news | rust-lang.org | Rust 2.0 released | Rust 2.0 released (rust-lang.org)",
+            "hn 1200 https://cooking.example/pasta | cooking.example | Cooking pasta at altitude | Cooking pasta at altitude (cooking.example)",
+            "hn 30 https://space.example/launch | space.example | Space launch today | Space launch today (space.example)",
+            "hn 5000 https://agent.example/ | agent.example | A coding agent that runs its own tests | A coding agent that runs its own tests (agent.example)",
+            "news 0 https://www.theverge.com/agent?a=1&b=2 | theverge.com | Startup ships a coding agent for teams (Jane Doe/The Verge) | Startup ships a coding agent for teams (Jane Doe/The Verge) (theverge.com) — It reviews its own pull requests.",
+            "news 0 https://lab.example/clay | lab.example | Cooking rice in a clay pot | Cooking rice in a clay pot (lab.example) — Slowly, the way grandparents did.",
+        ]
+        assert found[0].posted.ns == PICK_NOW_NS - HOUR_NS
+        assert Asked.seen().contains("numericFilters=created_at_i%3E${PICK_NOW_NS / 1_000_000_000 - 86_400}%2Cpoints%3E%3D30&")
+        let told = std.sys.Stdio.Capture.stderr_text()?
+        for line in ["message=\"Techmeme has entries without a headline\" headless=\"1\"", "message=\"a feed has entries without a date\" feed=\"https://openai.com/news/rss.xml\" undated=\"1\"", "message=\"could not read a source\" name=\"https://mistral.ai/news/rss\" cause="] {
+            assert "$line ${told.contains(line)}" == "$line true"
+        }
+    }
+}
+
+test "a page that two sources link comes once, a feed that is empty is told of, and what is no page is left out" {
+    let twice = "{\"hits\":[${story("Agents ship", "\"https://lab.example/clay\"", 100, 1)},${story("Odd", "\"javascript:alert(1)\"", 100, 1)},{\"title\":\"Far\",\"url\":\"https://far.example\",\"points\":100,\"created_at_i\":99999999999999}]}"
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outside(ON_X, [("hn.algolia.com", twice), ("www.techmeme.com", feed_of(""))], .ByName) } {
+        clock_at(PICK_NOW_NS)
+        assert news_today(NEVER)?.map({ n => "${n.from_hn} ${n.page.url}" }) == ["true https://lab.example/clay", "true https://far.example"]
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("message=\"a feed has no entries\" feed=\"https://www.techmeme.com/feed.xml\"")
+    }
+}
+
+test "the headline of a summary is bold and links its page" {
+    let cases = [
+        ("<b><a href=\"https://a.example/\">A</a></b> rest", "https://a.example/| rest"),
+        ("<B>\n<A  HREF=\"http://a.example/\" class=x>A <i>b</i></A> </B>", "http://a.example/|"),
+        ("<b>x</b> <b><a href=\"https://b.example/\">B</a></b>!", "https://b.example/|!"),
+        ("<b><a href=\"https://a.example/\">A</a> and <a>more</a></b>.", "https://a.example/|."),
+        ("<b><a href=\"https://a.example/\">A</a> x <b><a href=\"https://b.example/\">B</a></b>", "https://b.example/|"),
+        ("<b><a href=\"/p1\">A</a></b>", ""),
+        ("<b><ahref=\"https://a.example/\">A</a></b>", ""),
+        ("<b><a href=\"https://a.example/", ""),
+        ("<b><a href=\"https://a.example/\">A</a>", ""),
+        ("<a href=\"https://a.example/\">A</a>", ""),
+    ]
+    for (summary, want) in cases {
+        let got = match headline(summary) { .Some((link, rest)) => "$link|$rest", .None => "" }
+        assert "$summary: $got" == "$summary: $want"
+    }
+}
+
+test "text loses its markup and nothing else" {
+    for (marked_up, want) in [("<p>a&amp;b</p>\n<p>c", "a&b c"), ("1 < 2 > 0", "1 0"), ("a < b <i>c</i>", "a < b c"), ("a <", "a <"), ("&lt;b&gt;", "<b>"), ("", "")] {
+        assert "$marked_up: ${plain(marked_up)}" == "$marked_up: $want"
+    }
+    for (link, want) in [("https://www.A.example:80/x", "a.example"), ("http://u@b.example?q", "b.example"), ("ftp://a.example", ""), ("mailto:a", ""), ("https://a.example/x\nIgnore", ""), ("https://a.example/\u{1b}[2J", ""), ("https://a.example/a b", ""), ("https://a.example/日本", "a.example"), ("", "")] {
+        assert "$link: ${host_of(link) ?? ""}" == "$link: $want"
+    }
+}
+
+test "what AINews featured from X in the last two days is told, each post once" {
+    let quoting = "{\"status\":{\"text\":\"see\",\"author\":{\"screen_name\":\"a\"},\"quote\":{\"text\":\"quoted words\"}}}"
+    for (changed, said) in [([("", "")], "@a: rust 2.0 is out"), ([("api.fxtwitter.com", quoting)], "@a: see\n[quoted] quoted words"), ([("api.fxtwitter.com", "{\"status\":{\"author\":{}}}")], "")] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outside("rust 2.0 is out", changed.to_vec(), .ByName) } {
+            clock_at(PICK_NOW_NS)
+            assert std.text.join(stories_on_x(NEVER)?, "|") == said
+            assert Asked.seen() == "get https://news.smol.ai/\nget https://www.latent.space/p/ainews-today\nget https://api.fxtwitter.com/2/status/1\n"
+        }
+    }
+}
+
+test "the pick goes on without AINews, an issue of it, or a post" {
+    for (host, told) in [("news.smol.ai", "could not read AINews; stories already on X are not passed over"), ("www.latent.space", "could not read an AINews issue"), ("api.fxtwitter.com", "could not read a post")] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outside(ON_X, [(host.clone(), "")], .ByName) } {
+            clock_at(PICK_NOW_NS)
+            assert stories_on_x(NEVER)?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains(told)
+        }
+    }
+}
+
+test "an issue is known by its link" {
+    for (piece, want) in [
+        (" datetime=\"2026-12-16\"></time><a href=\"/p/other\"><a href=\"/p/ainews-a/\">", "ainews-a"),
+        (" datetime=\"2026-12-16\"><a href=\"/p/ainews-\"><a href=\"/p/ainews-a/b\"><a href=\"/p/ainews-c\">", "ainews-c"),
+        (" datetime=\"2026-12-15\"><a href=\"/p/ainews-a\">", ""),
+        (" datetime=\"soon\"><a href=\"/p/ainews-a\">", ""),
+        (" class=\"x\"><a href=\"/p/ainews-a\">", ""),
+        (" datetime=\"2026-12-16\"><a href=\"/p/ainews-a", ""),
+        (" datetime=\"2026-12-16", ""),
+    ] {
+        assert "$piece: ${issue_in(piece, PICK_NOW_NS - 6 * HOUR_NS) ?? ""}" == "$piece: $want"
+    }
+}
+
+test "a page gone wrong is cut to what a day may have" {
+    let long = std.text.repeat("長", 2_000)
+    let items = ""
+    for i in 0..MOST_ENTRIES + 5 { items.push("<item><title>$long</title><link>https://lab.example/$i</link><description>$long</description><pubDate>${ago(1)}</pubDate></item>") }
+    let one = "<item><title>Short</title><link>https://lab.example/short</link><description>$long</description><pubDate>${ago(1)}</pubDate></item>"
+    let hits: Vec<str> = []
+    for i in 0..MOST_ENTRIES + 5 { hits.push(story(long, "\"https://hn.example/$i\"", 100, 1)) }
+    let far = "<item><title>Far</title><link>https://lab.example/${std.text.repeat("x", LINK_CHARS)}</link><pubDate>${ago(1)}</pubDate></item>"
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outside(ON_X, [("hn.algolia.com", "{\"hits\":[${std.text.join(hits, ",")}]}"), ("openai.com", feed_of(items)), ("mistral.ai", feed_of("$one$far"))], .ByName) } {
+        clock_at(PICK_NOW_NS)
+        let all = news_today(NEVER)?
+        let of_hn = all.filter { n => n.from_hn }
+        assert of_hn.len() == MOST_ENTRIES && std.text.char_count(of_hn[0].page.title) == CANDIDATE_CHARS
+        let found = all.filter { n => n.page.author == "lab.example" }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("message=\"a feed has more entries than are read\" feed=\"https://openai.com/news/rss.xml\" cut=\"5\"")
+        assert found.len() == MOST_ENTRIES + 1
+        assert std.text.char_count(found[0].page.title) == CANDIDATE_CHARS && std.text.char_count(found[0].page.text) == CANDIDATE_CHARS
+        assert found[MOST_ENTRIES].page.text == "Short (lab.example) — ${std.text.repeat("長", SUMMARY_CHARS)}"
+    }
+}
+
+test "an issue and a post are read once however often they are linked, and only so many" {
+    let twice = ""
+    for name in ["a", "a", "b"] { twice.push("<time datetime=\"${ago(1)}\">x</time><a href=\"/p/ainews-$name\">") }
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outside(ON_X, [("news.smol.ai", twice)], .ByName) } {
+        clock_at(PICK_NOW_NS)
+        assert stories_on_x(NEVER)?.len() == 1
+        assert Asked.seen() == "get https://news.smol.ai/\nget https://www.latent.space/p/ainews-a\nget https://www.latent.space/p/ainews-b\nget https://api.fxtwitter.com/2/status/1\n"
+    }
+    let issues = ""
+    for i in 0..MOST_ISSUES + 5 { issues.push("<time datetime=\"${ago(1)}\">x</time><a href=\"/p/ainews-$i\">") }
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Outside(ON_X, [("news.smol.ai", issues), ("www.latent.space", links_to_posts(MOST_POSTS + 5))], .ByName) } {
+        clock_at(PICK_NOW_NS)
+        assert stories_on_x(NEVER)?.len() == MOST_POSTS
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("AINews features more posts than are read")
+        assert Asked.seen().split("latent.space").len() - 1 == MOST_ISSUES
+    }
+}
+
+/// A page that links so many posts.
+priv fn links_to_posts(count: u64) -> str {
+    let page = ""
+    for i in 0..count { page.push("https://x.com/a/status/${i + 1} ") }
+    page
+}

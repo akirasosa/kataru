@@ -1,0 +1,7 @@
+/// Writes the Java classes of `android`. A program of its own, since it runs on the machine that builds the app.
+Package {
+    name: "android.classes"
+    entry: "android.classes.main"
+    caps: [.Env, .Fs]
+    deps: [Dep { name: "dex" }]
+}

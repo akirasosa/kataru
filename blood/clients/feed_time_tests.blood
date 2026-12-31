@@ -1,0 +1,18 @@
+namespace clients
+
+test "the times feeds write are read" {
+    let want = std.time.parse_rfc3339("2026-12-26T05:44:39Z")?
+    for written in ["Sat, 26 Dec 2026 05:44:39 +0000", "26 Dec 2026 05:44:39 GMT", "Sat, 26 December 2026 14:44:39 +0900", "Sat, 26 Dec 2026 00:44:39 EST", "Sat, 26 Dec 2026 05:44:39", "2026-12-26T14:44:39+09:00", "Fri, 25 Dec 2026 21:44:39 -08:00", "Sat, 26 Dec 26 05:44:39 gmt", "Sat,26 Dec 2026 14:44:39 GMT+0900", "Dec 26, 2026 05:44:39", "2026-12-26T05:44:39", "2026-12-26 05:44:39.25", "2026-12-26T14:44:39+0900", "2026-12-25T21:44:39-08:00"] {
+        assert "$written ${feed_time(written)}" == "$written ${Option.Some(want)}"
+    }
+    for written in ["2026-12-26", "Sat, 26 Dec 2026", "2026-12-26T00:00Z", "26 Dec 2026 00:00"] {
+        assert "$written ${feed_time(written) == .Some(std.time.parse_rfc3339("2026-12-26T00:00:00Z")?)}" == "$written true"
+    }
+    assert feed_time("Sun, 26 Dec 99 00:00 GMT") == .Some(std.time.parse_rfc3339("1999-12-26T00:00:00Z")?)
+}
+
+test "what is no time is none" {
+    for written in ["", "yesterday", "Sat, 31 Feb 2026 05:44:39 GMT", "Sat, 26 Foo 2026 05:44:39 GMT", "Sat, 26 Dec 2026 25:44:39 GMT", "Sat, 26 Dec 99999999999999999999 05:44:39 GMT", "Sat, 26 Dec 2026 5 GMT", "Sat, 26 Dec 2026 05:44:39 +9999", "あいう あいう あいう あいう", "2026-99-99", "2026-12-", "2026-12-26x", "12 2026", "2026-12-26${std.text.repeat(" ", 100)}", "Dec", "Fri, 11 Apr 2262 23:59:59 GMT", "10 Apr 2262 23:59:59 -2359", "2262-04-11T23:47:16Z", "26 Dec 2026 05:44:39 +あa", "26 aあ 2026 05:44:39 GMT", "あいうa", "26 an 2026 05:44 GMT", "26 cde 2026 05:44 GMT"] {
+        assert "$written ${feed_time(written) is .None}" == "$written true"
+    }
+}

@@ -1,0 +1,307 @@
+/// Android as Blood sees it: Java hands every native method an `env`, the address of a table of functions, and
+/// almost every call into Android goes through that table (the log is a C function of its own). The table:
+/// https://docs.oracle.com/en/java/javase/21/docs/specs/jni/functions.html
+///
+/// A call that throws answers 0, "" or false, and the error is in the phone's log. So does a call made on null, with
+/// nothing in the log, so a chain of calls needs one check at its end. Objects are plain numbers here: one lives until
+/// the native method that got it returns.
+namespace jni
+
+pub extern service Vm {
+    @indirect fn w0(f: u64, env: u64) -> u64;
+    @indirect fn w1(f: u64, env: u64, a: u64) -> u64;
+    @indirect fn find(f: u64, env: u64, name: std.ffi.CStr) -> u64;
+    @indirect fn text(f: u64, env: u64, s: std.ffi.CStr) -> u64;
+    @indirect fn member(f: u64, env: u64, class: u64, name: std.ffi.CStr, sig: std.ffi.CStr) -> u64;
+    @indirect fn call(f: u64, env: u64, on: u64, method: u64, @ptr args: [u64]) -> u64;
+    @indirect fn call_float(f: u64, env: u64, on: u64, method: u64, @ptr args: [u64]) -> f32;
+    @indirect fn above(f: u64, env: u64, on: u64, class: u64, method: u64, @ptr args: [u64]) -> u64;
+    @indirect fn put_bytes(f: u64, env: u64, array: u64, from: i32, count: i32, @ptr v: [u8]);
+    @indirect fn get_bytes(f: u64, env: u64, array: u64, from: i32, count: i32, @ptr mut v: [u8]);
+    @indirect fn get_field(f: u64, env: u64, on: u64, field: u64) -> u64;
+    @indirect fn put_field(f: u64, env: u64, on: u64, field: u64, v: u64);
+    fn log(level: i32, tag: std.ffi.CStr, @ptr text: [u8]) -> i32 = "__android_log_write";
+}
+
+/// One call from Java, good only on the thread that Java made it on and until it returns.
+@derive(Copy)
+pub struct Jni {
+    pub env: u64
+}
+
+/// A method, a constructor or a field, in Java's own notation: `"(I)V"` takes an int and gives nothing.
+@derive(Copy)
+pub struct Method {
+    pub class: std.ffi.CStr
+    pub name: std.ffi.CStr
+    pub sig: std.ffi.CStr
+}
+
+pub fn method(class: std.ffi.CStr, name: std.ffi.CStr, sig: std.ffi.CStr) -> Method {
+    Method { class, name, sig }
+}
+
+// Where each function stands in the table. Those that take their arguments as an array are used throughout.
+priv const FIND_CLASS: u64 = 6
+priv const THROW: u64 = 13
+priv const EXCEPTION_DESCRIBE: u64 = 16
+priv const EXCEPTION_CLEAR: u64 = 17
+priv const NEW_OBJECT: u64 = 30
+priv const GET_METHOD: u64 = 33
+priv const CALL_OBJECT: u64 = 36
+priv const CALL_BOOLEAN: u64 = 39
+priv const CALL_INT: u64 = 51
+priv const CALL_LONG: u64 = 54
+priv const CALL_FLOAT: u64 = 57
+priv const CALL_VOID: u64 = 63
+priv const CALL_ABOVE_VOID: u64 = 93
+priv const GET_FIELD_ID: u64 = 94
+priv const GET_OBJECT_FIELD: u64 = 95
+priv const PUT_OBJECT_FIELD: u64 = 104
+priv const GET_STATIC_FIELD_ID: u64 = 144
+priv const GET_STATIC_OBJECT: u64 = 145
+priv const PUT_STATIC_OBJECT: u64 = 154
+priv const GET_STATIC_METHOD: u64 = 113
+priv const CALL_STATIC_OBJECT: u64 = 116
+priv const CALL_STATIC_VOID: u64 = 143
+priv const NEW_STRING_UTF: u64 = 167
+priv const GET_ARRAY_LENGTH: u64 = 171
+priv const NEW_BYTE_ARRAY: u64 = 176
+priv const GET_BYTES: u64 = 200
+priv const PUT_BYTES: u64 = 208
+priv const EXCEPTION_CHECK: u64 = 228
+
+priv const INFO: i32 = 4
+
+/// A line in the phone's log, under the tag `kataru`.
+pub fn note(text: str) needs { Vm } {
+    let line = std.bytes.of_str(text)
+    line.push(0)
+    let _ = Vm.log(INFO, c"kataru", line[0..line.len()])
+}
+
+priv fn Jni.at(j: Jni, place: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(j.env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(place)
+}
+
+/// Whether the last call went well. If it threw, the error goes to the log and is cleared, since Java refuses every
+/// call until it is.
+priv fn Jni.calm(j: Jni) -> bool needs { Vm, std.Unsafe } {
+    if Vm.w0(j.at(EXCEPTION_CHECK), j.env) & 255 == 0 {
+        return true
+    }
+    let _ = Vm.w0(j.at(EXCEPTION_DESCRIBE), j.env)
+    let _ = Vm.w0(j.at(EXCEPTION_CLEAR), j.env)
+    false
+}
+
+/// Writes `words` to the phone's log and throws them as an exception, once the native method returns. It ends the app,
+/// unless what called was itself called from here: then `calm` only logs it.
+pub fn Jni.throw(j: Jni, words: str) needs { Vm, std.Unsafe } {
+    note(words)
+    let error = j.make(c"java/lang/IllegalStateException", c"(Ljava/lang/String;)V", [j.text(words)])
+    if error != 0 {
+        let _ = Vm.w1(j.at(THROW), j.env, error)
+    }
+}
+
+/// The C string at an address, less its first byte.
+pub fn text_after_first(at: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let from = std.ffi.Ptr.from_raw<u8>(at)
+    let i = 1u64
+    while from.read_at(i) != 0 {
+        out.push_byte(from.read_at(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn Jni.class(j: Jni, name: std.ffi.CStr) -> u64 needs { Vm, std.Unsafe } {
+    let class = Vm.find(j.at(FIND_CLASS), j.env, name)
+    if j.calm() { class } else { 0 }
+}
+
+/// The method's own number. 0 if the class or the method is not on this phone.
+priv fn Jni.seek(j: Jni, place: u64, class: u64, m: Method) -> u64 needs { Vm, std.Unsafe } {
+    if class == 0 {
+        return 0
+    }
+    let id = Vm.member(j.at(place), j.env, class, m.name, m.sig)
+    if j.calm() { id } else { 0 }
+}
+
+priv fn Jni.run(j: Jni, place: u64, on: u64, m: Method, args: [u64]) -> u64 needs { Vm, std.Unsafe } {
+    if on == 0 {
+        return 0
+    }
+    let id = j.seek(GET_METHOD, j.class(m.class), m)
+    if id == 0 {
+        return 0
+    }
+    let answer = Vm.call(j.at(place), j.env, on, id, args)
+    if j.calm() { answer } else { 0 }
+}
+
+/// Calls a method that gives an object.
+pub fn Jni.object(j: Jni, on: u64, m: Method, args: [u64]) -> u64 needs { Vm, std.Unsafe } {
+    j.run(CALL_OBJECT, on, m, args)
+}
+
+/// Calls a method that gives a boolean.
+pub fn Jni.yes(j: Jni, on: u64, m: Method, args: [u64]) -> bool needs { Vm, std.Unsafe } {
+    j.run(CALL_BOOLEAN, on, m, args) & 255 != 0
+}
+
+/// Calls a method that gives an int.
+pub fn Jni.int(j: Jni, on: u64, m: Method, args: [u64]) -> i32 needs { Vm, std.Unsafe } {
+    j.run(CALL_INT, on, m, args).to_u32().to_i32()
+}
+
+/// Calls a method that gives a long.
+pub fn Jni.long(j: Jni, on: u64, m: Method, args: [u64]) -> i64 needs { Vm, std.Unsafe } {
+    j.run(CALL_LONG, on, m, args).to_i64()
+}
+
+/// Calls a method that gives a float.
+pub fn Jni.float(j: Jni, on: u64, m: Method, args: [u64]) -> f32 needs { Vm, std.Unsafe } {
+    let id = j.seek(GET_METHOD, j.class(m.class), m)
+    if on == 0 || id == 0 {
+        return 0.0
+    }
+    let answer = Vm.call_float(j.at(CALL_FLOAT), j.env, on, id, args)
+    if j.calm() { answer } else { 0.0 }
+}
+
+/// Calls a method that gives nothing.
+pub fn Jni.do(j: Jni, on: u64, m: Method, args: [u64]) needs { Vm, std.Unsafe } {
+    let _ = j.run(CALL_VOID, on, m, args)
+}
+
+/// The same for one that may well throw. False if it did.
+pub fn Jni.did(j: Jni, on: u64, m: Method, args: [u64]) -> bool needs { Vm, std.Unsafe } {
+    let id = j.seek(GET_METHOD, j.class(m.class), m)
+    if on == 0 || id == 0 {
+        return false
+    }
+    let _ = Vm.call(j.at(CALL_VOID), j.env, on, id, args)
+    j.calm()
+}
+
+/// Calls the method of the class above, for one that gives nothing. Android wants this from the methods that replace
+/// `onCreate` and its like.
+pub fn Jni.above(j: Jni, on: u64, m: Method, args: [u64]) needs { Vm, std.Unsafe } {
+    let class = j.class(m.class)
+    let id = j.seek(GET_METHOD, class, m)
+    if on == 0 || id == 0 {
+        return
+    }
+    let _ = Vm.above(j.at(CALL_ABOVE_VOID), j.env, on, class, id, args)
+    let _ = j.calm()
+}
+
+/// Calls a static method that gives an object.
+pub fn Jni.static_object(j: Jni, m: Method, args: [u64]) -> u64 needs { Vm, std.Unsafe } {
+    let class = j.class(m.class)
+    let id = j.seek(GET_STATIC_METHOD, class, m)
+    if id == 0 {
+        return 0
+    }
+    let answer = Vm.call(j.at(CALL_STATIC_OBJECT), j.env, class, id, args)
+    if j.calm() { answer } else { 0 }
+}
+
+/// Calls a static method that gives nothing.
+pub fn Jni.static_do(j: Jni, m: Method, args: [u64]) needs { Vm, std.Unsafe } {
+    let class = j.class(m.class)
+    let id = j.seek(GET_STATIC_METHOD, class, m)
+    if id != 0 {
+        let _ = Vm.call(j.at(CALL_STATIC_VOID), j.env, class, id, args)
+        let _ = j.calm()
+    }
+}
+
+/// The object in a field of `on`. `m` names the field, with its kind for `sig`.
+pub fn Jni.field(j: Jni, on: u64, m: Method) -> u64 needs { Vm, std.Unsafe } {
+    let id = j.seek(GET_FIELD_ID, j.class(m.class), m)
+    if on == 0 || id == 0 { 0 } else { Vm.get_field(j.at(GET_OBJECT_FIELD), j.env, on, id) }
+}
+
+/// Puts an object in a field of `on`.
+pub fn Jni.put_field(j: Jni, on: u64, m: Method, v: u64) needs { Vm, std.Unsafe } {
+    let id = j.seek(GET_FIELD_ID, j.class(m.class), m)
+    if on != 0 && id != 0 {
+        Vm.put_field(j.at(PUT_OBJECT_FIELD), j.env, on, id, v)
+    }
+}
+
+/// The object in a static field of its class.
+pub fn Jni.static_field(j: Jni, m: Method) -> u64 needs { Vm, std.Unsafe } {
+    let class = j.class(m.class)
+    let id = j.seek(GET_STATIC_FIELD_ID, class, m)
+    if id == 0 { 0 } else { Vm.get_field(j.at(GET_STATIC_OBJECT), j.env, class, id) }
+}
+
+/// Puts an object in a static field of its class.
+pub fn Jni.put_static_field(j: Jni, m: Method, v: u64) needs { Vm, std.Unsafe } {
+    let class = j.class(m.class)
+    let id = j.seek(GET_STATIC_FIELD_ID, class, m)
+    if id != 0 {
+        Vm.put_field(j.at(PUT_STATIC_OBJECT), j.env, class, id, v)
+    }
+}
+
+/// A new object, by the constructor that takes `sig`.
+pub fn Jni.make(j: Jni, class: std.ffi.CStr, sig: std.ffi.CStr, args: [u64]) -> u64 needs { Vm, std.Unsafe } {
+    let found = j.class(class)
+    let id = j.seek(GET_METHOD, found, method(class, c"<init>", sig))
+    if id == 0 {
+        return 0
+    }
+    let made = Vm.call(j.at(NEW_OBJECT), j.env, found, id, args)
+    if j.calm() { made } else { 0 }
+}
+
+/// A Java byte array.
+pub fn Jni.bytes(j: Jni, v: [u8]) -> u64 needs { Vm, std.Unsafe } {
+    let array = Vm.w1(j.at(NEW_BYTE_ARRAY), j.env, v.len())
+    if !j.calm() {
+        return 0
+    }
+    if !v.is_empty() {
+        Vm.put_bytes(j.at(PUT_BYTES), j.env, array, 0, v.len().to_i32(), v)
+    }
+    array
+}
+
+/// The first `count` bytes of a Java byte array, or all of them if it has fewer.
+pub fn Jni.read_bytes(j: Jni, array: u64, count: u64) -> Vec<u8> needs { Vm, std.Unsafe } {
+    if array == 0 {
+        return []
+    }
+    let held = Vm.w1(j.at(GET_ARRAY_LENGTH), j.env, array) & 0xFFFF_FFFF
+    let n = std.num.min(count, held)
+    let out = Vec.filled(n, 0u8)
+    if n > 0 {
+        Vm.get_bytes(j.at(GET_BYTES), j.env, array, 0, n.to_i32(), mut out[0..n])
+    }
+    out
+}
+
+/// A Java string. It goes by way of UTF-8 bytes: the table's own function takes a form in which emoji are written otherwise.
+pub fn Jni.text(j: Jni, s: str) -> u64 needs { Vm, std.Unsafe } {
+    let b = std.bytes.of_str(s)
+    j.make(c"java/lang/String", c"([BLjava/lang/String;)V", [j.bytes(b[0..b.len()]), j.utf8()])
+}
+
+/// What a Java string holds, "" for null.
+pub fn Jni.read(j: Jni, s: u64) -> str needs { Vm, std.Unsafe } {
+    let b = j.read_bytes(j.object(s, method(c"java/lang/String", c"getBytes", c"(Ljava/lang/String;)[B"), [j.utf8()]), std.u64.MAX)
+    std.text.from_utf8_lossy(b[0..b.len()])
+}
+
+priv fn Jni.utf8(j: Jni) -> u64 needs { Vm, std.Unsafe } {
+    let name = Vm.text(j.at(NEW_STRING_UTF), j.env, c"UTF-8")
+    if j.calm() { name } else { 0 }
+}

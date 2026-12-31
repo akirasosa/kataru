@@ -1,0 +1,181 @@
+/// What the lock screen, the notification and headsets see of the player, and the presses that come back from them.
+namespace android
+
+priv const SESSION: std.ffi.CStr = c"android/media/session/MediaSession"
+priv const STATE: std.ffi.CStr = c"android/media/session/PlaybackState$$Builder"
+priv const FACTS: std.ffi.CStr = c"android/media/MediaMetadata$$Builder"
+priv const CUSTOM: std.ffi.CStr = c"android/media/session/PlaybackState$$CustomAction$$Builder"
+priv const NOTICE: std.ffi.CStr = c"android/app/Notification$$Builder"
+priv const KEYS: std.ffi.CStr = c"kataru/Keys"
+
+/// PlaybackState.STATE_PAUSED, STATE_PLAYING and STATE_BUFFERING.
+priv const PAUSED: u64 = 2
+priv const PLAYING: u64 = 3
+priv const BUFFERING: u64 = 6
+/// PlaybackState.ACTION_: STOP 1, PAUSE 2, PLAY 4, REWIND 8, SKIP_TO_PREVIOUS 16, SKIP_TO_NEXT 32, FAST_FORWARD 64,
+/// SEEK_TO 256 and PLAY_PAUSE 512.
+priv const ACTIONS: u64 = 0x37F
+
+/// Android's own pictures: android.R.drawable.ic_media_next, _pause, _play and _rew.
+priv const NEXT_ICON: u64 = 0x0108_0022
+priv const PAUSE_ICON: u64 = 0x0108_0023
+priv const PLAY_ICON: u64 = 0x0108_0024
+priv const BACK_ICON: u64 = 0x0108_0026
+
+/// NotificationManager.IMPORTANCE_LOW: no sound.
+priv const QUIET: u64 = 2
+/// PendingIntent.FLAG_IMMUTABLE and FLAG_UPDATE_CURRENT.
+priv const FIXED: u64 = 0x0C00_0000
+
+/// A float argument of a Java method: `percent` of 1.
+priv fn float(percent: u64) -> u64 {
+    (percent.to_f64() / 100.0).to_f32().to_bits().to_u64()
+}
+
+priv fn new_session(j: jni.Jni, play: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let session = j.make(SESSION, c"(Landroid/content/Context;Ljava/lang/String;)V", [play, j.text("kataru")])
+    let keys = j.make(KEYS, c"()V", [])
+    j.put_field(keys, jni.method(KEYS, c"play", c"Ljava/lang/Object;"), play)
+    j.do(session, jni.method(SESSION, c"setCallback", c"(Landroid/media/session/MediaSession$$Callback;)V"), [keys])
+    session
+}
+
+priv fn tell_session(j: jni.Jni, session: u64, item: contract.Item, playing: app.Playing, position: u64, percent: u64) needs { jni.Vm, std.Unsafe } {
+    let facts = j.make(FACTS, c"()V", [])
+    let put = jni.method(FACTS, c"putString", c"(Ljava/lang/String;Ljava/lang/String;)Landroid/media/MediaMetadata$$Builder;")
+    let _ = j.object(facts, put, [j.text("android.media.metadata.TITLE"), j.text(app.title_of(item))])
+    let _ = j.object(facts, put, [j.text("android.media.metadata.ARTIST"), j.text(author_of(item))])
+    if item.duration_sec is .Some(sec) && sec > 0 && sec < 1_000_000 {
+        let put_long = jni.method(FACTS, c"putLong", c"(Ljava/lang/String;J)Landroid/media/MediaMetadata$$Builder;")
+        let _ = j.object(facts, put_long, [j.text("android.media.metadata.DURATION"), sec.to_u64() * 1000])
+    }
+    let whole = j.object(facts, jni.method(FACTS, c"build", c"()Landroid/media/MediaMetadata;"), [])
+    j.do(session, jni.method(SESSION, c"setMetadata", c"(Landroid/media/MediaMetadata;)V"), [whole])
+
+    let now = if playing.wish != .Play { PAUSED } else if playing.loaded == .Ready { PLAYING } else { BUFFERING }
+    let at = if playing.loaded == .Ready { position } else { playing.from_ms }
+    let state = j.make(STATE, c"()V", [])
+    let _ = j.object(state, jni.method(STATE, c"setActions", c"(J)Landroid/media/session/PlaybackState$$Builder;"), [ACTIONS])
+    let _ = j.object(state, jni.method(STATE, c"setState", c"(IJF)Landroid/media/session/PlaybackState$$Builder;"), [now, at, float(percent)])
+    // Android 13 and later draws the player's buttons from here, and has no place of its own for this one.
+    let back = j.make(CUSTOM, c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V", [j.text("back"), j.text("15秒戻す"), BACK_ICON])
+    let back_whole = j.object(back, jni.method(CUSTOM, c"build", c"()Landroid/media/session/PlaybackState$$CustomAction;"), [])
+    let add = jni.method(STATE, c"addCustomAction", c"(Landroid/media/session/PlaybackState$$CustomAction;)Landroid/media/session/PlaybackState$$Builder;")
+    let _ = j.object(state, add, [back_whole])
+    let state_whole = j.object(state, jni.method(STATE, c"build", c"()Landroid/media/session/PlaybackState;"), [])
+    j.do(session, jni.method(SESSION, c"setPlaybackState", c"(Landroid/media/session/PlaybackState;)V"), [state_whole])
+    j.do(session, jni.method(SESSION, c"setActive", c"(Z)V"), [1])
+}
+
+priv fn author_of(item: contract.Item) -> str {
+    if item.source is .Some(source) { source.author.clone() } else { "kataru" }
+}
+
+priv fn playing_notice(j: jni.Jni, play: u64, session: u64, item: contract.Item, playing: bool) -> u64 needs { jni.Vm, std.Unsafe } {
+    let channel = j.make(c"android/app/NotificationChannel", c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V", [j.text("playing"), j.text("再生"), QUIET])
+    let manager = c"android/app/NotificationManager"
+    j.do(system_service(j, play, "notification"), jni.method(manager, c"createNotificationChannel", c"(Landroid/app/NotificationChannel;)V"), [channel])
+
+    let b = j.make(NOTICE, c"(Landroid/content/Context;Ljava/lang/String;)V", [play, j.text("playing")])
+    let _ = j.object(b, jni.method(NOTICE, c"setSmallIcon", c"(I)Landroid/app/Notification$$Builder;"), [PLAY_ICON])
+    let _ = j.object(b, jni.method(NOTICE, c"setContentTitle", c"(Ljava/lang/CharSequence;)Landroid/app/Notification$$Builder;"), [j.text(app.title_of(item))])
+    let _ = j.object(b, jni.method(NOTICE, c"setContentText", c"(Ljava/lang/CharSequence;)Landroid/app/Notification$$Builder;"), [j.text(author_of(item))])
+    let _ = j.object(b, jni.method(NOTICE, c"setShowWhen", c"(Z)Landroid/app/Notification$$Builder;"), [0])
+    // Notification.VISIBILITY_PUBLIC: whole on the lock screen too.
+    let _ = j.object(b, jni.method(NOTICE, c"setVisibility", c"(I)Landroid/app/Notification$$Builder;"), [1])
+    let _ = j.object(b, jni.method(NOTICE, c"setContentIntent", c"(Landroid/app/PendingIntent;)Landroid/app/Notification$$Builder;"), [open_app(j, play)])
+    add_button(j, b, play, BACK_ICON, "15秒戻す", .Back)
+    if playing {
+        add_button(j, b, play, PAUSE_ICON, "一時停止", .Toggle)
+    } else {
+        add_button(j, b, play, PLAY_ICON, "再生", .Toggle)
+    }
+    add_button(j, b, play, NEXT_ICON, "次へ", .Next)
+
+    let class = c"android/app/Notification$$MediaStyle"
+    let style = j.make(class, c"()V", [])
+    let token = j.object(session, jni.method(SESSION, c"getSessionToken", c"()Landroid/media/session/MediaSession$$Token;"), [])
+    let _ = j.object(style, jni.method(class, c"setMediaSession", c"(Landroid/media/session/MediaSession$$Token;)Landroid/app/Notification$$MediaStyle;"), [token])
+    let _ = j.object(b, jni.method(NOTICE, c"setStyle", c"(Landroid/app/Notification$$Style;)Landroid/app/Notification$$Builder;"), [style])
+    j.object(b, jni.method(NOTICE, c"build", c"()Landroid/app/Notification;"), [])
+}
+
+priv fn add_button(j: jni.Jni, b: u64, play: u64, icon: u64, words: str, what: app.Happening) needs { jni.Vm, std.Unsafe } {
+    let intent = intent_for(j, play, "kataru.Play")
+    let _ = j.object(intent, jni.method(INTENT, c"setAction", c"(Ljava/lang/String;)Landroid/content/Intent;"), [j.text(app.order_of(what))])
+    let sig = c"(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;"
+    let press = j.static_object(jni.method(c"android/app/PendingIntent", c"getService", sig), [play, 0, intent, FIXED])
+    let add = jni.method(NOTICE, c"addAction", c"(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)Landroid/app/Notification$$Builder;")
+    let _ = j.object(b, add, [icon, j.text(words), press])
+}
+
+/// For a tap that does as the app's icon does: the app comes back as it was left.
+priv fn open_app(j: jni.Jni, context: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    pending_screen(j, context, launch_intent(j, context))
+}
+
+priv fn launch_intent(j: jni.Jni, context: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let packages = j.object(context, jni.method(CONTEXT, c"getPackageManager", c"()Landroid/content/pm/PackageManager;"), [])
+    let launch = jni.method(c"android/content/pm/PackageManager", c"getLaunchIntentForPackage", c"(Ljava/lang/String;)Landroid/content/Intent;")
+    j.object(packages, launch, [j.object(context, jni.method(CONTEXT, c"getPackageName", c"()Ljava/lang/String;"), [])])
+}
+
+/// What a notification keeps to open a screen by a tap.
+priv fn pending_screen(j: jni.Jni, context: u64, intent: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let sig = c"(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;"
+    j.static_object(jni.method(c"android/app/PendingIntent", c"getActivity", sig), [context, 0, intent, FIXED])
+}
+
+/// For one of the app's own classes.
+priv fn intent_for(j: jni.Jni, context: u64, class: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    let intent = j.make(INTENT, c"()V", [])
+    j.object(intent, jni.method(INTENT, c"setClassName", c"(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;"), [context, j.text(class)])
+}
+
+// Android turns a headset's button into one of these.
+
+@export("Java_kataru_Keys_onPlay0")
+pub fn keys_on_play(env: u64, me: u64) {
+    happens_from(env, me, KEYS, .Play)
+}
+
+@export("Java_kataru_Keys_onPause0")
+pub fn keys_on_pause(env: u64, me: u64) {
+    happens_from(env, me, KEYS, .Pause)
+}
+
+@export("Java_kataru_Keys_onStop0")
+pub fn keys_on_stop(env: u64, me: u64) {
+    happens_from(env, me, KEYS, .Pause)
+}
+
+@export("Java_kataru_Keys_onSkipToNext0")
+pub fn keys_on_next(env: u64, me: u64) {
+    happens_from(env, me, KEYS, .Next)
+}
+
+@export("Java_kataru_Keys_onSkipToPrevious0")
+pub fn keys_on_previous(env: u64, me: u64) {
+    happens_from(env, me, KEYS, .Previous)
+}
+
+@export("Java_kataru_Keys_onRewind0")
+pub fn keys_on_rewind(env: u64, me: u64) {
+    happens_from(env, me, KEYS, .Back)
+}
+
+@export("Java_kataru_Keys_onFastForward0")
+pub fn keys_on_forward(env: u64, me: u64) {
+    happens_from(env, me, KEYS, .Forward)
+}
+
+@export("Java_kataru_Keys_onSeekTo0")
+pub fn keys_on_seek(env: u64, me: u64, ms: i64) {
+    happens_from(env, me, KEYS, .Seek { ms: if ms > 0 { ms.to_u64() } else { 0 } })
+}
+
+/// Only the custom action of `tell_session`.
+@export("Java_kataru_Keys_onCustomAction0")
+pub fn keys_on_custom(env: u64, me: u64, _action: u64, _extras: u64) {
+    happens_from(env, me, KEYS, .Back)
+}

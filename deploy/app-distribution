@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Usage: . deploy/app-distribution   (with $project set)
+# How deploy/release-blood-app hands an APK to the phone: Firebase App Distribution.
+api=https://firebaseappdistribution.googleapis.com
+group=kataru
+token=$(gcloud auth print-access-token)
+# Calls the API and prints the answer. An error status fails with the API's own reason on stderr. The token
+# goes to curl through a pipe, out of its arguments where other processes could read it.
+call() {
+  local answer status
+  answer=$(mktemp)
+  if ! status=$(curl -sS -o "$answer" -w '%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$token") \
+    -H "x-goog-user-project: $project" "$@"); then
+    rm -f "$answer"
+    return 1
+  fi
+  if [ "$status" -ge 400 ]; then
+    echo "HTTP $status: $(cat "$answer")" >&2
+    rm -f "$answer"
+    return 1
+  fi
+  cat "$answer"
+  rm -f "$answer"
+}
+
+# Usage: distribute <app> <apk> <release notes>
+# Uploads the APK and sends it to the group. The testers read the notes beside the release.
+distribute() {
+  local app=$1 apk=$2 notes=$3 operation result uploaded
+  operation=$(call -X POST "$api/upload/v1/$app/releases:upload" \
+    -H "X-Goog-Upload-Protocol: raw" -H "X-Goog-Upload-File-Name: $(basename "$apk")" \
+    --data-binary "@$apk" | jq -er .name)
+  for _ in $(seq 1 60); do
+    result=$(call "$api/v1/$operation")
+    [ "$(jq -r '.done // false' <<<"$result")" = true ] && break
+    sleep 2
+  done
+  if [ "$(jq -r '.done // false' <<<"$result")" != true ] || jq -e .error <<<"$result" >/dev/null; then
+    echo "the upload did not finish: $(jq -c '.error // "timed out"' <<<"$result")" >&2
+    return 1
+  fi
+  uploaded=$(jq -er .response.release.name <<<"$result")
+  echo "$(jq -r .response.result <<<"$result"): $(jq -r '.response.release | "\(.displayVersion) (\(.buildVersion))"' <<<"$result")" >&2
+
+  call -X PATCH -H "Content-Type: application/json" "$api/v1/$uploaded?updateMask=release_notes.text" \
+    -d "$(jq -n --arg t "$notes" '{releaseNotes: {text: $t}}')" >/dev/null
+  call -X POST -H "Content-Type: application/json" "$api/v1/$uploaded:distribute" \
+    -d "$(jq -n --arg g "$group" '{groupAliases: [$g]}')" >/dev/null
+  echo "sent to the group $group" >&2
+}

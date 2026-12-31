@@ -1,0 +1,62 @@
+namespace page
+
+/// The text of the first note below an article, up to the link back.
+priv fn first_note(markdown: str) -> str {
+    let made = body(markdown)
+    let start = "<li id=\"user-content-fn-1\">\n"
+    let from = (std.text.find(made, start) ?? return "") + start.len()
+    let end = std.text.find(made, "<a href=\"#user-content-fnref-1\"") ?? return ""
+    std.text.trim(made[from..end]).clone()
+}
+
+test "footnotes stand below the article, in the order they are referred to" {
+    let note = body("本文[^b]と[^a]と[^b]\n\n[^a]: 甲\n[^b]: 乙 https://a.example/x")
+    assert note.contains("<li id=\"user-content-fn-b\">") && note.contains("https://a.example/x</a>")
+    let b = std.text.find(note, "乙") ?? 0
+    let a = std.text.find(note, "甲") ?? 0
+    assert b > 0 && a > b
+    assert note.contains("id=\"user-content-fnref-b-2\"")
+    assert body("本文[^x]").contains("[^x]")
+}
+
+test "a footnote's label is no way to bring markup in" {
+    let note = body("a[^\"><b>]\n\n[^\"><b>]: 注")
+    assert !note.contains("<b>") && !note.contains("\"><b")
+}
+
+test "a footnote goes on until something else begins" {
+    for (after, whole) in [("続き", true), ("#続き", true), ("# 続き", false), ("- 続き", false), ("2. 続き", false), ("-", false), ("> 続き", false), ("<div>続き", false), ("***", false), ("<https://a.example>", true)] {
+        assert "$after: ${first_note("[^1]\n\n[^1]: 注\n$after").contains("注<br>")}" == "$after: $whole"
+    }
+}
+
+test "no footnote goes on after a heading or code in it" {
+    for markdown in ["[^1]\n\n[^1]: # 注\n続き", "[^1]\n\n[^1]: 注\n\n        code\n続き"] {
+        assert body(markdown).contains("</p>\n<p>続き</p>")
+    }
+}
+
+test "a footnote names its links by the article's addresses" {
+    assert first_note("a[^1]\n\n[^1]: [資料][r]\n\n[r]: https://a.example") == "<p><a href=\"https://a.example\">資料</a>"
+    assert first_note("a[^1]\n\n[^1]: [資料][R  s]\n\n[r s]:\nhttps://a.example") == "<p><a href=\"https://a.example\">資料</a>"
+}
+
+test "a footnote that another refers to links back to both" {
+    let made = body("a[^1]b[^2]\n\n[^1]: 甲\n[^2]: 乙[^1]")
+    assert made.contains("<a href=\"#user-content-fnref-1-2\"")
+}
+
+test "what a fence of code holds defines no footnote" {
+    for fenced in ["````\n```\n[^1]: 例\n````", "~~~\n```\n[^1]: 例\n~~~", "```\n[^1]: 例\n``` \n"] {
+        assert body("a[^1]\n\n$fenced").contains("[^1]: 例\n")
+        assert first_note("a[^1]\n\n$fenced\n\n[^1]: 注") == "<p>注"
+    }
+}
+
+test "a reference in an address, in code and in a picture's words is none" {
+    check_bodies([
+        ("address", "[x](https://a.example/[^1])\n\n[^1]: 注", "<p><a href=\"https://a.example/%5B%5E1%5D\">x</a></p>"),
+        ("code", "`[^1]`\n\n[^1]: 注", "<p><code>[^1]</code></p>"),
+        ("picture", "![絵[^1]](https://a.example/i.png)\n\n[^1]: 注", "<p>絵</p>"),
+    ])
+}

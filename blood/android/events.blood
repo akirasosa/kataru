@@ -1,0 +1,62 @@
+/// What the app saw, kept for the server's log: see `app.keep_event`. Errors that end the app are among it.
+namespace android
+
+priv const APPLICATION: std.ffi.CStr = c"android/app/Application"
+priv const THREAD: std.ffi.CStr = c"java/lang/Thread"
+priv const CRASH: std.ffi.CStr = c"kataru/Crash"
+
+/// Keeps an event, and writes it to the phone's own log too. One that cannot be kept is lost: it may not fail the app.
+priv fn saw(j: jni.Jni, context: u64, event: str, facts: Vec<(str, str)>) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    try { app.keep_event(files_of(j, context), seen_now(j, context, event, facts))? } catch {
+        std.sys.IoError { kind, .. } => jni.note("an event was not kept: $kind")
+    }
+}
+
+priv fn seen_now(j: jni.Jni, context: u64, event: str, facts: Vec<(str, str)>) -> app.Event needs { jni.Vm, std.Unsafe } {
+    let words = ["${fact.0}=${fact.1}" for fact in facts]
+    jni.note("$event ${std.text.join(words, " ")}")
+    let now = j.static_object(jni.method(c"java/time/Instant", c"now", c"()Ljava/time/Instant;"), [])
+    let at = j.read(j.object(now, jni.method(c"java/lang/Object", c"toString", c"()Ljava/lang/String;"), []))
+    app.Event { name: event.clone(), at: move at, app: "blood ${asset(j, context, "version")}", facts: facts.clone() }
+}
+
+/// Brings the events to the server, where waiting for the network is allowed.
+priv fn send_seen(files: str) needs { app.Api, jni.Vm, std.sys.Fs } {
+    try { app.send_events(files)? } catch {
+        std.sys.IoError { kind, .. } => jni.note("the events could not be sent: $kind")
+    }
+}
+
+@export("Java_kataru_App_onCreate0")
+pub fn app_on_create(env: u64, me: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            j.above(me, jni.method(APPLICATION, c"onCreate", c"()V"), [])
+            let crash = j.make(CRASH, c"()V", [])
+            j.put_field(crash, jni.method(CRASH, c"app", OBJECT), me)
+            let next = j.static_object(jni.method(THREAD, c"getDefaultUncaughtExceptionHandler", c"()Ljava/lang/Thread$$UncaughtExceptionHandler;"), [])
+            j.put_field(crash, jni.method(CRASH, c"next", OBJECT), next)
+            j.static_do(jni.method(THREAD, c"setDefaultUncaughtExceptionHandler", c"(Ljava/lang/Thread$$UncaughtExceptionHandler;)V"), [crash])
+        }
+    }
+}
+
+/// The app ends here. The next start sends what is written now.
+@export("Java_kataru_Crash_uncaughtException0")
+pub fn crash_on_error(env: u64, me: u64, thread: u64, error: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            provide { std.sys.SystemFs } {
+                let trace = j.static_object(jni.method(c"android/util/Log", c"getStackTraceString", c"(Ljava/lang/Throwable;)Ljava/lang/String;"), [error])
+                let name = j.object(thread, jni.method(THREAD, c"getName", c"()Ljava/lang/String;"), [])
+                let context = j.field(me, jni.method(CRASH, c"app", OBJECT))
+                let crash = seen_now(j, context, "crash", [("thread", j.read(name)), ("error", j.read(trace))])
+                let _ = (try app.keep_crash(files_of(j, context), crash)) is .Ok(_)
+            }
+            let end = jni.method(c"java/lang/Thread$$UncaughtExceptionHandler", c"uncaughtException", c"(Ljava/lang/Thread;Ljava/lang/Throwable;)V")
+            j.do(j.field(me, jni.method(CRASH, c"next", OBJECT)), end, [thread, error])
+        }
+    }
+}

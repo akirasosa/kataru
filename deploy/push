@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Usage: deploy/push [--project <id>] [--zone <zone>] [--vm <name>]
+# Puts build/release.tar.gz, which scripts/build made from HEAD, on the VM and runs it. If it does not run, the one before
+# comes back. Waits up to 40 minutes while an article is being made. cloudbuild/server.yaml runs this for main.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+on_vm=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --project | --zone | --vm) on_vm+=("$1" "$2"); shift 2 ;;
+  *) sed -n '2,4p' "$0" >&2; exit 2 ;;
+  esac
+done
+on_vm() { deploy/on-vm ${on_vm[@]+"${on_vm[@]}"} "$1"; }
+
+commit=$(git rev-parse --short=7 HEAD)
+folder=/opt/kataru/releases/$(date -u +%Y%m%d-%H%M%S)-$commit
+on_vm "sudo install -d -m 755 $folder && sudo tar -xz --no-same-owner -C $folder && sudo $folder/deploy/vm/admin install" \
+  <build/release.tar.gz
+
+until=$((SECONDS + 2400))
+while true; do
+  status=0
+  on_vm "sudo $folder/deploy/vm/admin start" || status=$?
+  [ $status = 75 ] && [ $SECONDS -lt $until ] || exit $status
+  sleep 60
+done

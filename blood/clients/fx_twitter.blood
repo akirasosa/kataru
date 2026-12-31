@@ -1,0 +1,28 @@
+/// Public X posts through FxTwitter's free API, which needs no account.
+namespace clients
+
+@derive(std.Json, Eq, Show)
+pub struct Author { pub name: Option<str>, pub screen_name: Option<str> }
+@derive(std.Json, Eq, Show)
+pub struct Quoted { pub text: Option<str> }
+@derive(std.Json, Eq, Show)
+pub struct LongArticle { pub title: Option<str> }
+
+/// An X post, as much of it as is read here.
+@derive(std.Json, Eq, Show)
+pub struct Post {
+    pub id: Option<str>
+    pub text: Option<str>
+    pub author: Author
+    pub quote: Option<Quoted>
+    /// The X long-form article the post carries.
+    pub article: Option<LongArticle>
+}
+@derive(std.Json)
+priv struct Status { status: Post }
+
+pub fn post(id: str) -> Post needs { Web } fails { Error } {
+    let asked = "the post $id"
+    let Status { status } = read<Status>(asked, answered(asked, Ask { url: "https://api.fxtwitter.com/2/status/${in_url(id)}" })?)?
+    status
+}

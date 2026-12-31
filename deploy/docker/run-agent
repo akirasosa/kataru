@@ -1,0 +1,6 @@
+#!/bin/sh
+# What the server finds as agy and codex. The agents read untrusted pages with every permission of their user, so they
+# have one that can read neither the server's keys nor its files, but the folder of the run.
+# The server has only just made it, so there is nothing in it yet that an agent chose.
+chown -hR agent:agent .
+exec as-agent "$(basename "$0")" "$@"

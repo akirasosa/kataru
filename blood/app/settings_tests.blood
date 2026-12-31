@@ -1,0 +1,82 @@
+namespace app.tests
+
+priv fn model(id: str, agent: str, name: str, effort: str) -> contract.Model {
+    contract.Model { id: id.clone(), agent: agent.clone(), name: name.clone(), effort: if effort == "" { .None } else { .Some(effort.clone()) } }
+}
+
+priv fn settings_with(chosen: str) -> contract.Settings {
+    contract.Settings {
+        model: chosen.clone()
+        models: [
+            model("hydrogen-high", "agy", "Hydrogen", "High")
+            model("hydrogen-low", "agy", "Hydrogen", "Low")
+            model("helium-low", "agy", "Helium", "Low")
+            model("helium-high", "agy", "Helium", "High")
+            model("orchestrator", "agy", "Orchestrator", "")
+            model("codex/six/medium", "codex", "Six", "medium")
+            model("codex/six/high", "codex", "Six", "high")
+        ]
+        agy_version: .Some("1.2.3")
+        agy_checked_at: .Some("2026-12-26T00:05:00+00:00")
+        agy_update_error: .None
+    }
+}
+
+/// What each offer chooses, with a * before the chosen one.
+priv fn offered(offers: Vec<app.Offer>) -> Vec<str> {
+    [if one.chosen { "*${one.id}" } else { one.id.clone() } for one in offers]
+}
+
+test "another model keeps the effort where it can, and the efforts go up" {
+    let all = app.choices(settings_with("hydrogen-high"), .None)
+    assert all.agents == ["agy", "codex"] && all.agent == "agy" && all.is_listed
+    assert offered(all.models) == ["*hydrogen-high", "helium-high", "orchestrator"]
+    assert offered(all.efforts) == ["hydrogen-low", "*hydrogen-high"]
+    let bare = app.choices(settings_with("orchestrator"), .None)
+    assert offered(bare.models) == ["hydrogen-high", "helium-low", "*orchestrator"] && bare.efforts.is_empty()
+}
+
+test "looking at another agent chooses nothing" {
+    let codex = app.choices(settings_with("hydrogen-high"), .Some("codex"))
+    assert codex.agent == "codex" && offered(codex.models) == ["codex/six/high"] && codex.efforts.is_empty()
+}
+
+test "a chosen model that is no longer listed is told of, and its effort holds" {
+    let all = app.choices(settings_with("codex/five/high"), .None)
+    assert !all.is_listed && all.agent == "codex" && offered(all.models) == ["codex/six/high"]
+    let none = app.choices(contract.Settings { models: [], ..settings_with("x") }, .None)
+    assert none.models.is_empty() && !none.is_listed
+}
+
+test "the settings show the choice, change it once the server took it, and take one choice at a time" {
+    provide { std.sys.MemFs() } {
+        assert then(app.Screen {}, .Settings) == .Settings
+        let opened = app.settings_screen()
+        assert app.opened(opened) == .Run { errand: .Settings }
+        let waits = shown(opened, .None).rows
+        // A phone with the wrong server can still be given another.
+        assert waits.len() == 2 && waits[0] == .Spinner && std.json.encode(waits[1]).contains("Reconnect")
+        let screen = opened.clone()
+        provide { FakeApi(200, std.json.encode(settings_with("hydrogen-high"))) } {
+            screen = app.arrived(opened, answer(.Settings)).0
+        }
+        let rows = texts(shown(screen, .None).rows)
+        assert rows == ["記事を作るモデル", "effort", "agy 1.2.3 · 12/26 9:05 に更新を確認"]
+        assert then(screen, .Choose { model: "hydrogen-high" }) == .Nothing
+        let press = app.Press.Choose { model: "helium-high" }
+        provide { FakeApi(200, "{}") } {
+            let (during, after, next) = asked(screen, press)
+            assert lines().contains("POST /settings {\"model\":\"helium-high\"}")
+            assert then(during, .Choose { model: "orchestrator" }) == .Nothing
+            assert shown(during, .None).rows[2] is .Radio { on: false, chosen: true, .. }
+            assert next == .Nothing && after.waiting == []
+            assert after.settings is .Some(settings) && settings.model == "helium-high"
+        }
+        provide { FakeApi(400, "{\"error\":\"理由\"}") } {
+            let (_during, after, next) = asked(screen, press)
+            assert next == .Say { words: "理由" } && after == screen
+        }
+        let looks = app.pressed("/files", screen, .LookAt { agent: "codex" }).0
+        assert shown(looks, .None).rows[2] is .Radio { name: "Six", chosen: false, on: true, .. }
+    }
+}

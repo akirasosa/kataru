@@ -1,0 +1,28 @@
+# The metadata server hands out the VM's identity, which reads the keys in Secret Manager. It is closed to all but root
+# and the server, and not only to the agents: they could have another program on this machine ask for them. Names and
+# the time come from the same address, and stay open.
+table inet kataru
+delete table inet kataru
+table inet kataru {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    # What an agent left running could take the server's port while it restarts, and Caddy would send it the app's key.
+    oifname "lo" tcp sport 8080 tcp flags & syn == syn jump listener
+    ct state established accept
+    ip daddr 169.254.0.0/16 jump identity
+    ip6 daddr fd20:ce::254 jump identity
+    # Caddy lets all who reach this port change its settings: take the app's traffic, or pass on their own.
+    oifname "lo" tcp dport 2019 meta skuid != "root" reject
+  }
+  # No connection opens without a SYN from this side, also when both sides call each other. One sent as a SYN cookie has
+  # no owner to match, so all but the known owners are turned away.
+  chain listener {
+    meta skuid { "root", "kataru" } accept
+    reject
+  }
+  chain identity {
+    meta l4proto { tcp, udp } th dport { 53, 123 } accept
+    meta skuid { "root", "kataru" } accept
+    reject
+  }
+}

@@ -1,0 +1,32 @@
+namespace server
+
+priv layer OnePost(json: str): clients.Web {
+    fn ask(_ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } { clients.Answer { status: if json.is_empty() { 404 } else { 200 }, body: std.bytes.of_str(json) } }
+}
+
+test "a post is previewed by its text, or by the title of its long article" {
+    let long = std.text.repeat("あ", 281)
+    for (json, words) in [
+        ("{\"status\":{\"text\":\"$long\",\"author\":{\"name\":\"名\"},\"article\":{\"title\":\"題\"}}}", std.text.repeat("あ", 280)),
+        ("{\"status\":{\"text\":\"\",\"author\":{\"name\":\"名\"},\"article\":{\"title\":\"題\"}}}", "題"),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, OnePost(json) } {
+            let app = new_app()?
+            defer app_closed(move app)
+            let id = queued(app, "1")?
+            preview(app, Sent { id: id.clone(), status_id: "1" })
+            assert app.stored() { mut db => try store.get_item(mut db, id) }?.source == .Some(contract.Source { author: "名", text: words.clone() })
+        }
+    }
+}
+
+test "a post that cannot be read has no preview" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, OnePost("") } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let id = queued(app, "1")?
+        preview(app, Sent { id: id.clone(), status_id: "1" })
+        assert app.stored() { mut db => try store.get_item(mut db, id) }?.source is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("level=WARN message=\"no preview\" id=\"$id\"")
+    }
+}

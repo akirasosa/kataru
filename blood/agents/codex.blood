@@ -1,0 +1,83 @@
+/// What codex is asked beside the articles: its models, and to bring itself up to date.
+namespace agents
+
+@derive(std.Json)
+priv struct Level { effort: str }
+
+@derive(std.Json)
+priv struct CatalogModel {
+    slug: str
+    display_name: str
+    visibility: str
+    /// Lower is newer within a family.
+    priority: Option<f64>
+    supported_reasoning_levels: Vec<Level>
+}
+
+@derive(std.Json)
+priv struct Catalog { models: Vec<CatalogModel> }
+
+/// The efforts offered, as the app shows them. The catalog's others, ultra and persistent, start more agents or keep
+/// working for long, which is not for one post on a small VM.
+priv fn effort_shown(effort: str) -> Option<str> {
+    match effort {
+        "low" => .Some("Low"),
+        "medium" => .Some("Medium"),
+        "high" => .Some("High"),
+        "xhigh" => .Some("XHigh"),
+        "max" => .Some("Max"),
+        _ => .None,
+    }
+}
+
+/// The end of a model's slug, such as sol in gpt-6.2-sol.
+priv fn family(slug: str) -> str {
+    let at = std.text.rfind(slug, "-") catch { NotFound {} => return slug.clone() }
+    slug[at + 1..].clone()
+}
+
+/// Whether this machine's codex may be used; false when it says that it is not signed in. Only its own word counts: it
+/// also fails when it is killed for memory or cannot read its files.
+priv fn is_signed_in(runs: str, stop: std.tasks.CancelToken) -> bool needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    let _ = output(["codex", "login", "status"], runs, ANSWER_S, stop) catch { e => {
+        if e is .Failed { why, .. } && why.contains("Not logged in") { return false }
+        fail e.clone()
+    } }
+    true
+}
+
+/// The newest model of each family codex shows in its own picker, once for each effort. None at all when it is signed
+/// out: the catalog alone would list models that no run could use.
+pub fn codex_models(runs: str, stop: std.tasks.CancelToken) -> Option<Vec<Offered>> needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    if !is_signed_in(runs, stop)? { return .None }
+    let command = ["codex", "debug", "models"]
+    let printed = in_own_folder(briefly(command), runs, LONG_OUTPUT_BYTES) { folder => try Commands.print(command, folder, ANSWER_S, stop) }?
+    let catalog = std.json.decode<Catalog>(printed) catch { _ => fail .Failed { command: "codex debug models", why: "no catalog" } }
+    // A family's older models stay in the catalog for work already begun on them; an article needs none.
+    let shown = catalog.models.filter { m => m.visibility == "list" && m.slug.len() <= NAME_BYTES && m.display_name.len() <= NAME_BYTES }
+    shown.sort_by { a, b =>
+        let (x, y) = (a.priority ?? 0.0, b.priority ?? 0.0)
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let families: Vec<str> = []
+    let models: Vec<Offered> = []
+    for m in shown {
+        if families.len() >= MOST_MODELS { break }
+        let name = family(m.slug)
+        if families.contains(name) { continue }
+        families.push(name)
+        let taken: Vec<str> = []
+        for level in m.supported_reasoning_levels {
+            let label = effort_shown(level.effort) ?? continue
+            if taken.contains(label) { continue }
+            taken.push(label.clone())
+            models.push(Offered { id: "$CODEX${m.slug}/${level.effort}", name: m.display_name.clone(), effort: .Some(label) })
+        }
+    }
+    if models.is_empty() { fail .Failed { command: "codex debug models", why: "listed none" } }
+    .Some(models)
+}
+
+pub fn update_codex(runs: str, stop: std.tasks.CancelToken) needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    let _ = output(["codex", "update"], runs, UPDATE_S, stop)?
+}

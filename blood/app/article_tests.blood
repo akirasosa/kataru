@@ -1,0 +1,8 @@
+namespace app.tests
+
+test "an article takes the colours of the app after its own" {
+    let html = "<html><head><style>:root { --paper: #ffffff; }</style></head>\n<body>本文 </head></body></html>"
+    assert app.in_colors(html, [("paper", 0xFF1A_1B0E), ("ink", 0xFF00_00FF)])
+        == "<html><head><style>:root { --paper: #ffffff; }</style><style>:root { --paper: #1a1b0e; --ink: #0000ff; }</style></head>\n<body>本文 </head></body></html>"
+    assert app.in_colors("本文", [("paper", 0)]) == "本文"
+}

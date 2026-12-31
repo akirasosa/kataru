@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Usage: scripts/build-phone-test   (or: mise run build-phone-test)
+# Makes the two APKs that scripts/phone-test runs on a phone of Firebase Test Lab: build/phone-test/app.apk, the app made
+# in Blood as it calls a server on the phone itself, and build/phone-test/test.apk, which is that server and the tests
+# (blood/android/test). They hold no secret. Both get this machine's debug key, since Android lets a test into an app only
+# with the app's own signature.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+sdk=${ANDROID_HOME:-$(mise where android-sdk)}
+tools=$sdk/build-tools/37.0.0
+platform=$sdk/platforms/android-37.0/android.jar
+own=blood/android/test
+out=build/phone-test
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+rm -rf "$out"
+mkdir -p "$out" "$work/got" "$work/jars" "$work/classes" "$work/dex"
+
+env -u KATARU_GOOGLE_SERVICES -u KATARU_KEYSTORE -u KATARU_KEYSTORE_PASSWORD \
+  KATARU_URL=http://127.0.0.1:8787 KATARU_API_TOKEN=test scripts/build-blood-app
+mv build/kataru-blood.apk "$out/app.apk"
+
+awk '{ print "url = \"" $2 "\"\nremote-name" }' "$own/libraries.txt" >"$work/urls"
+(cd "$work/got" && curl --fail --silent --show-error --location --retry 5 --parallel --config ../urls)
+awk '{ n = split($2, part, "/"); print $1 "  " part[n] }' "$own/libraries.txt" >"$work/sums"
+(cd "$work/got" && shasum -a 256 --check --quiet ../sums) >&2
+for file in "$work"/got/*; do
+  name=$(basename "${file%.*}")
+  case "$file" in
+  *.jar) cp "$file" "$work/jars/$name.jar" ;;
+  *.aar) unzip -p "$file" classes.jar >"$work/jars/$name.jar" ;;
+  esac
+done
+
+javac -nowarn -source 17 -target 17 -cp "$platform:$work/jars/*" -d "$work/classes" "$own"/*.java
+find "$work/classes" -name '*.class' -print0 |
+  xargs -0 "$tools/d8" --min-api 33 --lib "$platform" --output "$work/dex" "$work"/jars/*.jar
+"$tools/aapt2" link -I "$platform" --manifest "$own/AndroidManifest.xml" -A "$own/assets" -o "$work/packed.apk"
+(cd "$work/dex" && zip -q "$work/packed.apk" ./*.dex)
+"$tools/zipalign" 4 "$work/packed.apk" "$work/aligned.apk"
+"$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --out "$out/test.apk" "$work/aligned.apk"
+echo "$PWD/$out" >&2

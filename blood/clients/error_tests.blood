@@ -1,0 +1,14 @@
+namespace clients
+
+test "a refusal says its status, and a Google API's the start of what it says without the key" {
+    let long = std.text.repeat("あ", 400)
+    let ask = Ask { url: "https://a.example/", headers: [("x-key", "k1"), ("authorization", "Bearer k2")] }
+    provide { Outside(Exchange { url: ask.url.clone(), headers: ask.headers.clone(), status: 429, answer: "k1k2$long" }) } {
+        assert (try answered_in_full("a page", ask, 200)) == .Err(Error { asked: "a page", why: "HTTP 429: ……${std.text.repeat("あ", 298)}", status: .Some(429) })
+        assert answered_in_full("a page", ask, 429)?.status == 429
+        assert (try answered("a page", ask)) == .Err(Error { asked: "a page", why: "HTTP 429", status: .Some(429) })
+    }
+    provide { Silent(.TookTooLong) } {
+        assert (try answered("a page", ask)) == .Err(Error { asked: "a page", why: "took too long" })
+    }
+}

@@ -1,0 +1,131 @@
+/// What the server's threads share.
+namespace server
+
+/// An item just sent whose post is to be previewed.
+pub struct Sent { pub id: str, pub status_id: str }
+
+/// How many may wait for their previews. One more than that goes without.
+priv const WAITING: u64 = 1_000
+
+/// The keys the server lets others in with, and those it asks others with.
+pub struct Keys {
+    /// The app's.
+    pub api: str
+    /// The user's agents'. It opens the search and the articles, and nothing else.
+    pub search: str
+    pub gemini: str
+    /// Of the search's judge. A machine without them has no judge.
+    pub judge: Option<clients.Cloudflare>
+}
+
+/// What the worker last saw of the agents.
+pub struct Seen {
+    pub agy_version: Option<str> = .None
+    /// Why the last listing gave no models; none when it gave some, or was not yet made.
+    pub no_models: Option<str> = .None
+}
+
+pub struct App {
+    /// Holds the one connection to the database while no thread works on it. None when it has to be opened again.
+    priv db: std.sync.Channel<Option<bsqlite.Database>>
+    priv db_path: str
+    pub pages: Shared<Mutex<page.Pages>>
+    pub sent: std.sync.Channel<Sent>
+    /// Told each time something is to be made. One that waits stands for all since.
+    pub queued: std.sync.Channel<()>
+    /// Cancelled when the server is to stop, for the command of an agent to end in time.
+    pub stopping: std.tasks.CancelSource
+    /// How many commands of the agents run.
+    pub running: Shared<Mutex<u64>>
+    /// Told each time an item is done. One that waits stands for all since.
+    pub finished: std.sync.Channel<()>
+    pub seen: Shared<Mutex<Seen>>
+    pub items_dir: str
+    /// The model used until the user chooses one.
+    pub usual_model: str
+    pub reader: Reader
+    pub keys: Keys
+}
+
+pub fn open_app(config: Config, move keys: Keys) -> App needs { std.sys.Fs } fails { Error } {
+    let app = App {
+        db: std.sync.Channel.new<Option<bsqlite.Database>>(1),
+        db_path: config.database(),
+        pages: Shared.new_mutex(page.Pages.new()),
+        sent: std.sync.Channel.new<Sent>(WAITING),
+        queued: std.sync.Channel.new<()>(1),
+        stopping: std.tasks.CancelSource.new(),
+        running: Shared.new_mutex(0),
+        finished: std.sync.Channel.new<()>(1),
+        seen: Shared.new_mutex(Seen {}),
+        items_dir: config.items_dir(),
+        usual_model: config.usual_model.clone(),
+        reader: config.reader.clone(),
+        keys,
+    }
+    errdefer app_closed(move app)
+    give_back(app, .Some(open_data(config)?))
+    app
+}
+
+/// The database, with the folder it is in.
+pub fn open_data(config: Config) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(config.items_dir()) catch { e => fail Error { why: "no folder for the items: ${e.kind}" } }
+    store.open_db(config.database()) catch { e => fail Error { why: "the database did not open: $e" } }
+}
+
+priv fn close_db(move held: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    if move held is .Some(db) { bsqlite.Database.close(move db) }
+}
+
+pub fn app_closed(move app: App) needs { std.sys.Fs } {
+    let App { db, pages, sent, queued, stopping, running, finished, seen, .. } = move app
+    std.sync.Channel.close_drain(move db) { move held => close_db(move held) }
+    Shared.release_mutex(move pages)
+    std.sync.Channel.release(move sent)
+    std.sync.Channel.release(move queued)
+    stopping.close()
+    Shared.release_mutex(move running)
+    std.sync.Channel.release(move finished)
+    Shared.release_mutex(move seen)
+}
+
+priv fn give_back(app: App, move db: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    // There is room: only the one who took it gives it back.
+    match app.db.try_send(move db) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => close_db(move item),
+    }
+}
+
+/// Works on the database, one thread at a time. A write that failed midway can leave a connection that refuses all
+/// further work, so the next to come opens it again.
+pub fn App.stored<T>(app: App, work: (mut bsqlite.Database) -> Result<T, store.Error>) -> T needs { std.sys.Fs } fails { store.Error } {
+    let held = try app.db.recv()
+    // Only a task called off gets none.
+    let .Ok(maybe) = move held else { fail .Sqlite(.Busy) }
+    let db = match move maybe {
+        .Some(open) => open,
+        .None => store.open_db(app.db_path) catch { e => {
+            give_back(app, .None)
+            fail .Sqlite(e)
+        } },
+    }
+    let made = work(mut db)
+    if db.is_poisoned() {
+        bsqlite.Database.close(move db)
+        give_back(app, .None)
+    } else {
+        give_back(app, .Some(move db))
+    }
+    (move made)?
+}
+
+/// Runs a command of an agent, counted among those the server waits for when it stops, and called off by its stop.
+pub fn App.counted<T>(app: App, work: std.tasks.CancelToken -> Result<T, agents.Error>) -> T needs { std.tasks.Tasks } fails { agents.Error } {
+    app.running.with_mutex { mut n => n += 1 }
+    defer app.running.with_mutex { mut n => n -= 1 }
+    // Looked at after being counted: a server that stops either sees this command or is seen here.
+    if app.stopping.token().is_cancelled() { fail .CalledOff }
+    work(app.stopping.token())?
+}

@@ -1,0 +1,173 @@
+/// Work on another thread: a `kataru.Task` is a Java `Runnable`, and its `run` comes back here.
+namespace android
+
+priv const TASK: std.ffi.CStr = c"kataru/Task"
+
+@derive(Copy)
+pub enum Kind {
+    /// Do the job of the parameters `b`, for the service `a`.
+    DoJob
+    /// Bring the marks to the server, and its list and the audio to the phone, in the context `a`. `b` is the
+    /// `app.Wanted` to play once the list is here, or null.
+    Refresh
+    /// The same, but nothing to play, for a screen that shows that it is under way.
+    RefreshShown
+    /// Run the `app.Errand` `b` for the screen `a`.
+    Errand
+    /// Bring the `app.Arrival` `b` to the screen `a`.
+    Arrive
+    /// Bring the `app.Arrival` `b` to the screen that is seen, from the context `a`.
+    ArriveFront
+    /// Draw the screen that is seen again.
+    Redraw
+    /// Follow the player on the screen `a`.
+    Tick
+    /// Read the list again for the screen `a`.
+    Fresh
+    /// Do the `app.Press` `b` on the screen `a`.
+    Press
+    /// Do what the `kataru.Drag` `b` pushed away is for, on the screen `a`.
+    PushedAway
+    /// Tell the server the address `b` for pushes, or the one there is if that is null, in the context `a`.
+    Register
+    /// Show the words `b`, in the context `a`.
+    Tell
+}
+
+priv fn Kind.name(kind: Kind) -> str {
+    match kind {
+        .DoJob => "job"
+        .Refresh => "refresh"
+        .RefreshShown => "refresh-shown"
+        .Errand => "errand"
+        .Arrive => "arrive"
+        .ArriveFront => "arrive-front"
+        .Redraw => "redraw"
+        .Tick => "tick"
+        .Fresh => "fresh"
+        .Press => "press"
+        .PushedAway => "pushed-away"
+        .Register => "register"
+        .Tell => "tell"
+    }
+}
+
+priv fn task(j: jni.Jni, kind: Kind, a: u64, b: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let made = j.make(TASK, c"()V", [])
+    j.put_field(made, jni.method(TASK, c"kind", c"Ljava/lang/String;"), j.text(kind.name()))
+    j.put_field(made, jni.method(TASK, c"a", OBJECT), a)
+    j.put_field(made, jni.method(TASK, c"b", OBJECT), b)
+    made
+}
+
+/// On a new thread, where waiting for the network is allowed.
+pub fn on_thread(j: jni.Jni, kind: Kind, a: u64, b: u64) needs { jni.Vm, std.Unsafe } {
+    let thread = j.make(c"java/lang/Thread", c"(Ljava/lang/Runnable;)V", [task(j, kind, a, b)])
+    j.do(thread, jni.method(c"java/lang/Thread", c"start", c"()V"), [])
+}
+
+/// On the main thread, the only one that may touch the screen.
+pub fn on_main(j: jni.Jni, kind: Kind, a: u64, b: u64) needs { jni.Vm, std.Unsafe } {
+    let looper = j.static_object(jni.method(c"android/os/Looper", c"getMainLooper", c"()Landroid/os/Looper;"), [])
+    let handler = j.make(c"android/os/Handler", c"(Landroid/os/Looper;)V", [looper])
+    let _ = j.yes(handler, jni.method(c"android/os/Handler", c"post", c"(Ljava/lang/Runnable;)Z"), [task(j, kind, a, b)])
+}
+
+@export("Java_kataru_Task_run0")
+pub fn task_run(env: u64, me: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let kind = j.read(j.field(me, jni.method(TASK, c"kind", c"Ljava/lang/String;")))
+            let a = j.field(me, jni.method(TASK, c"a", OBJECT))
+            let b = j.field(me, jni.method(TASK, c"b", OBJECT))
+            if kind == Kind.DoJob.name() {
+                provide { std.sys.SystemFs, Phone(j, a) } {
+                    provide { Api(j, connection_of(j, a), SHORT_MS) } {
+                        do_job(j, a, b)
+                    }
+                }
+            } else if kind == Kind.Refresh.name() || kind == Kind.RefreshShown.name() {
+                provide { std.sys.SystemFs, Phone(j, a) } {
+                    provide { Api(j, connection_of(j, a), SHORT_MS) } {
+                        refresh_all(j, a, j.read(b), kind == Kind.RefreshShown.name())
+                    }
+                }
+            } else if kind == Kind.Errand.name() {
+                provide { std.sys.SystemFs } {
+                    if (try std.json.decode<app.Errand>(j.read(b))) is .Ok(errand) {
+                        let to = if errand is .Connect { to: tried } { tried.clone() } else { connection_of(j, a) }
+                        provide { Api(j, to, LONG_MS) } {
+                            on_main(j, .Arrive, a, j.text(std.json.encode(app.Arrival.Answer { got: app.run(errand), errand: move errand })))
+                        }
+                    }
+                }
+            } else if kind == Kind.Register.name() {
+                provide { std.sys.SystemFs } {
+                    provide { Api(j, connection_of(j, a), SHORT_MS) } {
+                        register_phone(j, a, b)
+                    }
+                }
+            } else if kind == Kind.Tell.name() {
+                show_words(j, a, b)
+            } else {
+                provide { std.sys.SystemFs, Phone(j, a) } {
+                    show_on_screen(j, kind, a, b)
+                }
+            }
+        }
+    }
+}
+
+priv fn refresh_all(j: jni.Jni, context: u64, wanted: str, is_shown: bool) needs { app.Api, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    let files = files_of(j, context)
+    // What was heard here goes at once, and what was heard elsewhere once the list says so.
+    clear_heard(j, context)
+    let got = try { app.refresh(files)? } catch {
+        std.sys.IoError { kind, .. } => {
+            jni.note("the list was not kept: $kind")
+            .Kept
+        }
+    }
+    jni.note("the list: $got")
+    on_main(j, .ArriveFront, context, j.text(std.json.encode(app.Arrival.List { is_offline: got == .Kept, is_shown })))
+    if (try std.json.decode<app.Wanted>(wanted)) is .Ok(post) {
+        match app.after_refresh(files, post, got) {
+            .Play { id, scope } => play_post(j, context, id, scope)
+            .Say { words } => {
+                app.Phone.saw("play", [("item", post.id.clone()), ("missing", words.clone())])
+                app.Phone.tell(words)
+            }
+            _ => {}
+        }
+    }
+    if got == .FromServer {
+        clear_heard(j, context)
+        send_seen(files)
+    }
+    try {
+        if got == .FromServer {
+            app.sync_audio(files)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => jni.note("the audio was not kept: $kind")
+    }
+}
+
+priv fn show_on_screen(j: jni.Jni, kind: str, a: u64, b: u64) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    if kind == Kind.Arrive.name() {
+        bring(j, a, j.read(b))
+    } else if kind == Kind.ArriveFront.name() {
+        bring_to_front(j, j.read(b))
+    } else if kind == Kind.Redraw.name() {
+        redraw_front(j)
+    } else if kind == Kind.Tick.name() {
+        tick(j, a)
+    } else if kind == Kind.Fresh.name() {
+        freshen(j, a)
+    } else if kind == Kind.Press.name() {
+        press_on(j, a, j.read(b))
+    } else if kind == Kind.PushedAway.name() {
+        finish_push(j, a, b)
+    }
+}

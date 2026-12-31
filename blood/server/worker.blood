@@ -1,0 +1,55 @@
+/// Makes the articles one at a time, on a thread of its own, and between them keeps the agents up to date and
+/// the items within their time.
+namespace server
+
+/// How often an idle worker looks around though it was told of nothing: for articles still to be copied to the bucket, and
+/// items past their time.
+priv const IDLE_NS: u64 = 3_600_000_000_000
+
+/// How long it waits after a turn that failed, so that a full disk does not keep it spinning.
+priv const AFTER_TURN_FAILED_S: i64 = 60
+
+/// Makes the item that has waited longest, or updates the agents when none waits. False when there is neither to do.
+priv fn turn(app: App, making: Making) -> bool
+    needs { agents.Commands, clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { store.Error }
+{
+    keep_copies(app, making)
+    remove_old(app, making)
+    let .Some(item) = app.stored() { mut db => try store.take_next(mut db) }? else {
+        if keep_agents_new(app, making)? { return true }
+        // Not again at once: when they still do not tell, the next try is when the worker is woken or in an hour.
+        ask_what_is_missing(app, making)?
+        return false
+    }
+    log(.Info, "making an article", [("id", item.id.clone()), ("url", item.url.clone())])
+    let ended = match (try make(app, making, item)) {
+        .Ok(made) => {
+            let done = app.stored() { mut db => try store.complete(mut db, item.id, made.title, .Some(made.seconds)) }?
+            let _ = app.finished.try_send(())
+            done
+        },
+        .Err(.Failed { why }) => app.stored() { mut db => try store.fail_item(mut db, item.id, why) }?,
+        // Left as it is, for `requeue_interrupted` to put it back in line.
+        .Err(.CalledOff) => return true,
+    }
+    tell_phones(app, making, ended)
+    forget_old_runs(making)
+    clean_conversations(app, making)
+    true
+}
+
+/// Makes what is sent until the server stops.
+pub fn make_articles(app: App, making: Making) needs { agents.Commands, clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    // Also at the start: a version that drives a new agent offers its models without a day's wait.
+    look_at_agents(app, making)
+    while !app.stopping.token().is_cancelled() {
+        match (try turn(app, making)) {
+            .Ok(true) => (),
+            .Ok(false) => if app.queued.recv_timeout(IDLE_NS) is .Err(.Closed) { return },
+            .Err(f) => {
+                log(.Error, "the worker's turn failed", [("cause", "$f")])
+                std.sys.Clock.sleep(std.time.seconds(AFTER_TURN_FAILED_S))
+            },
+        }
+    }
+}

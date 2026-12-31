@@ -1,0 +1,97 @@
+/// The notifications that say what became of a post, as Google's push brings them, and what a tap on one does.
+namespace app
+
+/// What the server sends once a post is made or has failed. Empty is what it did not send.
+@derive(Eq, Show)
+pub struct Push {
+    pub id: str
+    pub status: str
+    pub title: str
+    pub error: str
+}
+
+/// What a tap asks of the app.
+@derive(Copy, Eq, Show)
+pub enum Tap {
+    Play
+    Read
+    /// Only opens the app, where the list begins with what failed.
+    Open
+}
+
+@derive(Eq, Show)
+pub struct Notice {
+    pub id: str
+    pub heading: str
+    pub words: str
+    pub tap: Tap
+    /// A second tap, with its own words beside the first.
+    pub button: Option<(Tap, str)>
+}
+
+/// None for a push that names no post.
+pub fn notice_of(push: Push) -> Option<Notice> {
+    if !contract.is_item_id(push.id) {
+        return .None
+    }
+    if push.status == "done" {
+        return .Some(Notice {
+            id: push.id.clone()
+            heading: "できました"
+            words: push.title.clone()
+            tap: .Play
+            button: .Some((.Read, "解説を読む"))
+        })
+    }
+    .Some(Notice { id: push.id.clone(), heading: "作れませんでした", words: push.error.clone(), tap: .Open, button: .None })
+}
+
+/// How a tap is written in what opens the app.
+pub fn Tap.name(tap: Tap) -> str {
+    match tap {
+        .Play => "play"
+        .Read => "read"
+        .Open => "open"
+    }
+}
+
+/// With what a screen was opened. Any other app may open this one with words of its own.
+pub struct Opening {
+    pub tap: str
+    pub id: str
+    /// Android had ended the screen, and gives it back.
+    pub is_restored: bool = false
+    /// From the list of recent apps, which opens it with the same words once more.
+    pub is_from_recents: bool = false
+}
+
+/// Whether the words are those of a tap.
+pub fn is_tap(opening: Opening) -> bool {
+    contract.is_item_id(opening.id) && (opening.tap == Tap.Play.name() || opening.tap == Tap.Read.name())
+}
+
+/// The presses that a tap stands for. Words that no tap has ask nothing, and no tap is followed twice.
+pub fn tapped(opening: Opening) -> Vec<Press> {
+    if opening.is_restored || opening.is_from_recents || !is_tap(opening) {
+        return []
+    }
+    if opening.tap == Tap.Play.name() {
+        [.Show { tab: .Listen }, .Play { id: opening.id.clone() }]
+    } else {
+        [.Read { id: opening.id.clone() }]
+    }
+}
+
+/// Which of the posts with a notification have been heard, so that it has nothing left to say.
+pub fn said(files: str, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let all = items(files)
+    [id.clone() for id in ids if item_of(all, id) is .Some(item) && item.listened]
+}
+
+/// Tells the server where to send its pushes for this phone. False if it does not know it now.
+pub fn register(token: str) -> bool needs { Api } {
+    let answer = try { Api.ask("POST", "/devices", std.json.encode(contract.Device { token: token.clone() }))? } catch {
+        Offline => return false
+    }
+    answer.status >= 200 && answer.status < 300
+}

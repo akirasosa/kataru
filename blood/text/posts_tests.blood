@@ -1,0 +1,23 @@
+namespace text
+
+test "a post is known by its id, however it is linked" {
+    for link in ["https://x.com/a/status/12", "http://twitter.com/a_1/status/12?s=20", "https://www.x.com/a/status/12/photo/1", "https://mobile.twitter.com/a/status/12"] {
+        assert post_id(link) == .Some("12")
+    }
+    for other in ["https://example.com/a/status/12", "https://x.com/a", "https://x.com/a/status/", "https://x.com//status/12", "see https://x.com/a/status/12", ""] {
+        assert post_id(other) is .None
+    }
+}
+
+test "what stands beside a sent URL is the note" {
+    let sent = Sent { url: "https://x.com/a/status/12", id: "12", note: "これ  面白い" }
+    assert sent_post("これ https://twitter.com/a/status/12?s=20&t=x 面白い\u{3000}") == .Some(sent)
+    assert sent_post("https://example.com https://x.com/a/status/12") == .Some(Sent { url: "https://x.com/a/status/12", id: "12", note: "https://example.com" })
+    assert sent_post("https://example.com/a") is .None
+}
+
+test "all the posts a text links are found" {
+    let links = "https://x.com/a/status/1 と https://http://x.com/b/status/2、https://x.com/c、https://twitter.com/z/status/1、https://x.com/a/status/3"
+    assert post_ids(links, 9) == ["1", "2", "3"]
+    assert post_ids(links, 2) == ["1", "2"]
+}

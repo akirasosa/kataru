@@ -1,0 +1,164 @@
+/// What stands for the outside in the tests of the services, and the tests of how it is asked.
+namespace clients
+
+/// What a service is to be asked, and what it answers.
+priv struct Exchange {
+    url: str
+    headers: Vec<(str, str)> = []
+    body: str = ""
+    body_type: str = "application/json"
+    limit_ms: u64 = 60_000
+    status: u16 = 200
+    answer: str = "{}"
+}
+
+/// Google's metadata server, and one service that has to be asked just what is expected of it.
+priv layer Outside(one: Exchange): Web {
+    fn ask(ask: Ask) -> Answer fails { Web.Error } {
+        if ask.url.starts_with("http://metadata.google.internal/computeMetadata/v1/") {
+            assert ask.in_cleartext && ask.headers == [("metadata-flavor", "Google")] && ask.most_bytes == 65_536 && ask.limit_ms == 5_000
+            return Answer { status: 200, body: std.bytes.of_str(if ask.url.ends_with("/project-id") { "proj" } else { "{\"access_token\":\"tok\",\"expires_in\":3599}" }) }
+        }
+        assert ask.url == one.url
+        assert ask.headers == one.headers && ask.in_cleartext == ask.url.starts_with("http://")
+        assert ask.body_type == one.body_type && ask.limit_ms == one.limit_ms && ask.most_bytes == 8_388_608
+        let sent = if ask.body is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }
+        assert sent == one.body
+        Answer { status: one.status, body: std.bytes.of_str(one.answer) }
+    }
+}
+
+priv layer Silent(why: Web.Error): Web {
+    fn ask(_ask: Ask) -> Answer fails { Web.Error } { fail why }
+}
+
+/// Every name is this machine.
+priv layer Here: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] }
+}
+
+priv fn is_whole(asked: str) -> bool { asked.ends_with("end") || (asked.starts_with("GET ") && asked.ends_with("\r\n\r\n")) }
+
+/// Answers one request after another on a socket, each with the next of `answers`, and gives back what was asked. A
+/// body that is sent has to end with "end".
+priv fn serve(listener: std.os.Fd, answers: [str]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let asked: Vec<str> = []
+    for answer in answers {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        let got = std.bytes.Bytes.new()
+        while !is_whole(std.text.from_utf8_lossy(got)) { if std.sys.Net.recv_upto(peer, mut got, 4_096)? == 0 { break } }
+        asked.push(std.text.from_utf8_lossy(got))
+        std.sys.Net.send(peer, std.bytes.of_str(answer))?
+    }
+    asked
+}
+
+/// Asks a server of this machine that gives `answers`, and tells what it was asked too. The address in `ask` is a path.
+priv fn asked_here(ask: Ask, answers: [str]) -> (Result<Answer, Web.Error>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let there = Ask { url: "http://here.test:$port${ask.url}", in_cleartext: true, ..ask.clone() }
+    scope {
+        let served = fork { serve(listener, answers) ?? [] }
+        let got = provide { http.TlsNone, Here } { try ask_network(there) }
+        (got, served.join_ok())
+    }
+}
+
+/// An answer as it goes over the network.
+priv fn says(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+
+priv fn moved(to: str) -> str { "HTTP/1.1 302 Found\r\nLocation: $to\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+
+test "nothing is sent in cleartext, nor what is no URL or header" {
+    provide { std.sys.Host, http.TlsNone, Here } {
+        assert (try ask_network(Ask { url: "http://example.com/" })) == .Err(.NotSent)
+        assert (try ask_network(Ask { url: "no url" })) == .Err(.NotSent)
+        assert (try ask_network(Ask { url: "https://example.com/", headers: [("a", "b\r\nc: d")] })) == .Err(.NotSent)
+    }
+}
+
+test "a name that leads to this machine is not called" {
+    provide { std.sys.Host, http.TlsNone, Here } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        assert (try ask_network(Ask { url: "https://here.test:$port/" })) == .Err(.NotReached)
+        // The first to have called is the one that calls now.
+        let own = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close(move own) ?? ()
+        std.sys.Net.send(own, std.bytes.of_str("own"))?
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut got, 16)?
+        assert std.text.from_utf8_lossy(got) == "own"
+    }
+}
+
+test "a page that has moved is followed, and its answer read whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (got, asked) = asked_here(Ask { url: "/日 本" }, [moved("/b?c=1"), moved("/日 本|\""), says("404 Not Found", "gone")])?
+        assert got == .Ok(Answer { status: 404, body: std.bytes.of_str("gone") })
+        assert asked[0].starts_with("GET /%E6%97%A5%20%E6%9C%AC HTTP/1.1\r\n") && asked[1].starts_with("GET /b?c=1 HTTP/1.1\r\n")
+        assert asked[2].starts_with("GET /%E6%97%A5%20%E6%9C%AC%7C%22 HTTP/1.1\r\n")
+        assert std.text.lower(asked[2]).contains("user-agent: kataru (personal reading list)\r\n")
+    }
+}
+
+test "the headers that are read are told, whatever their case, and no others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let answer = "HTTP/1.1 200 OK\r\nReplay-Nonce: n1\r\nX-Other: o\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        let got = asked_here(Ask { url: "/a", reads: ["replay-nonce", "retry-after"] }, [answer])?.0
+        assert got == .Ok(Answer { status: 200, body: std.bytes.of_str("ok"), headers: [("replay-nonce", "n1")] })
+        assert got is .Ok(told) && told.header("replay-nonce") == .Some("n1") && told.header("retry-after") == .None
+    }
+}
+
+test "a page that moves on and on is given up after five times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let answers: Vec<str> = Vec.filled(5, moved("/a"))
+        answers.push(says("200 OK", "here"))
+        assert asked_here(Ask { url: "/a" }, answers)?.0 == .Ok(Answer { status: 200, body: std.bytes.of_str("here") })
+        assert asked_here(Ask { url: "/a" }, Vec.filled(6, moved("/a")))?.0 == .Err(.NotReached)
+    }
+}
+
+test "a body and its key are sent, and go nowhere else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let post = Ask { url: "/a", headers: [("x-key", "k")], body: .Some(std.bytes.of_str("the end")), body_type: "text/markdown" }
+        let (got, asked) = asked_here(post, [moved("/b")])?
+        assert got == .Ok(Answer { status: 302, body: [] })
+        let lower = std.text.lower(asked[0])
+        assert lower.starts_with("post /a http/1.1\r\n") && lower.ends_with("\r\n\r\nthe end")
+        assert lower.contains("x-key: k\r\n") && lower.contains("content-type: text/markdown\r\n") && lower.contains("content-length: 7\r\n")
+        for alone in [Ask { url: "/a", headers: [("x-key", "k")] }, Ask { url: "/a", body: .Some(std.bytes.of_str("the end")) }] {
+            assert asked_here(alone, [moved("/b")])?.0 == .Ok(Answer { status: 302, body: [] })
+        }
+    }
+}
+
+test "an answer that is too large or cut short is none, but a refusal stays one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = Ask { url: "/", most_bytes: 4 }
+        assert asked_here(small, [says("200 OK", "1234")])?.0 == .Ok(Answer { status: 200, body: std.bytes.of_str("1234") })
+        assert asked_here(small, [says("200 OK", "12345")])?.0 == .Err(.TooLarge)
+        assert asked_here(small, [says("429 Too Many Requests", "12345")])?.0 == .Ok(Answer { status: 429, body: [] })
+        let cut = "\r\nContent-Length: 5\r\nConnection: close\r\n\r\n123"
+        assert asked_here(Ask { url: "/" }, ["HTTP/1.1 200 OK$cut"])?.0 == .Err(.Unreadable)
+        assert asked_here(Ask { url: "/" }, ["HTTP/1.1 404 Not Found$cut"])?.0 == .Ok(Answer { status: 404, body: [] })
+    }
+}
+
+test "an answer that does not come is given up" {
+    provide { std.sys.Host, http.TlsNone, Here } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close(move listener) ?? ()
+        let url = "http://here.test:${std.sys.Net.local_port(listener)?}/"
+        assert (try ask_network(Ask { url, in_cleartext: true, limit_ms: 100 })) == .Err(.TookTooLong)
+    }
+}

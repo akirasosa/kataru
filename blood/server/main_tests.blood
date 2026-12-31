@@ -1,0 +1,88 @@
+namespace server
+
+/// What the server says to one request sent as it is, up to the end of the connection.
+priv fn said_to(port: u16, asked: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let own = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close(move own) ?? ()
+    std.sys.Net.send(own, std.bytes.of_str(asked))?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(own, mut got, 65_536)? > 0 {}
+    std.text.from_utf8_lossy(got)
+}
+
+/// The answers to a page shared, an audio, a long body, and requests that send only the start of the body they promise.
+priv fn told_over_network(port: u16, id: str) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let end = "Host: a.example\r\nConnection: close\r\n"
+    let key = "Authorization: Bearer key\r\n"
+    let words = "{\"text\":\"${std.text.repeat("a", 60_000)}\"}"
+    let told = [
+        said_to(port, "GET /p/link HTTP/1.1\r\n$end\r\n")?,
+        said_to(port, "GET /api/items/$id/audio HTTP/1.1\r\n$end$key\r\n")?,
+        said_to(port, "POST /api/items HTTP/1.1\r\n$end${key}Content-Length: ${words.len()}\r\n\r\n$words")?,
+    ]
+    for line in ["POST /api/items", "POST /nowhere", "POST /p/link", "GET /p/link", "GET /robots.txt"] {
+        for body in ["Content-Length: 60000\r\n\r\na", "Transfer-Encoding: chunked\r\n\r\n", "Expect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n"] {
+            told.push(said_to(port, "$line HTTP/1.1\r\n${end}$body")?)
+        }
+    }
+    // Refused before they wait for a worker, which ends the connection though they did not ask for it.
+    for line in ["GET /api/search?q=a", "GET /api/items/$id/audio", "POST /mcp"] { told.push(said_to(port, "$line HTTP/1.1\r\nHost: a.example\r\n\r\n")?) }
+    told
+}
+
+test "the server answers over the network, on all of its threads, until it is told to stop" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, std.sys.Signals.Test, std.sys.Stdio.Capture, Topics([], 1.0) } {
+        let app = open_app(Config { port: 1, data: "/data" }, test_keys())?
+        defer app_closed(move app)
+        let id = finished(app, "本文", "audio.ogg")?
+        let shared = app.stored() { mut db => try store.share_item(mut db, id, "https://a.example", "link") }?
+        assert shared.share_id == .Some("link")
+        let signals = std.sys.Signals.open([.Term])?
+        defer { let _ = try signals.close() }
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move ports)
+        let (ended, told) = scope {
+            let asking = fork {
+                // Without this the test would wait for ever when an answer is not what it should be.
+                defer std.sys.Signals.Test.inject(.Term)
+                try told_over_network(ports.recv() ?? 0, id)
+            }
+            let ended = try answer_all(app, 0, signals) { port => { let _ = ports.try_send(port) } }
+            ports.close()
+            (ended, asking.join_ok())
+        }
+        assert ended is .Ok(_)
+        // The signal called the agents off, before anything that comes after the answers.
+        assert app.stopping.token().is_cancelled()
+        let .Ok(told) = told else { assert false; return }
+        assert told[0].contains("<p>本文</p>") && told[1].ends_with("\r\n\r\n0123456789") && told[2].contains("X の投稿の URL が見つかりません")
+        let early = ["401", "404", "404", "413", "413"]
+        for i in 0..15 { assert "$i ${told[3 + i][0..12]}" == "$i HTTP/1.1 ${early[i / 3]}" }
+        for i in 18..21 { assert told[i].starts_with("HTTP/1.1 401") && std.text.lower(told[i]).contains("connection: close") }
+        // Each is logged, once.
+        assert std.sys.Stdio.Capture.stderr_text()?.split("message=\"request\"").len() == 1 + told.len()
+    }
+}
+
+test "a server that stops waits for the commands of the agents, and not for ever" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let app = new_app()?
+        defer app_closed(move app)
+        for (running, waited) in [(0u64, 0u64), (1, AGENT_GRACE_NS)] {
+            app.running.with_mutex { mut n => n = running }
+            let from = std.sys.Clock.now()
+            wait_for_agents(app)
+            assert std.sys.Clock.now() - from == waited
+        }
+    }
+}
+
+test "the folders of the runs are closed before anything is made, and one that cannot be is told of" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let app = new_app()?
+        defer app_closed(move app)
+        std.sys.Fs.write("/runs", [])?
+        take_up(app, Making { runs: "/runs", in_units: true, ..test_making()? })?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("message=\"could not close the folder of a run\" name=\"/runs\"")
+    }
+}

@@ -1,0 +1,10 @@
+/// The server's data: the one SQLite file.
+Package {
+    name: "store"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "contract" }
+        Dep { name: "text" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

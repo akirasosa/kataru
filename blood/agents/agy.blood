@@ -1,0 +1,62 @@
+/// What agy is asked beside the articles: its models, its version, and to keep itself in order.
+namespace agents
+
+/// A model an agent offers. One offered at a single effort, such as an orchestrator, has none.
+@derive(Eq, Show)
+pub struct Offered { pub id: str, pub name: str, pub effort: Option<str> }
+
+priv const EFFORTS_IN_IDS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/// The name and the effort in a label such as `Gemini 4 Hydrogen (High)`.
+priv fn label_parts(label: str) -> Option<(str, str)> {
+    if !label.ends_with(")") { return .None }
+    let open: Option<u64> = try std.text.rfind(label, " (")
+    let at = open?
+    let effort = label[at + 2..label.len() - 1]
+    if effort.is_empty() || effort.contains("(") || effort.contains(")") { return .None }
+    .Some((label[..at].clone(), effort.clone()))
+}
+
+/// One line of `agy models`: an id, a tab and a label, with the effort at the end of both when there is one.
+priv fn agy_model(line: str) -> Option<Offered> {
+    let tab: Option<u64> = try std.text.find(line, "\t")
+    let at = tab?
+    let id = line[..at].trim().clone()
+    let label = line[at + 1..].trim()
+    if id.is_empty() || id.len() > NAME_BYTES || label.len() > NAME_BYTES { return .None }
+    if EFFORTS_IN_IDS.any({ effort => id.ends_with("-$effort") }) && label_parts(label) is .Some((name, effort)) {
+        return .Some(Offered { id, name: name.clone(), effort: .Some(effort.clone()) })
+    }
+    .Some(Offered { id, name: label.clone(), effort: .None })
+}
+
+/// The models this machine's agy account may use.
+pub fn agy_models(runs: str, stop: std.tasks.CancelToken) -> Vec<Offered> needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    let models: Vec<Offered> = []
+    for line in output(["agy", "models"], runs, ANSWER_S, stop)?.split("\n") {
+        if models.len() >= MOST_MODELS { break }
+        if agy_model(line) is .Some(m) { models.push(m) }
+    }
+    if models.is_empty() { fail .Failed { command: "agy models", why: "listed none" } }
+    models
+}
+
+pub fn agy_version(runs: str, stop: std.tasks.CancelToken) -> str needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    let version = output(["agy", "--version"], runs, ANSWER_S, stop)?.trim().split("\n")[0].clone()
+    if version.len() > NAME_BYTES { fail .Failed { command: "agy --version", why: "too long" } }
+    version
+}
+
+pub fn update_agy(runs: str, stop: std.tasks.CancelToken) needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    let _ = output(["agy", "update"], runs, UPDATE_S, stop)?
+}
+
+/// Its Remote Control service runs the old binary after an update until it is restarted.
+pub fn restart_agy(runs: str, stop: std.tasks.CancelToken) needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    let _ = in_own_folder("the restart of agy's daemon", runs, OUTPUT_BYTES) { folder => try Commands.restart("antigravity-cli-daemon.service", folder, stop) }?
+}
+
+/// Deletes the conversations older than two weeks, which pile up a run each.
+pub fn clean_agy(runs: str, stop: std.tasks.CancelToken) needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    let _ = output(["agy", "conversations", "clean", "--older-than", "14d", "--yes"], runs, ANSWER_S, stop)?
+}

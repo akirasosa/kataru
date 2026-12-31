@@ -1,0 +1,27 @@
+/// What the posts the user sends say, for the app to show until there is an article.
+namespace server
+
+/// How much of a post is shown.
+priv const PREVIEW_CHARS: u64 = 280
+
+priv fn source_of(post: clients.Post) -> contract.Source {
+    let title = if post.article is .Some(article) { article.title.clone() ?? "" } else { "" }
+    let words = post.text.clone() ?? ""
+    if words.is_empty() { words = title }
+    contract.Source { author: post.author.name.clone() ?? "", text: text.first_chars(words, PREVIEW_CHARS).clone() }
+}
+
+pub fn preview(app: App, sent: Sent) needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match (try clients.post(sent.status_id)) {
+        .Ok(post) => {
+            let kept = try app.stored() { mut db => try store.set_source(mut db, sent.id, source_of(post)) }
+            if kept is .Err(f) { log(.Warn, "no preview", [("id", sent.id.clone()), ("cause", "$f")]) }
+        },
+        .Err(e) => log(.Warn, "no preview", [("id", sent.id.clone()), ("cause", e.words())]),
+    }
+}
+
+/// Previews each post as it is sent, until the server stops.
+pub fn preview_posts(app: App) needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    while (try app.sent.recv()) is .Ok(sent) { preview(app, sent) }
+}

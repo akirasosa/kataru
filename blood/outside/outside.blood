@@ -1,0 +1,9 @@
+/// What stands behind `clients.Web` when the server runs.
+namespace outside
+
+/// Asks from any thread, each question with a TLS of its own.
+pub layer Network: clients.Web needs { openssl.Connections, openssl.Trust, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        provide { openssl.Tls } { clients.ask_network(ask)? }
+    }
+}

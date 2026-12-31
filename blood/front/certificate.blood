@@ -1,0 +1,113 @@
+/// Keeps a certificate that holds: from the folder when there is one, and from the authority before it runs out.
+namespace front
+
+/// How often the certificate is looked at.
+priv const LOOK_S: i64 = 3_600
+
+/// The waits after a failure, as Let's Encrypt advises, the last one for all that follow. It takes 5 failures an hour.
+priv const WAITS_S: [i64; 4] = [60, 600, 6_000, 21_600]
+
+/// A certificate for less than this, in seconds, is renewed when half its time is over, and any other at two thirds.
+priv const SHORT_S: i64 = 864_000
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn is_due(v: openssl.Validity, now: i64) -> bool {
+    let whole = v.until - v.from
+    now >= v.until - whole / (if whole < SHORT_S { 2 } else { 3 })
+}
+
+/// Writes a file that only this user reads, and that is there whole or not at all.
+priv fn keep_secret(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    match (try file.write_all(std.bytes.of_str(text))) {
+        .Ok(_) => file.commit_durable(.Stable)?,
+        .Err(e) => {
+            file.abort()
+            fail e
+        },
+    }
+}
+
+/// The key by which the authority knows us, made the first time.
+priv fn account_key(folder: str) -> str needs { openssl.Keys, std.sys.Fs } fails { Error } {
+    let path = "$folder/account.pem"
+    try {
+        if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+        if std.sys.Fs.exists(path)? { return std.sys.Fs.read_text(path)? }
+        let key = openssl.new_key()?
+        keep_secret(path, key)?
+        key
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { why: "the account's key could not be kept in $folder: $kind" },
+        std.Malformed => fail Error { why: "$path is not a key" },
+        openssl.Error => fail Error { why: "OpenSSL made no key" },
+    }
+}
+
+/// Where the certificate is kept. One from an authority for tests is not taken for one from another.
+priv fn certificate_path(front: Front) -> str fails { Error } {
+    let url = http.parse_url(front.authority) catch { _ => fail Error { why: "not an authority's address: ${front.authority}" } }
+    "${front.folder}/${front.host}@${url.host}.pem"
+}
+
+priv fn show_now(current: Mutex<Current>, pem: str) {
+    Mutex.with<Current, ()>(current) { mut c =>
+        c.pem = pem.clone()
+        c.changes += 1
+    }
+}
+
+/// The certificate as its keeper knows it.
+@derive(Copy)
+priv struct Keeping { holds: Option<openssl.Validity> = .None, failures: u64 = 0, is_kept: bool = true }
+
+/// Shows the certificate kept at `path`, if it is one for this host. Even one that ran out is better than none: it tells
+/// whoever looks what is wrong.
+priv fn take_up(front: Front, path: str, current: Mutex<Current>) -> Keeping needs { openssl.Keys, std.sys.Fs } {
+    let kept: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(pem) = kept else { return Keeping {} }
+    let holds = openssl.validity(pem, front.host)
+    if holds is .Some(_) { show_now(current, pem) }
+    Keeping { holds }
+}
+
+/// Writes the certificate shown to `path`. While that fails, each start would ask for another one, of which there are only
+/// so many a week.
+priv fn keep_shown(path: str, current: Mutex<Current>, mut k: Keeping) needs { Journal, std.sys.Fs } {
+    let pem = Mutex.with<Current, str>(current) { mut c => c.pem.clone() }
+    let kept = try keep_secret(path, pem)
+    k.is_kept = kept is .Ok(_)
+    if kept is .Err(e) { Journal.not_kept("${e.kind}") }
+}
+
+/// Asks for a certificate when that is due, and gives the seconds until the next look.
+priv fn look(front: Front, path: str, account: str, current: Mutex<Current>, mut k: Keeping, stop: std.tasks.CancelToken) -> i64
+    needs { Journal, clients.Web, openssl.Keys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    if !k.is_kept { keep_shown(path, current, mut k) }
+    if k.holds is .Some(v) { if !is_due(v, now_s()) { return LOOK_S } }
+    let pem = obtain(front.authority, front.host, account, stop) catch { AuthorityError { why } => {
+        if stop.is_cancelled() { return LOOK_S }
+        let wait = WAITS_S[std.num.min<u64>(k.failures, WAITS_S.len() - 1)]
+        k.failures += 1
+        Journal.not_renewed(why, if k.holds is .Some(v) { std.num.max(v.until - now_s(), 0) } else { 0 })
+        return wait
+    } }
+    k = Keeping { holds: openssl.validity(pem, front.host) }
+    show_now(current, pem)
+    Journal.renewed(if k.holds is .Some(v) { v.until } else { 0 })
+    keep_shown(path, current, mut k)
+    LOOK_S
+}
+
+/// Keeps a certificate shown until `stop`.
+priv fn keep_certificate(front: Front, path: str, account: str, current: Mutex<Current>, stop: std.tasks.CancelToken)
+    needs { Journal, clients.Web, openssl.Keys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let k = take_up(front, path, current)
+    while !stop.is_cancelled() {
+        let wait = look(front, path, account, current, mut k, stop)
+        let _ = stop.wait_timeout(wait.to_u64() * 1_000_000_000)
+    }
+}

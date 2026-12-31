@@ -1,0 +1,29 @@
+# See docs/docker.md.
+name: kataru
+services:
+  kataru:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    platform: linux/amd64
+    env_file: .env
+    # The server takes HTTPS itself when KATARU_HOST is set.
+    ports: ["80:80", "443:443"]
+    volumes:
+      - data:/data
+      - runs:/var/lib/kataru
+      - agent:/home/agent
+    # Root in here only starts the agents as their own user, stops them, and reads what they wrote.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, KILL, NET_BIND_SERVICE, SETGID, SETUID]
+    # An agent must not take the ports of HTTPS, which Docker leaves open to every user.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 1024
+    init: true
+    restart: unless-stopped
+    # An agent that is told to stop gets 30 seconds.
+    stop_grace_period: 60s
+volumes:
+  data:
+  runs:
+  agent:

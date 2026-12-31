@@ -1,0 +1,8 @@
+/// What the Android app does, apart from Android: it asks for what it needs of the phone through services, which
+/// `android` answers on a phone and the tests answer here.
+Package {
+    name: "app"
+    caps: []
+    deps: [Dep { name: "contract" }, Dep { name: "text" }]
+    test_caps: [.Fs, .Random]
+}

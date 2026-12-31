@@ -1,0 +1,30 @@
+/// Brings back a lost database from the bucket's copies of the articles, once they are in the items' folders.
+namespace server
+
+@derive(Eq, Show)
+pub struct Restored {
+    /// How many items the database did not have.
+    pub restored: u64
+    /// The folders whose item.json could not be used, each with why.
+    pub problems: Vec<str>
+}
+
+pub fn restore_items(mut db: bsqlite.Database, items_dir: str) -> Restored needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = Restored { restored: 0, problems: [] }
+    for entry in std.sys.Fs.list(items_dir)? {
+        match (try restore_one(mut db, items_dir, entry.name)) {
+            .Ok(is_new) => if is_new { made.restored += 1 },
+            .Err(RestoreError { why }) => made.problems.push("${entry.name}: $why"),
+        }
+    }
+    made
+}
+
+priv struct RestoreError { why: str }
+
+priv fn restore_one(mut db: bsqlite.Database, items_dir: str, id: str) -> bool needs { std.sys.Fs } fails { RestoreError } {
+    let bytes = std.sys.Fs.read("$items_dir/$id/item.json") catch { e => fail RestoreError { why: "item.json could not be read: ${e.kind}" } }
+    let item = std.json.decode_bytes<contract.Item>(bytes) catch { _ => fail RestoreError { why: "item.json holds no item" } }
+    if item.id != id { fail RestoreError { why: "the id is ${item.id}" } }
+    store.restore_item(mut db, item) catch { f => fail RestoreError { why: "$f" } }
+}

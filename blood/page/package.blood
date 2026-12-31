@@ -1,0 +1,9 @@
+/// An article's Markdown as a page.
+Package {
+    name: "page"
+    caps: []
+    deps: [
+        Dep { name: "text" }
+        Dep { name: "md", source: .Blood }
+    ]
+}

@@ -1,0 +1,47 @@
+namespace store
+
+test "the models are replaced as a whole, and the chosen one is kept apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_db("/kataru.db")?
+        defer bsqlite.Database.close(move db)
+        assert chosen_model(mut db)? is .None
+        choose_model(mut db, "a")?
+        choose_model(mut db, "b")?
+        assert chosen_model(mut db)? == .Some("b")
+        let again = open_db("/kataru.db")?
+        defer bsqlite.Database.close(move again)
+        assert chosen_model(mut again)? == .Some("b")
+        keep_models(mut db, [Model { id: "x", name: "X", effort: .None }])?
+        let listed: Vec<Model> = [Model { id: "b", name: "B", effort: .Some("high") }, Model { id: "a", name: "A", effort: .None }]
+        keep_models(mut db, listed)?
+        assert kept_models(mut db)? == listed
+    }
+}
+
+test "the day of the last good run is kept when one fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at(NOW_NS)
+        let db = open_db("/kataru.db")?
+        defer bsqlite.Database.close(move db)
+        assert last_run(mut db, "picks")? == JobRun {}
+        job_done(mut db, "picks", "2026-12-16")?
+        at(NOW_NS + DAY_NS)
+        job_failed(mut db, "picks", "offline")?
+        job_failed(mut db, "update", "no agy")?
+        assert last_run(mut db, "picks")? == JobRun { ran_on: .Some("2026-12-16"), at: .Some("2026-12-17T09:30:00+00:00"), error: .Some("offline") }
+        assert last_run(mut db, "update")?.ran_on is .None
+        job_done(mut db, "picks", "2026-12-17")?
+        assert last_run(mut db, "picks")?.error is .None
+    }
+}
+
+test "a phone is registered once, and forgotten" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_db("/kataru.db")?
+        defer bsqlite.Database.close(move db)
+        for token in ["b", "a", "b"] { add_device(mut db, token)? }
+        assert device_tokens(mut db)? == ["b", "a"]
+        remove_device(mut db, "b")?
+        assert device_tokens(mut db)? == ["a"]
+    }
+}

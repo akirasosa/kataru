@@ -1,0 +1,79 @@
+namespace agents
+
+/// Has a script stand in for agy, and runs it.
+priv fn child_ran(folder: str, script: str, limit_s: u64) -> Result<Ended, Error> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    put_script(folder, "agy", script)?
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let env = AgentEnv { path: path_of(folder), others: [("GREETING", "こん にちは")] }
+    provide { Commands.Children(env) } { try Commands.run(["agy", "-p", "題 と\n文"], folder, limit_s, never.token()) }
+}
+
+test "a child runs in its folder with what it is given alone, and what it says is logged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        assert child_ran(at, "echo \"$$1|$$2|$$GREETING|$$HOME|$$PWD\"; echo no >&2; exit 3", 10)? == .Ok(.Code(3))
+        assert said_in("$at/agy.log") == "-p|題 と\n文|こん にちは||$at\nno\n"
+    }
+}
+
+test "a child that ends leaves nothing running, even what will not stop when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        let stubborn = "(trap '' TERM; echo ready >ready; while :; do sleep 0.1; done) & echo $$! >child.pid; while [ ! -f ready ]; do sleep 0.01; done; exit 3"
+        assert child_ran(at, stubborn, 10)? == .Ok(.Code(3))
+        assert is_gone(said_in("$at/child.pid"))
+    }
+}
+
+test "a child is stopped at its limit with what it started, and may finish first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        assert child_ran(at, "trap 'echo kept >last; exit 0' TERM; sleep 30 & echo $$! >child.pid; wait", 1)? == .Ok(.TimedOut)
+        assert said_in("$at/last") == "kept\n" && is_gone(said_in("$at/child.pid"))
+    }
+}
+
+test "a child is called off with time to finish when the server is to stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        put_script(at, "agy", "trap 'echo kept >last; exit 0' TERM; sleep 30 & echo $$! >child.pid; touch ready; wait")?
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let ended = scope {
+            let running = fork { provide { Commands.Children(AgentEnv { path: path_of(at), others: [] }) } { try Commands.run(["agy"], at, 20, stop.token()) } }
+            let there = try appears("$at/ready")
+            stop.cancel()
+            assert there is .Ok(_)
+            running.join_ok()
+        }
+        assert ended == .Ok(.CalledOff)
+        assert said_in("$at/last") == "kept\n" && is_gone(said_in("$at/child.pid"))
+    }
+}
+
+test "a signal, a command this machine lacks, and one that cannot be started are told apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        assert child_ran(at, "echo made; kill -9 $$$$", 10)? == .Ok(.Signal("SIGKILL"))
+        assert said_in("$at/agy.log") == "made\n"
+        assert child_ran(at, "exec no-such-agent", 10)? == .Err(.Missing { command: "agy" })
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        provide { Commands.Children(AgentEnv { path: path_of(at), others: [] }) } {
+            assert (try Commands.run(["codex", "exec"], at, 1, never.token())) == .Err(.Missing { command: "codex" })
+            // The prompt stays out of what is told.
+            assert (try Commands.run(["agy", "-p", "秘密"], "$at/nowhere", 1, never.token())) == .Err(.Failed { command: "agy -p", why: "could not be run: No such file or directory" })
+        }
+    }
+}

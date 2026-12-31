@@ -1,0 +1,56 @@
+/// The fixtures are samples in the form that older apps and the copies in the bucket have.
+namespace contract
+
+/// Seen from blood/, where `blood test` is run.
+priv const FIXTURES: str = "contract/fixtures"
+
+/// A fixture as it is, and as it comes back from the type.
+priv fn both_ways<T: std.Json>(name: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let json = std.text.from_utf8_lossy(std.sys.Fs.read("$FIXTURES/$name.json")?)
+    let value: T = std.json.decode(json)?
+    (std.json.format_pretty(json)?, std.json.format_pretty(std.json.encode(value))?)
+}
+
+test "the fixtures come back unchanged, down to the order of the fields" {
+    provide { std.sys.SystemFs } {
+        let items = both_ways<Items>("items")?
+        assert items.0 == items.1
+        let candidates = both_ways<Candidates>("candidates")?
+        assert candidates.0 == candidates.1
+        let settings = both_ways<Settings>("settings")?
+        assert settings.0 == settings.1
+        let failure = both_ways<Failure>("failure")?
+        assert failure.0 == failure.1
+    }
+}
+
+test "an item of a later server is read, whatever it has more" {
+    let json: str = r#"{"id":"20261226-063012-9f3a","url":"u","status_id":null,"note":"","created_at":"t","status":"done","listened":true,"error":null,"later":{"a":[1]}}"#
+    let item: Item = std.json.decode(json)?
+    assert item.status is .Done && item.listened && item.title is .None
+}
+
+test "an unknown status is refused" {
+    let json: str = r#"{"id":"i","url":"u","status_id":null,"note":"","created_at":"t","status":"odd","listened":true,"error":null}"#
+    assert (try std.json.decode<Item>(json)) is .Err(_)
+}
+
+test "an update may say nothing" {
+    let update: Update = std.json.decode("{}")?
+    assert update.listened is .None && std.json.encode(update) == "{}"
+}
+
+test "events are read whatever they hold, and done is an empty object" {
+    let json: str = r#"{"events":[{"kind":"play","at":1},2]}"#
+    let events: Events = std.json.decode(json)?
+    assert events.events.len() == 2 && std.json.encode(events) == json
+    assert std.json.encode(Done {}) == "{}"
+}
+
+test "only an item's id is one" {
+    assert is_item_id("20261226-063012-9f3a")
+    for odd in ["", "i", "20261226-063012-9F3A", "20261226-063012-9f3", "20261226-063012-9f3a/", "2026122a-063012-9f3a",
+        "20261226_063012-9f3a", "../../../../etc/pass", "20261226-063012-9f3g"] {
+        assert !is_item_id(odd)
+    }
+}

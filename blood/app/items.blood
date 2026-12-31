@@ -1,0 +1,169 @@
+/// The list the app shows, kept on the phone so that the app opens with what it last had. All of it is in files under
+/// the app's own folder, `files`: Android ends the app at any time, and starts parts of it with no screen.
+///
+/// A mark, that a post was heard or is unheard again, waits here until the server has it, so a post heard offline stays
+/// heard.
+///
+/// The screen, the player and a refresh run on threads of their own. Each kind of work has a lock file, by which one
+/// waits for another.
+namespace app
+
+/// A mark that the server does not have yet.
+@derive(std.Json, Eq, Show)
+pub struct Mark {
+    pub id: str
+    pub listened: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refreshed {
+    FromServer
+    /// The kept list stands.
+    Kept
+}
+
+priv fn list_file(files: str) -> str {
+    "$files/items.json"
+}
+
+priv fn marks_file(files: str) -> str {
+    "$files/marks.json"
+}
+
+priv fn audio_dir(files: str) -> str {
+    "$files/audio"
+}
+
+/// Where the phone's own copy of a post's audio is, if it has one.
+pub fn audio_file(files: str, id: str) -> str {
+    "${audio_dir(files)}/$id"
+}
+
+/// What a file holds, or `none` if there is no such file or this version of the app cannot read it.
+priv fn kept<T: std.Json>(file: str, move none: T) -> T needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError | std.Malformed => return none
+    }
+    std.json.decode<T>(text) ?? none
+}
+
+/// The list as the server last gave it.
+priv fn kept_list(files: str) -> Vec<contract.Item> needs { std.sys.Fs } {
+    kept(list_file(files), contract.Items { items: [] }).items
+}
+
+/// The kept list, newest first, with the marks that wait.
+pub fn items(files: str) -> Vec<contract.Item> needs { std.sys.Fs } {
+    // First the marks: one that goes to the server meanwhile is in the list by then.
+    let waiting = marks(files)
+    let all = kept_list(files)
+    // An id names a file here, so it must be nothing else.
+    all.retain { item => contract.is_item_id(item.id) }
+    for mark in waiting {
+        for i in 0..all.len() {
+            if all[i].id == mark.id {
+                all[i].listened = mark.listened
+            }
+        }
+    }
+    all
+}
+
+priv fn marks(files: str) -> Vec<Mark> needs { std.sys.Fs } {
+    kept<Vec<Mark>>(marks_file(files), [])
+}
+
+priv fn change_marks(files: str, change: (mut Vec<Mark>) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$files/marks.lock", .Append)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let all = marks(files)
+    change(mut all)
+    std.sys.Fs.write(marks_file(files), std.bytes.of_str(std.json.encode(all)))?
+}
+
+/// Marks a post as heard, or as unheard again. The server learns of it at the next `refresh`.
+pub fn mark(files: str, id: str, listened: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_marks(files) { all =>
+        all.retain { one => one.id != id }
+        all.push(Mark { id: id.clone(), listened })
+    }?
+}
+
+/// Brings the marks to the server and its list here.
+pub fn refresh(files: str) -> Refreshed needs { Api, std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$files/refresh.lock", .Append)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    if !send_marks(files)? {
+        return .Kept
+    }
+    let answer = try { Api.ask("GET", "/items", "")? } catch { Offline => return .Kept }
+    // An answer that this app cannot read must not replace the list it has.
+    if answer.status != 200 || (try std.json.decode<contract.Items>(answer.body)) is .Err(_) {
+        return .Kept
+    }
+    std.sys.Fs.write(list_file(files), std.bytes.of_str(answer.body))?
+    .FromServer
+}
+
+/// False if the server could not take them now.
+priv fn send_marks(files: str) -> bool needs { Api, std.sys.Fs } fails { std.sys.IoError } {
+    for one in marks(files) {
+        let body = std.json.encode(contract.Update { listened: .Some(one.listened) })
+        let answer = try { Api.ask("POST", "/items/${one.id}", body)? } catch { Offline => return false }
+        // A 4xx would come again: the post is gone.
+        let settled = answer.status == 200 || (answer.status >= 400 && answer.status < 500)
+        if !settled {
+            return false
+        }
+        if answer.status == 200 {
+            // The mark goes before the server's new list comes, which may be never this time.
+            let all = kept_list(files)
+            for i in 0..all.len() {
+                if all[i].id == one.id {
+                    all[i].listened = one.listened
+                }
+            }
+            std.sys.Fs.write(list_file(files), std.bytes.of_str(std.json.encode(contract.Items { items: move all })))?
+        }
+        // One marked again meanwhile waits for the next refresh.
+        change_marks(files) { all => all.retain { other => other != one } }?
+    }
+    true
+}
+
+/// Keeps the audio of every finished post not yet heard on the phone, for listening with no signal, and no other.
+pub fn sync_audio(files: str) needs { Api, std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$files/audio.lock", .Append)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Who is at it already may take long. What this one would have fetched is left to the next.
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let wanted = [item.id.clone() for item in items(files) if is_unheard(item) && has_audio(item)]
+    std.sys.Fs.make_dir_all(audio_dir(files))?
+    for entry in std.sys.Fs.list(audio_dir(files))? {
+        if !wanted.contains(entry.name) {
+            std.sys.Fs.remove(audio_file(files, entry.name))?
+        }
+    }
+    for id in wanted {
+        if !std.sys.Fs.exists(audio_file(files, id))? {
+            // With no network the rest would fail the same way, and the next refresh goes on from here. A post whose audio
+            // the server does not give is passed over.
+            let _ = try { Api.download("/items/$id/audio", audio_file(files, id))? } catch { Offline => return }
+        }
+    }
+}
+
+/// Only finished posts have audio, and not those of a server on which no one reads aloud.
+pub fn has_audio(item: contract.Item) -> bool {
+    item.status == .Done && item.duration_sec != .Some(0)
+}
+
+/// Finished, and not heard yet, or read when it has no audio.
+pub fn is_unheard(item: contract.Item) -> bool {
+    item.status == .Done && !item.listened
+}

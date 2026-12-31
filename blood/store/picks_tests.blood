@@ -1,0 +1,20 @@
+namespace store
+
+priv fn left(title: str) -> Candidate {
+    Candidate { url: "https://example.com/$title", title: title.clone(), author: "HN", text: title.clone() }
+}
+
+test "a pick is remembered for 14 days, and only what the last run left" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at(NOW_NS)
+        let db = open_db("/kataru.db")?
+        defer bsqlite.Database.close(move db)
+        record_picks(mut db, [("u1", "1")], [left("old")])?
+        at(NOW_NS + 14 * DAY_NS)
+        assert recent_picks(mut db)? == [("u1", "1")]
+        at(NOW_NS + 14 * DAY_NS + 1_000_000_000)
+        record_picks(mut db, [("u2", "2")], [left("b"), left("a")])?
+        assert recent_picks(mut db)? == [("u2", "2")]
+        assert candidates(mut db)? == [left("b"), left("a")]
+    }
+}

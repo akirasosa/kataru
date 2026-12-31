@@ -1,0 +1,130 @@
+/// What plays and what comes after it: every post not yet heard, one after another, until none is left. A post started
+/// from its article plays alone.
+///
+/// The queue is kept in a file, since Android may end the app between two posts.
+namespace app
+
+/// Posts by id, and which of them plays.
+@derive(std.Json, Eq, Show)
+pub struct Queue {
+    pub ids: Vec<str>
+    pub at: u64
+    /// Nothing follows, whatever else is not heard yet.
+    pub is_alone: bool = false
+}
+
+/// The posts among which the user starts one.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Scope {
+    All
+    Sent
+    Picked
+    /// That post and no other, as from the screen of its article.
+    Alone
+}
+
+pub fn Scope.name(scope: Scope) -> str {
+    match scope {
+        .All => "all"
+        .Sent => "sent"
+        .Picked => "picked"
+        .Alone => "alone"
+    }
+}
+
+/// The scope by its name. Any other name is all posts.
+pub fn scope_of(name: str) -> Scope {
+    match name {
+        "sent" => .Sent
+        "picked" => .Picked
+        "alone" => .Alone
+        _ => .All
+    }
+}
+
+priv fn queue_file(files: str) -> str {
+    "$files/queue.json"
+}
+
+/// Empty if nothing was ever played.
+pub fn queue(files: str) -> Queue needs { std.sys.Fs } {
+    let q = kept(queue_file(files), Queue { ids: [], at: 0 })
+    if q.at < q.ids.len() { q } else { Queue { ids: [], at: 0 } }
+}
+
+pub fn keep_queue(files: str, q: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(queue_file(files), std.bytes.of_str(std.json.encode(q)))?
+}
+
+pub fn Queue.current(q: Queue) -> Option<str> {
+    if q.at < q.ids.len() { .Some(q.ids[q.at].clone()) } else { .None }
+}
+
+priv fn in_scope(item: contract.Item, scope: Scope) -> bool {
+    match scope {
+        .All => true
+        .Sent => item.picked is .None
+        .Picked => item.picked is .Some(_)
+        .Alone => false
+    }
+}
+
+/// The posts of `scope` not yet heard, in the order they play, with those that have no audio among them. What the user
+/// sent goes before what was picked.
+pub fn unheard_in(items: Vec<contract.Item>, scope: Scope) -> Vec<str> {
+    let ids: Vec<str> = []
+    for picked in [false, true] {
+        for item in items {
+            if in_scope(item, scope) && (item.picked is .Some(_)) == picked && is_unheard(item) {
+                ids.push(item.id.clone())
+            }
+        }
+    }
+    ids
+}
+
+/// The post `id`, then every other in `scope` not yet heard: first those below it, then those above, as on the screen.
+pub fn queue_from(items: Vec<contract.Item>, id: str, scope: Scope) -> Queue {
+    let ordered = unheard_in([item.clone() for item in items if has_audio(item)], scope)
+    // A post already heard, or of another scope, is followed by the whole of this one.
+    let at = ordered.find_index { one => one == id } ?? ordered.len()
+    let ids: Vec<str> = [id.clone()]
+    for i in 0..ordered.len() {
+        let one = ordered[(at + i) % ordered.len()].clone()
+        if one != id {
+            ids.push(move one)
+        }
+    }
+    Queue { ids: move ids, at: 0, is_alone: scope == .Alone }
+}
+
+/// The same queue after the list changed. Posts finished or skipped meanwhile join its end, and those heard leave it.
+/// What plays, and what played before it, stays.
+pub fn Queue.with_unheard(q: Queue, items: Vec<contract.Item>) -> Queue {
+    if q.is_alone {
+        return q.clone()
+    }
+    let unheard = [item.id.clone() for item in items if is_unheard(item) && has_audio(item)]
+    let ids = [q.ids[i].clone() for i in 0..q.ids.len() if i <= q.at || unheard.contains(q.ids[i])]
+    for id in unheard {
+        // One that was skipped stands before `at`, and comes again.
+        let is_ahead = false
+        for i in q.at..ids.len() {
+            is_ahead = is_ahead || ids[i] == id
+        }
+        if !is_ahead {
+            ids.push(id.clone())
+        }
+    }
+    Queue { ids: move ids, at: q.at }
+}
+
+/// The queue at the post before, or None at the first.
+pub fn Queue.previous(q: Queue) -> Option<Queue> {
+    if q.at > 0 { .Some(Queue { ids: q.ids.clone(), at: q.at - 1 }) } else { .None }
+}
+
+/// The queue at the next post, or None after the last.
+pub fn Queue.next(q: Queue) -> Option<Queue> {
+    if q.at + 1 < q.ids.len() { .Some(Queue { ids: q.ids.clone(), at: q.at + 1 }) } else { .None }
+}

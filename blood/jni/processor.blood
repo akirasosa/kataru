@@ -1,0 +1,22 @@
+/// What this library is answered when it asks the system which processor it runs on: arm64, the only one it is built for.
+///
+/// Blood asks, since some numbers of the kernel differ by processor. An emulator on an Intel machine translates arm64
+/// but answers with its own processor, and then saving a file fails. A phone names
+/// the same processor. Nothing here reads the other five names, which are left empty.
+namespace jni
+
+/// Six names of 65 bytes each, the fifth of which is the processor's.
+priv const NAME: u64 = 65
+priv const PROCESSOR: u64 = NAME * 4
+
+@export("uname")
+pub fn uname(out: std.ffi.MutPtr<u8>) -> i32 {
+    let name = b"aarch64"
+    provide { std.Unsafe } {
+        for i in 0..NAME * 6 {
+            let b = if i >= PROCESSOR && i < PROCESSOR + name.len() { name[i - PROCESSOR] } else { 0u8 }
+            out.write_at(i, b)
+        }
+    }
+    0
+}

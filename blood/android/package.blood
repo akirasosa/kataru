@@ -1,0 +1,12 @@
+/// The Android app: a library that Android calls through the classes of `android.classes`. What the app does is in
+/// `app`; here is only how it is done on Android.
+Package {
+    name: "android"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "app" }
+        Dep { name: "contract" }
+        Dep { name: "jni", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["Java_kataru_*", "kataru_player_*"] }
+}

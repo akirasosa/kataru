@@ -1,0 +1,23 @@
+namespace store
+
+test "a folder gives its article, and its newer audio first" {
+    provide { std.sys.MemFs } {
+        assert (try read_article("/items", "a")) == .Ok(.None) && audio_name("/items", "a") is .None
+        std.sys.Fs.make_dir_all("/items/a")?
+        std.sys.Fs.write("/items/a/article.md", std.bytes.of_str("本文"))?
+        std.sys.Fs.write("/items/a/audio.mp3", std.bytes.of_str("m"))?
+        assert (try read_article("/items", "a")) == .Ok(.Some("本文")) && audio_name("/items", "a") == .Some("audio.mp3")
+        std.sys.Fs.write("/items/a/audio.ogg", std.bytes.of_str("o"))?
+        assert audio_name("/items", "a") == .Some("audio.ogg")
+    }
+}
+
+test "what is kept takes the place of what was there" {
+    provide { std.sys.MemFs } {
+        for (article, audio) in [("前", "a"), ("後", "b")] {
+            keep_article("/items", "a", article, .Some(std.bytes.of_str(audio)))?
+            assert read_article("/items", "a")? == .Some(article.clone()) && std.sys.Fs.read("/items/a/audio.ogg")? == std.bytes.of_str(audio)
+        }
+        assert std.sys.Fs.list("/items/a")?.len() == 2
+    }
+}

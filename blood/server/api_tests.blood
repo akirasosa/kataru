@@ -1,0 +1,261 @@
+namespace server
+
+priv const NOW_NS: i64 = 1_797_413_400_000_000_000
+
+priv fn test_keys() -> Keys { Keys { api: "key", search: "reader", gemini: "g", judge: .None } }
+
+/// An app over an empty data folder.
+priv fn new_app() -> App needs { std.sys.Fs, std.sys.Clock.TestControl } fails { Error } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.nanos(NOW_NS.to_u64()))
+    open_app(Config { port: 1, data: "/data" }, test_keys())?
+}
+
+/// The answer to a request with the key, as its status and its text.
+priv fn ask_api(app: App, req: http.TestReq) -> (u16, str) needs { clients.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let res = answer_of(app, req.clone().bearer("key"))
+    (res.status, std.text.from_utf8_lossy(res.body))
+}
+
+priv fn answer_of(app: App, req: http.TestReq) -> http.TestRes needs { clients.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { Routes(app), http.WorkerLane.None } { http.call_exchange(req, http.Config { max_body: BODY_BYTES }) }
+}
+
+priv fn get(path: str) -> http.TestReq { http.TestReq.get(path) }
+
+priv fn post(path: str, json: str) -> http.TestReq { http.TestReq.post(path).body_json(json) }
+
+priv fn no(why: str) -> str { "{\"error\":\"$why\"}" }
+
+priv fn queued(app: App, status_id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
+    let new = store.NewItem { url: "https://x.com/a/status/$status_id", status_id: .Some(status_id.clone()) }
+    app.stored() { mut db => try store.submit(mut db, new) }?.item.id.clone()
+}
+
+/// An item that is done, with its article and its audio.
+priv fn finished(app: App, article: str, audio_name: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error, std.sys.IoError } {
+    let id = queued(app, "9")?
+    std.sys.Fs.make_dir_all("${app.items_dir}/$id")?
+    std.sys.Fs.write("${app.items_dir}/$id/article.md", std.bytes.of_str(article))?
+    std.sys.Fs.write("${app.items_dir}/$id/$audio_name", std.bytes.of_str("0123456789"))?
+    let _ = app.stored() { mut db => try store.complete(mut db, id, "題 <b>", .Some(1)) }?
+    id
+}
+
+test "only the key opens the API" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        for path in ["/api/items", "/api/candidates", "/api/items/x/audio", "/api/items/x/article"] {
+            for req in [get(path), get(path).bearer("wrong"), get(path).header("authorization", "Basic a2V5")] {
+                let res = answer_of(app, req)
+                assert res.status == 401 && res.body_text()? == no("unauthorized")
+            }
+        }
+        for req in [post("/api/items", "{\"text\":\"https://x.com/a/status/1\"}"), http.TestReq.delete("/api/items/x"), post("/api/devices", "{\"token\":\"t\"}")] { assert answer_of(app, req).status == 401 }
+        assert ask_api(app, get("/api/items")) == (200, "{\"items\":[]}")
+    }
+}
+
+test "there is nothing elsewhere" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        for req in [get("/"), get("/api/nothing"), http.TestReq.put("/api/items"), get("/p/none"), get("/p/a/b"), http.TestReq.options("/api/items")] {
+            let res = answer_of(app, req)
+            assert res.status == 404 && res.body_text()? == no("not found")
+        }
+    }
+}
+
+test "a post sent is queued, once, and its preview asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let (status, first) = ask_api(app, post("/api/items", "{\"text\":\"見て https://x.com/a/status/42?s=20\"}"))
+        let item = std.json.decode<contract.Item>(first)?
+        assert status == 201 && item.url == "https://x.com/a/status/42" && item.note == "見て"
+        let .Ok(sent) = app.sent.try_recv() else { assert false; return }
+        assert sent.id == item.id && sent.status_id == "42"
+        assert ask_api(app, post("/api/items", "{\"text\":\"https://twitter.com/a/status/42\"}")) == (200, first.clone())
+        assert app.sent.try_recv() is .Err(_)
+        assert ask_api(app, get("/api/items")) == (200, "{\"items\":[$first]}")
+        assert ask_api(app, post("/api/items", "{\"text\":\"https://x.com/a/status/43\"}")).0 == 201
+        assert std.json.decode<contract.Items>(ask_api(app, get("/api/items")).1)?.items.len() == 2
+        assert ask_api(app, post("/api/items", "{\"text\":\"no link\"}")) == (400, no("X の投稿の URL が見つかりません"))
+        for body in ["[1]", "", "{}", "{\"text\":1}"] { assert ask_api(app, post("/api/items", body)) == (400, no("bad request")) }
+        assert ask_api(app, post("/api/items", std.text.repeat("a", 65_537))).0 == 413
+    }
+}
+
+test "an item is marked as listened to, made again and removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let id = queued(app, "1")?
+        let path = "/api/items/$id"
+        for (body, listened) in [("{\"listened\":true}", true), ("{}", true), ("{\"listened\":false}", false)] {
+            let (status, text) = ask_api(app, post(path, body))
+            assert status == 200 && std.json.decode<contract.Item>(text)?.listened == listened
+        }
+        assert ask_api(app, post(path, "{\"listened\":1}")) == (400, no("bad request"))
+        let _ = app.stored() { mut db => try store.take_next(mut db) }?
+        assert ask_api(app, http.TestReq.delete(path)) == (409, no("作っている間は消せません"))
+        let _ = app.stored() { mut db => try store.fail_item(mut db, id, "壊れた") }?
+        let again = std.json.decode<contract.Item>(ask_api(app, http.TestReq.post("$path/retry")).1)?
+        assert again.status == .Queued && again.error is .None
+        assert ask_api(app, http.TestReq.delete(path)) == (200, "{}")
+        for req in [http.TestReq.delete(path), post(path, "{}"), http.TestReq.post("$path/retry"), http.TestReq.delete("/api/items/x"), http.TestReq.delete("/api/items/..%2e")] {
+            assert ask_api(app, req) == (404, no("not found"))
+        }
+    }
+}
+
+test "the candidates are listed, and one asked for is queued" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let known = queued(app, "7")?
+        let words = "${std.text.repeat("あ", 280)}い"
+        let left = [
+            store.Candidate { url: "https://a.example/1", title: "One", author: "a.example", text: words.clone() },
+            store.Candidate { url: "https://twitter.com/b/status/7", title: "Seven", author: "b", text: "" },
+        ]
+        app.stored() { mut db => try store.record_picks(mut db, [], left) }?
+        assert contract.is_item_id(known)
+        assert ask_api(app, get("/api/candidates")) == (200, "{\"candidates\":[{\"url\":\"https://a.example/1\",\"title\":\"One\",\"author\":\"a.example\"}]}")
+        assert ask_api(app, post("/api/candidates", "{\"url\":\"https://evil.example/\"}")) == (404, no("この候補はもうありません"))
+        let (status, text) = ask_api(app, post("/api/candidates", "{\"url\":\"https://a.example/1\"}"))
+        let item = std.json.decode<contract.Item>(text)?
+        assert status == 201 && item.picked == .Some(.Asked)
+        assert item.source == .Some(contract.Source { author: "a.example", text: std.text.repeat("あ", 280) })
+        assert ask_api(app, post("/api/candidates", "{\"url\":\"https://a.example/1\"}")) == (200, text)
+        assert ask_api(app, get("/api/candidates")) == (200, "{\"candidates\":[]}")
+    }
+}
+
+test "a done article is shared as a page for anyone, and its link kept out of the log" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let early = queued(app, "1")?
+        assert ask_api(app, http.TestReq.post("/api/items/$early/share").host("example.org")) == (409, no("まだできていません"))
+        let id = finished(app, "# 題\n\n本文 **太字**\n", "audio.ogg")?
+        let path = "/api/items/$id/share"
+        assert ask_api(app, http.TestReq.post(path).host("evil.org:x")).0 == 400
+        let item = std.json.decode<contract.Item>(ask_api(app, http.TestReq.post(path).host("example.org")).1)?
+        let share_id = item.share_id.clone() ?? ""
+        assert share_id.len() == 22 && item.page_url == .Some("https://example.org/p/$share_id")
+        let again = std.json.decode<contract.Item>(ask_api(app, http.TestReq.post(path).host("other.org:8443")).1)?
+        assert again.page_url == .Some("https://other.org:8443/p/$share_id")
+
+        let page = answer_of(app, get("/p/$share_id?utm_source=x"))
+        let html = page.body_text()?
+        assert page.status == 200 && html.contains("<title>題 &lt;b></title>") && html.contains("<strong>太字</strong>")
+        for (name, value) in [("content-type", "text/html; charset=utf-8"), ("x-robots-tag", "noindex"), ("referrer-policy", "no-referrer"), ("x-content-type-options", "nosniff")] {
+            assert page.header(name) == .Some(value)
+        }
+        assert (page.header("content-security-policy") ?? "").contains("default-src 'none'")
+        let looked = answer_of(app, http.TestReq.head("/p/$share_id"))
+        assert looked.status == 200 && looked.body.is_empty()
+
+        for spelling in ["/P/", "//p/", "/%70/", "/api/..%2fp/", "/api/x%2f"] { let _ = answer_of(app, get("$spelling$share_id")) }
+        let logged = std.sys.Stdio.Capture.stderr_text()?
+        assert logged.contains("path=\"/p/…\" status=\"200\"") && !logged.contains(share_id)
+    }
+}
+
+test "a host is a name, and maybe a port" {
+    for good in ["example.org", "a-b.c:8443", "127.0.0.1"] { assert "$good ${is_host(good)}" == "$good true" }
+    for bad in ["", ":80", "a:", "a:b", "evil.org/x", "a b", "日本.jp", "a:1:2", "user@a"] { assert "$bad ${is_host(bad)}" == "$bad false" }
+}
+
+test "machines may read only the pages shared" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let robots = answer_of(app, get("/robots.txt"))
+        assert robots.body_text()? == "User-agent: *\nAllow: /p/\nDisallow: /\n" && (robots.header("content-type") ?? "").starts_with("text/plain")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("path=\"/robots.txt\" status=\"200\"")
+    }
+}
+
+test "an article is a page, and its audio comes in parts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let path = "/api/items/${finished(app, "本文", "audio.ogg")?}"
+        let page = answer_of(app, get("$path/article").bearer("key"))
+        assert page.body_text()?.contains("<p>本文</p>") && page.header("x-robots-tag") is .None
+        // It was kept: the file is not read again.
+        std.sys.Fs.write("${app.items_dir}/${path["/api/items/".len()..]}/article.md", std.bytes.of_str("別"))?
+        assert answer_of(app, get("$path/article").bearer("key")).body == page.body
+
+        let whole = answer_of(app, get("$path/audio").bearer("key"))
+        assert whole.status == 200 && whole.body_text()? == "0123456789"
+        assert whole.header("content-type") == .Some("audio/ogg") && whole.header("accept-ranges") == .Some("bytes")
+        let part = answer_of(app, get("$path/audio").bearer("key").header("range", "bytes=2-4"))
+        assert part.status == 206 && part.body_text()? == "234" && part.header("content-range") == .Some("bytes 2-4/10")
+        let past = answer_of(app, get("$path/audio").bearer("key").header("range", "bytes=20-"))
+        assert past.status == 416 && past.header("content-range") == .Some("bytes */10")
+    }
+}
+
+test "the audio of an older item is an MP3" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let audio = answer_of(app, get("/api/items/${finished(app, "本文", "audio.mp3")?}/audio").bearer("key"))
+        assert audio.status == 200 && audio.header("content-type") == .Some("audio/mpeg")
+    }
+}
+
+test "there is no article and no audio before they are made" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let path = "/api/items/${queued(app, "1")?}"
+        assert ask_api(app, get("$path/article")) == (404, no("no article"))
+        assert ask_api(app, get("$path/audio")) == (404, no("no audio"))
+        // The router takes no path that hides a slash.
+        assert ask_api(app, get("/api/items/..%2Fx/audio")).0 == 400
+    }
+}
+
+test "what the app saw is logged, the middle of a long value cut" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let long = "${std.text.repeat("あ", 2_500)}${std.text.repeat("い", 2_500)}原因"
+        let body = "{\"events\":[{\"event\":\"play\",\"count\":2,\"a\\nb \":1,\"level\":\"x\\nlevel=ERROR\",\"error\":\"$long\"},\"not an object\"]}"
+        assert ask_api(app, post("/api/events", body)) == (200, "{}")
+        let told: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stderr_text()?.split("\n") { if line.contains("app event") { told.push(line.clone()) } }
+        assert told.len() == 1 && text.count_chars(told[0]) < 4_400
+        for part in ["app.event=\"play\"", "app.count=\"2\"", "app.a_b_=\"1\"", "app.level=\"x\\nlevel=ERROR\"", "あああ", "\\n…\\n", "原因\""] { assert "$part ${told[0].contains(part)}" == "$part true" }
+        assert ask_api(app, post("/api/events", "{\"events\":[${std.text.join(Vec.filled(101, "{}"), ",")}]}")) == (400, no("bad events"))
+        assert ask_api(app, post("/api/events", "{\"events\":{}}")) == (400, no("bad request"))
+    }
+}
+
+test "a phone is registered" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        for bad in ["", std.text.repeat("x", 4_097)] { assert ask_api(app, post("/api/devices", "{\"token\":\"$bad\"}")) == (400, no("bad token")) }
+        let longest = std.text.repeat("x", 4_096)
+        assert ask_api(app, post("/api/devices", "{\"token\":\"$longest\"}")) == (200, "{}")
+        assert app.stored() { mut db => try store.device_tokens(mut db) }? == [longest]
+    }
+}
+
+test "a database that fails is told of in the log alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        app.stored() { mut db => try { let _ = db.exec("DROP TABLE candidates") catch { e => fail store.Error.Sqlite(e) } } }?
+        assert ask_api(app, get("/api/candidates")) == (500, no("internal error"))
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("message=\"the store failed\" cause=")
+        assert ask_api(app, get("/api/items")).0 == 200
+    }
+}

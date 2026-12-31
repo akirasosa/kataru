@@ -1,0 +1,5 @@
+/// Writes `classes.dex`, the file of an Android app that holds its Java classes.
+Package {
+    name: "dex"
+    caps: []
+}

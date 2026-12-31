@@ -1,0 +1,6 @@
+{
+  "candidates": [
+    { "url": "https://example.com/b", "title": "A new model for speech", "author": "Techmeme" },
+    { "url": "https://example.com/c", "title": "Show HN: A tiny database", "author": "Hacker News" }
+  ]
+}

@@ -1,0 +1,85 @@
+/// X posts by their links.
+namespace text
+
+priv struct Found {
+    author: str
+    id: str
+    /// Where the digits end in the text.
+    to: u64
+}
+
+priv fn digits_end(s: str, at: u64) -> u64 {
+    let end = at
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    end
+}
+
+priv fn word_end(s: str, at: u64) -> u64 {
+    let end = at
+    while end < s.len() && (std.text.is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') { end += 1 }
+    end
+}
+
+priv fn past(s: str, at: u64, part: str) -> Option<u64> {
+    if std.text.matches_at(s, at, part) { .Some(at + part.len()) } else { .None }
+}
+
+/// `https?://(www.|mobile.)?(x|twitter).com/<author>/status/<digits>` starting at `at`.
+priv fn post_at(s: str, at: u64) -> Option<Found> {
+    let p = past(s, at, "https://") ?? past(s, at, "http://")?
+    p = past(s, p, "www.") ?? past(s, p, "mobile.") ?? p
+    p = past(s, p, "x.com/") ?? past(s, p, "twitter.com/")?
+    let author_end = word_end(s, p)
+    if author_end == p { return .None }
+    let from = past(s, author_end, "/status/")?
+    let to = digits_end(s, from)
+    if to == from { return .None }
+    .Some(Found { author: s[p..author_end].clone(), id: s[from..to].clone(), to })
+}
+
+/// The id of the post a link leads to; none for a page elsewhere.
+pub fn post_id(link: str) -> Option<str> {
+    match post_at(link, 0) { .Some(p) => .Some(p.id), .None => .None }
+}
+
+/// A post the user sent, with what they wrote beside its URL.
+@derive(Eq, Show)
+pub struct Sent {
+    pub url: str
+    pub id: str
+    pub note: str
+}
+
+/// The first post whose URL is in what the X app shares, with the rest of the text as the note.
+pub fn sent_post(text: str) -> Option<Sent> {
+    let at: u64 = 0
+    while (try std.text.find_from(text, "http", at)) is .Ok(found) {
+        if post_at(text, found) is .Some(p) {
+            let end = p.to
+            for c in text[p.to..].chars() {
+                if is_blank_char(c) { break }
+                end += char_len(c)
+            }
+            let note = trimmed("${text[0..found]}${text[end..]}").clone()
+            return .Some(Sent { url: "https://x.com/${p.author}/status/${p.id}", id: p.id.clone(), note })
+        }
+        at = found + 4
+    }
+    .None
+}
+
+/// The ids of the posts a text links, each once, up to so many.
+pub fn post_ids(text: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while (try std.text.find_from(text, "http", at)) is .Ok(found) {
+        if out.len() >= most { break }
+        if post_at(text, found) is .Some(p) {
+            at = p.to
+            if !out.contains(p.id) { out.push(p.id) }
+        } else {
+            at = found + 4
+        }
+    }
+    out
+}

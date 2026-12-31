@@ -1,0 +1,87 @@
+namespace front
+
+/// What `run` stands in front of, and as whom.
+pub struct Front {
+    /// The name people come by, in small letters. Whoever asks for another is turned away.
+    pub host: str
+    /// Where the server speaks plain HTTP on this machine.
+    pub server_port: u16
+    /// Where the account's key and the certificates are kept, for this user alone. Made when it is not there.
+    pub folder: str
+    /// The directory of the authority that is asked for certificates.
+    pub authority: str = LETS_ENCRYPT
+    pub https_port: u16 = 443
+    /// Where the authority looks for the proof that the host is ours: it knows no other port than 80.
+    pub http_port: u16 = 80
+}
+
+pub const LETS_ENCRYPT: str = "https://acme-v02.api.letsencrypt.org/directory"
+
+/// Why there is no front.
+@derive(Eq, Show)
+pub struct Error { pub why: str }
+
+/// Told what happens, for the log of whoever runs the front.
+pub shareable service Journal {
+    /// A certificate was given, and holds until then, in seconds since 1970.
+    fn renewed(until: i64)
+    /// There is no new certificate, for the reason given; the one shown, if any, holds for so many more seconds.
+    fn not_renewed(why: str, left_s: i64)
+    /// The certificate shown could not be written to the folder, for the reason given. That is tried again each hour.
+    fn not_kept(why: str)
+}
+
+/// The certificate shown, with its key, and how often it was changed.
+priv struct Current { pem: str = "", changes: u64 = 0 }
+
+/// The name of a host, which goes into requests, file names and answers as it is.
+priv fn is_name(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains(".") { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for b in std.bytes.of_str(label) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    }
+    true
+}
+
+priv fn listen(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {}) catch { e => fail Error { why: "could not listen on $port: ${e.kind}" } }
+    match (try std.sys.Net.set_nonblocking(listener, true)) {
+        .Ok(_) => move listener,
+        .Err(e) => {
+            std.sys.Net.close(move listener) ?? ()
+            fail Error { why: "could not listen on $port: ${e.kind}" }
+        },
+    }
+}
+
+/// Takes HTTPS for the server until `stop`, and then until those who are connected are done, for a few seconds at most.
+/// It also keeps the certificate: the first one is asked for at once, and each is renewed in time. What goes wrong with
+/// that is told to the `Journal` and tried again; it fails only when it cannot take connections at all.
+pub fn run(front: Front, stop: std.tasks.CancelToken)
+    needs { Journal, clients.Web, openssl.Keys, openssl.Guests, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Error }
+{
+    // OpenSSL writes with write(2), which would end the program when a client has gone.
+    std.sys.Process.ignore_sigpipe()
+    if !is_name(front.host) { fail Error { why: "not a host's name: ${front.host}" } }
+    let path = certificate_path(front)?
+    let account = account_key(front.folder)?
+    let answers = thumbprint(account) catch { _ => fail Error { why: "the account's key cannot be used" } }
+    let https = listen(front.https_port)?
+    defer std.sys.Net.close(move https) ?? ()
+    let http = listen(front.http_port)?
+    defer std.sys.Net.close(move http) ?? ()
+    let current = Mutex.new<Current>(Current {})
+    defer { let _ = Mutex.into_inner(move current) }
+    // Not `stop`: the doors may also fail, and then nothing else would end the keeping.
+    let closed = std.tasks.CancelSource.new()
+    defer closed.close()
+    let ended = scope {
+        let keeping = fork { keep_certificate(front, path, account, current, closed.token()) }
+        let ended = try serve(front, answers, https, http, current, stop)
+        closed.cancel()
+        keeping.join_ok()
+        ended
+    }
+    ended?
+}

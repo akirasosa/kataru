@@ -1,0 +1,23 @@
+namespace clients
+
+test "the judge reads the start of an article, and its answer goes from 0 to 1" {
+    let asked = Exchange {
+        url: "https://api.cloudflare.com/client/v4/accounts/acc/ai/run/@cf/cloudflare/clairic-flash",
+        headers: [("authorization", "Bearer t")],
+        body: "{\"model\":\"clairic-flash\",\"state\":\"問い: 話\\n\\n記事のタイトル: 題\\n\\n記事:\\n${std.text.repeat("あ", 3_000)}\",\"fields\":{\"relevance\":{\"type\":\"estimate\",\"min\":0,\"max\":10,\"step\":1,\"instructions\":\"$RELEVANCE\"}}}",
+        limit_ms: 5_000,
+        answer: "{\"success\":true,\"result\":{\"answers\":{\"relevance\":{\"mean\":7.5}}}}",
+    }
+    let keys = Cloudflare { account: "acc", token: "t" }
+    let article = std.text.repeat("あ", 3_001)
+    provide { Outside(asked.clone()) } { assert relevance(keys, "話", "題", article)? == 0.75 }
+    for wrong in ["10.5", "-0.1", "1e308", "null"] {
+        asked.answer = "{\"success\":true,\"result\":{\"answers\":{\"relevance\":{\"mean\":$wrong}}}}"
+        provide { Outside(asked.clone()) } { assert (try relevance(keys, "話", "題", article)) is .Err(_) }
+    }
+    asked.answer = "{\"success\":false,\"errors\":[\"話\"]}"
+    provide { Outside(asked.clone()) } { assert (try relevance(keys, "話", "題", article)) == .Err(Error { asked: "a search's judge", why: "did not succeed" }) }
+    // The search is not told on.
+    asked.status = 500
+    provide { Outside(asked) } { assert (try relevance(keys, "話", "題", article)) == .Err(Error { asked: "a search's judge", why: "HTTP 500", status: .Some(500) }) }
+}

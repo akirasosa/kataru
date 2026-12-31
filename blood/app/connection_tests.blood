@@ -1,0 +1,56 @@
+namespace app.tests
+
+/// The address that is tried for one that was typed, or "" if none is.
+priv fn tried(address: str, key: str) -> str needs { std.sys.Fs } {
+    let screen = app.connect_screen(app.Connection { address: address.clone(), key: key.clone() })
+    if then(screen, .Connect) is .Run { errand: .Connect { to } } { "${to.address} ${to.key}" } else { "" }
+}
+
+test "the connection typed on the phone goes before the one in the build" {
+    provide { std.sys.MemFs() } {
+        let built = app.Connection { address: "https://built.example", key: "b" }
+        assert app.connection("/files", built) == built
+        let typed = app.Connection { address: "https://typed.example", key: "t" }
+        std.sys.Fs.make_dir_all("/files")?
+        app.keep_connection("/files", typed)?
+        assert app.connection("/files", built) == typed
+    }
+}
+
+test "the key goes to a bare https server alone" {
+    provide { std.sys.MemFs() } {
+        assert tried(" Wiki.Example.com/ ", " k ") == "https://wiki.example.com k"
+        assert tried("https://wiki.example.com:8443", "k") == "https://wiki.example.com:8443 k"
+        for address in ["", "https://", "http://wiki.example.com", "wiki.example.com/api", "me@wiki.example.com"] {
+            assert tried(address, "k") == ""
+        }
+        for key in ["", "鍵", "a\nb"] {
+            assert tried("wiki.example.com", key) == ""
+        }
+    }
+}
+
+test "a connection is taken once the server answered as kataru does, and typing leaves the fields as they were drawn" {
+    provide { std.sys.MemFs() } {
+        let screen = app.connect_screen(app.Connection {})
+        let drawn = shown(screen, .None).note
+        for (entry, text) in [(app.Entry.Address, "wiki.example.com"), (app.Entry.Key, "k")] {
+            screen = app.pressed("/files", screen, .Enter { entry, text: text.clone() }).0
+        }
+        assert shown(screen, .None).note == drawn && shown(screen, .None).keeps_keyboard
+        // Android ended the app, and draws the fields anew.
+        assert std.json.encode(shown(app.reopened(screen, false), .None).note).contains("wiki.example.com")
+        for (status, body) in [(0i64, ""), (401i64, "{}"), (404i64, ""), (200i64, "<html>")] {
+            provide { FakeApi(status, body.clone()) } {
+                let (_during, after, next) = asked(screen, .Connect)
+                assert next == .Nothing && after.reading is .Failed
+                assert after.form.typed == screen.form.typed
+            }
+        }
+        provide { FakeApi(200, "{\"items\":[]}") } {
+            let (during, _after, next) = asked(screen, .Connect)
+            assert shown(during, .None).rows == [.Spinner] && !shown(during, .None).keeps_keyboard
+            assert next == .Connected { to: app.Connection { address: "https://wiki.example.com", key: "k" } }
+        }
+    }
+}

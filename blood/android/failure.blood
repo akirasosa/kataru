@@ -1,0 +1,14 @@
+/// What `dex` calls when a function of this library broke a rule of Blood's and was ended halfway.
+namespace android
+
+/// The app ends as it would for an error in Java, with the class and method in the log. `text` is where Blood keeps its
+/// own account: "trap: bounds_check in ... at ...". Calling this function has emptied it, by a 0 in place of its first
+/// letter, so the rest is read.
+@export("Java_kataru_Failure_failed")
+pub fn failure_failed(env: u64, _class: u64, text: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            jni.Jni { env }.throw("Blood: t${jni.text_after_first(text)}")
+        }
+    }
+}

@@ -1,0 +1,95 @@
+namespace server
+
+/// Google Cloud, which notes each notification and each file put in a bucket, and reads aloud. What has one of `down` in
+/// its URL or body fails; a phone named "gone" is not there.
+priv layer GoogleCloud(down: Vec<str>): clients.Web, Asked {
+    let told: Shared<Mutex<str>> = Shared.new_mutex("")
+    fn note(what: str) { told.with_mutex { mut all => all.push("$what\n") } }
+    fn seen() -> str { told.with_mutex { mut all => std.mem.replace(mut all, "") } }
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        let body = std.text.from_utf8_lossy(ask.body ?? [])
+        for part in down { if ask.url.contains(part) || body.contains(part) { return clients.Answer { status: 500, body: [] } } }
+        if ask.url.ends_with("/project-id") { return clients.Answer { status: 200, body: std.bytes.of_str("project") } }
+        if ask.url.starts_with("http://metadata.") { return clients.Answer { status: 200, body: std.bytes.of_str("{\"access_token\":\"t\"}") } }
+        if ask.url.contains("texttospeech") {
+            let audio = ""
+            let ogg = ogg_of("a")
+            std.enc.push_base64(mut audio, ogg, ogg.len(), .Standard)
+            return clients.Answer { status: 200, body: std.bytes.of_str("{\"audioContent\":\"$audio\"}") }
+        }
+        if body.contains("\"token\":\"gone\"") { return clients.Answer { status: 404, body: [] } }
+        told.with_mutex { mut all => all.push("${ask.url} ${ask.body_type} $body\n") }
+        clients.Answer { status: 200, body: [] }
+    }
+}
+
+priv fn devices(app: App) -> Vec<str> needs { std.sys.Fs } fails { store.Error } { app.stored() { mut db => try store.device_tokens(mut db) }? }
+
+priv fn registered(app: App, tokens: [str]) needs { std.sys.Fs } fails { store.Error } {
+    for token in tokens { app.stored() { mut db => try store.add_device(mut db, token) }? }
+}
+
+/// The phones told, with what.
+priv fn told_phones() -> Vec<str> needs { Asked } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for line in Asked.seen().split("\n") {
+        if !line.starts_with("https://fcm.googleapis.com/v1/projects/project/messages:send ") { continue }
+        let sent = member(std.json.decode<std.json.Value>(line[std.text.find(line, "{") ?? 0..])?, "message") ?? .Null
+        let data = member(sent, "data") ?? .Null
+        let words = ["id", "status", "title", "error"].to_vec().map { name => text_member(data, name) ?? "-" }
+        all.push("${text_member(sent, "token") ?? ""}: ${std.text.join(words, "|")}")
+    }
+    all
+}
+
+test "every phone is told of what the user sent, or asked for and could not have" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, GoogleCloud([]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let making = test_making()?
+        registered(app, ["phone", "tablet"])?
+        let id = queued(app, "1")?
+        tell_phones(app, making, app.stored() { mut db => try store.complete(mut db, id, "題", .Some(1)) }?)
+        assert told_phones()? == ["phone: $id|done|題|", "tablet: $id|done|題|"]
+        let asked_for = contract.Item { picked: .Some(.Asked), ..app.stored() { mut db => try store.fail_item(mut db, id, "理由") }? }
+        tell_phones(app, making, asked_for)
+        assert told_phones()?[0] == "phone: $id|failed|題|理由"
+        // The picker's own ends quietly, and a machine that is not the VM tells nobody.
+        for picked in [contract.Pick.Similar, .Surprise] { tell_phones(app, making, contract.Item { picked: .Some(picked), ..asked_for.clone() }) }
+        tell_phones(app, Making { on_vm: false, ..making }, asked_for)
+        assert Asked.seen() == ""
+    }
+}
+
+test "a phone that is gone is forgotten, and one that fails keeps nobody from being told" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, GoogleCloud(["tablet"]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        registered(app, ["gone", "tablet", "another"])?
+        tell_phones(app, test_making()?, an_item(app)?)
+        assert devices(app)? == ["tablet", "another"]
+        let told = told_phones()?
+        assert told.len() == 1 && told[0].starts_with("another: ")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("could not notify a phone")
+    }
+}
+
+/// A database that forgets no phone.
+priv layer KeepsPhones: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 28 }, "")
+    }
+    ..
+}
+
+test "the others are told when a phone that is gone cannot be forgotten" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, GoogleCloud([]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        registered(app, ["gone", "tablet"])?
+        let item = an_item(app)?
+        provide { KeepsPhones } { tell_phones(app, test_making()?, item) }
+        assert told_phones()?.len() == 1 && devices(app)? == ["gone", "tablet"]
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("could not forget a phone that is gone")
+    }
+}

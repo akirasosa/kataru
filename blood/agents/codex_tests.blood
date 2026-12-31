@@ -1,0 +1,49 @@
+namespace agents
+
+/// A model of codex's catalog.
+priv fn listed(slug: str, more: str) -> str { "{\"slug\":\"$slug\",\"display_name\":\"${std.text.upper(slug)}\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"}]$more}" }
+
+/// The ids codex offers when it is signed in with these in its catalog, or why there are none.
+priv fn offered_of(models: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_scripts([("codex", "[ \"$$1\" = login ] && exit 0\ncat <<'END'\n{\"models\":[${std.text.join(models.to_vec(), ",")}]}\nEND")]) { at, stop =>
+        provide { Commands.Children(children_of(at)) } {
+            match (try codex_models("$at/runs", stop)) {
+                .Ok(.Some(all)) => std.text.join(all.map { m => "${m.id}|${m.name}|${m.effort ?? "-"}" }, " "),
+                .Ok(.None) => "signed out",
+                .Err(e) => e.words(),
+            }
+        }
+    }?
+}
+
+test "codex offers the newest it shows of each family, at the efforts fit for a post" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let many = "{\"slug\":\"gpt-a\",\"display_name\":\"GPT-A\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"xhigh\"},{\"effort\":\"ultra\"}],\"more\":1}"
+        let hidden = "{\"slug\":\"gpt-7-sol\",\"display_name\":\"7\",\"visibility\":\"hide\",\"priority\":1,\"supported_reasoning_levels\":[]}"
+        assert offered_of([many, hidden.clone()])? == "codex/gpt-a/low|GPT-A|Low codex/gpt-a/xhigh|GPT-A|XHigh"
+        assert offered_of([listed("gpt-6-sol", ",\"priority\":8"), hidden, listed("gpt-6.2-sol", ",\"priority\":3"), listed("gpt-6-luna", ",\"priority\":9")])? == "codex/gpt-6.2-sol/low|GPT-6.2-SOL|Low codex/gpt-6-luna/low|GPT-6-LUNA|Low"
+        assert offered_of([])? == "codex debug models: listed none"
+        assert offered_of(["1"])? == "codex debug models: no catalog"
+    }
+}
+
+test "codex that is signed out is told from one that does not answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (script, want) in [("echo 'Not logged in' >&2; exit 1", "signed out"), ("kill -9 $$$$", "codex login: SIGKILL: "), ("echo 'Error loading' >&2; exit 1", "codex login: exit 1: Error loading")] {
+            let got = with_scripts([("codex", script.clone())]) { at, stop =>
+                provide { Commands.Children(children_of(at)) } { match (try codex_models("$at/runs", stop)) { .Ok(.None) => "signed out", .Ok(_) => "models", .Err(e) => e.words() } }
+            }?
+            assert got == want
+        }
+    }
+}
+
+test "a catalog that repeats itself or goes on for ever gives few models" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let twice = "{\"slug\":\"gpt-a\",\"display_name\":\"A\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"low\"}]}"
+        assert offered_of([twice, listed(std.text.repeat("b", NAME_BYTES + 1), "")])? == "codex/gpt-a/low|A|Low"
+        let many: Vec<str> = []
+        for n in 0..500 { many.push(listed("m$n", "")) }
+        assert offered_of(many)?.split(" ").len() == MOST_MODELS
+    }
+}

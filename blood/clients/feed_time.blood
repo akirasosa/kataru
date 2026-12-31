@@ -1,0 +1,95 @@
+namespace clients
+
+priv fn number_in(s: str, least: i64, most: i64) -> Option<i64> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return .None } }
+    let n = std.num.parse_i64(s) ?? return .None
+    if n >= least && n <= most { .Some(n) } else { .None }
+}
+
+/// The minutes a zone such as +0900 or GMT is ahead. Without one, the time is UTC.
+priv fn zone_minutes(zone: str) -> Option<i64> {
+    let hours: i64 = match zone {
+        "" | "gmt" | "ut" | "utc" | "z" => 0,
+        "est" | "cdt" => -5,
+        "edt" => -4,
+        "cst" | "mdt" => -6,
+        "mst" | "pdt" => -7,
+        "pst" => -8,
+        _ => {
+            let digits = zone.replace("gmt", "").replace("utc", "").replace(":", "")
+            if digits.len() != 5 || (digits.byte(0) != '+' && digits.byte(0) != '-') { return .None }
+            let minutes = number_in(digits[1..3], 0, 23)? * 60 + number_in(digits[3..5], 0, 59)?
+            return .Some(if digits.byte(0) == '-' { -minutes } else { minutes })
+        },
+    }
+    .Some(hours * 60)
+}
+
+/// The seconds of `05:44:39` or `05:44` into its day; a fraction is dropped.
+priv fn clock_seconds(clock: str) -> Option<i64> {
+    let parts = clock.split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let seconds: i64 = 0
+    if parts.len() == 3 {
+        let end = std.text.find(parts[2], ".") ?? parts[2].len()
+        seconds = number_in(parts[2][..end], 0, 60)?
+    }
+    .Some(number_in(parts[0], 0, 23)? * 3_600 + number_in(parts[1], 0, 59)? * 60 + seconds)
+}
+
+/// The number of a month by its name, whole or cut to three letters.
+priv fn month_named(name: str) -> Option<i64> {
+    if name.len() < 3 { return .None }
+    let at = std.text.find("jan feb mar apr may jun jul aug sep oct nov dec", name[..3]) ?? return .None
+    .Some(at.to_i64() / 4 + 1)
+}
+
+/// The day a feed writes, and what follows it.
+priv struct Dated { year: i64, month: i64, day: i64, rest: Vec<str> }
+
+/// Reads `2026-12-26t05:44:39+09:00` and what is like it.
+priv fn iso_dated(written: str) -> Option<Dated> {
+    if written.len() < 10 || written.byte(4) != '-' || written.byte(7) != '-' { return .None }
+    let clock = written[10..].clone()
+    if clock.starts_with("t") { clock = clock[1..].clone() }
+    // The zone stands right after the time.
+    for mark in ["z", "+", "-"] { clock = clock.replace(mark, " $mark") }
+    .Some(Dated { year: number_in(written[..4], 1970, LAST_YEAR)?, month: number_in(written[5..7], 1, 12)?, day: number_in(written[8..10], 1, 31)?, rest: text.words_of(clock) })
+}
+
+/// Reads `sat, 26 dec 2026 05:44:39 +0000` and what is like it.
+priv fn mail_dated(written: str) -> Option<Dated> {
+    let words = text.words_of(written.replace(",", " "))
+    let from: u64 = if !words.is_empty() && number_in(words[0], 1, 31) is .None && month_named(words[0]) is .None { 1 } else { 0 }
+    if words.len() < from + 3 { return .None }
+    let (day, month) = if number_in(words[from], 1, 31) is .Some(day) { (day, month_named(words[from + 1])?) } else { (number_in(words[from + 1], 1, 31)?, month_named(words[from])?) }
+    let written_year = words[from + 2]
+    let year = if written_year.len() == 2 {
+        let short = number_in(written_year, 0, 99)?
+        if short < 50 { 2_000 + short } else { 1_900 + short }
+    } else { number_in(written_year, 1970, LAST_YEAR)? }
+    .Some(Dated { year, month, day, rest: words[from + 3..].to_vec() })
+}
+
+/// A `Timestamp` ends in 2262, and adding past its end would stop the server.
+priv const LAST_YEAR: i64 = 2_200
+
+/// Far more than a time takes. A feed may hold millions of words here.
+priv const LONGEST: u64 = 100
+
+/// The time a feed writes: `Sat, 26 Dec 2026 05:44:39 +0000`, or as ISO 8601.
+pub fn feed_time(written: str) -> Option<std.time.Timestamp> {
+    if written.len() > LONGEST { return .None }
+    // What is cut here is cut by bytes.
+    for b in std.bytes.of_str(written) { if b >= 128 { return .None } }
+    let lower = std.text.ascii_lower_str(written)
+    let dated = iso_dated(lower) ?? mail_dated(lower)?
+    let seconds: i64 = 0
+    if dated.rest.len() > 0 { seconds = clock_seconds(dated.rest[0])? }
+    if dated.rest.len() > 1 { seconds = seconds - zone_minutes(dated.rest[1])? * 60 }
+    let .Ok(start) = (try std.time.parse_rfc3339("${dated.year}-${two_digits(dated.month)}-${two_digits(dated.day)}T00:00:00Z")) else { return .None }
+    .Some(std.time.Timestamp { ns: start.ns + seconds * 1_000_000_000 })
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

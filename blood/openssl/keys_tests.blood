@@ -1,0 +1,71 @@
+/// Against the `openssl` command, which reads what is made here and makes what is read here.
+namespace openssl
+
+/// What a shell command run in `folder` prints.
+priv fn sh(folder: str, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, line)
+    std.sys.in_dir(mut command, folder)
+    std.text.from_utf8_lossy(std.sys.Process.run(command)?.stdout)
+}
+
+/// Makes a certificate for the names, that holds for `days`, and gives it with its key.
+priv fn certificate(folder: str, names: str, days: u64) -> str needs { std.sys.Process, Keys } fails { std.sys.IoError, std.sys.Nonzero, Error } {
+    let key = new_key()?
+    let cert = sh(folder, "cat >k.pem <<'E'\n${key}E\nopenssl req -x509 -key k.pem -subj /CN=none -days $days -addext subjectAltName=$names 2>/dev/null")?
+    "$key$cert"
+}
+
+test "a key signs what its public half confirms, whatever the length of the numbers" {
+    provide { std.sys.Host, Keys } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let key = new_key()?
+        assert key.starts_with("-----BEGIN PRIVATE KEY-----") && key != new_key()?
+        let (x, y) = public_point(key)?
+        assert x.len() == 32 && y.len() == 32
+        let said = sh(folder.path(), "cat >k.pem <<'E'\n${key}E\nopenssl ec -in k.pem -pubout -outform DER 2>/dev/null | tail -c 64 | od -An -v -tx1 | tr -d ' \\n'")?
+        assert said == "${std.enc.hex_str(x)}${std.enc.hex_str(y)}"
+        // Among these some have a number that starts with zeros, and one that DER puts a zero before.
+        for i in 0..600 {
+            let signature = sign(key, std.bytes.of_str("words $i"))?
+            assert signature.len() == 64
+            if i % 200 != 0 && signature[0] != 0 && signature[32] != 0 { continue }
+            let confirmed = sh(folder.path(), "printf 'words $i' >said && printf 'asn1=SEQUENCE:s\\n[s]\\nr=INTEGER:0x${std.enc.hex_str(signature[0..32])}\\ns=INTEGER:0x${std.enc.hex_str(signature[32..64])}\\n' >s.cnf && openssl asn1parse -genconf s.cnf -noout -out s.der && openssl ec -in k.pem -pubout -out p.pem 2>/dev/null && openssl dgst -sha256 -verify p.pem -signature s.der said")?
+            assert confirmed == "Verified OK\n"
+        }
+        for wrong in ["", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"] {
+            assert (try sign(wrong, [])) is .Err(_)
+            assert (try public_point(wrong)) is .Err(_)
+        }
+    }
+}
+
+test "a certificate is asked for with the host's name and the key's own signature" {
+    provide { std.sys.Host, Keys } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let request = certificate_request(new_key()?, "wiki.test")?
+        let said = sh(folder.path(), "printf %s '${std.enc.base64_str(request, .Standard)}' | base64 -d | openssl req -inform DER -noout -text -verify 2>&1")?
+        assert said.contains("verify OK") && said.contains("DNS:wiki.test\n") && said.contains("prime256v1")
+        assert (try certificate_request("", "wiki.test")) is .Err(_)
+    }
+}
+
+test "a certificate counts only for its host and with its key" {
+    provide { std.sys.Host, Keys } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let pem = certificate(folder.path(), "DNS:wiki.test", 90)?
+        let .Some(times) = validity(pem, "wiki.test") else { assert false; return }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        assert times.until - times.from == 90 * 86_400 && times.from <= now && times.from > now - 60
+        assert validity(pem, "other.test") is .None
+        let cert = pem[std.text.find(pem, "-----BEGIN CERT")?..].clone()
+        assert validity(cert, "wiki.test") is .None
+        assert validity("${new_key()?}$cert", "wiki.test") is .None
+        assert validity(new_key()?, "wiki.test") is .None
+        assert validity("", "wiki.test") is .None
+    }
+}

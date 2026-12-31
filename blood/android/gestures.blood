@@ -1,0 +1,201 @@
+/// The fingers that move something themselves: a card to the side, and the list down from its top. `app` decides what
+/// each does.
+namespace android
+
+priv const MOTION: std.ffi.CStr = c"android/view/MotionEvent"
+priv const DRAG: std.ffi.CStr = c"kataru/Drag"
+priv const PULL: std.ffi.CStr = c"kataru/Pull"
+
+/// How far a finger may go to the side before it is more than a press, in dp.
+priv const SLACK: u64 = 16
+/// How long a card or the sign takes to its place.
+priv const GLIDE_MS: u64 = 200
+
+/// None is a second finger. `place` is the method that tells where the finger is on the screen, not in the view, which
+/// may move with it.
+priv fn finger_of(j: jni.Jni, event: u64, place: std.ffi.CStr) -> Option<app.Finger> needs { jni.Vm, std.Unsafe } {
+    let touch: app.Touch = match j.int(event, jni.method(MOTION, c"getActionMasked", c"()I"), []) {
+        0 => .Down
+        1 => .Up
+        2 => .Move
+        3 => .Lost
+        _ => return .None
+    }
+    let at = j.float(event, jni.method(MOTION, place, c"()F"), []).to_i64()
+    .Some(app.Finger { touch, at, ms: j.long(event, jni.method(MOTION, c"getEventTime", c"()J"), []) })
+}
+
+/// The finger is no longer the view's own, which was about to be pressed or to move.
+priv fn take_from(j: jni.Jni, v: u64, event: u64) needs { jni.Vm, std.Unsafe } {
+    let end = j.static_object(jni.method(MOTION, c"obtain", c"(Landroid/view/MotionEvent;)Landroid/view/MotionEvent;"), [event])
+    // MotionEvent.ACTION_CANCEL
+    j.do(end, jni.method(MOTION, c"setAction", c"(I)V"), [3])
+    let _ = j.yes(v, jni.method(VIEW, c"onTouchEvent", c"(Landroid/view/MotionEvent;)Z"), [end])
+    j.do(end, jni.method(MOTION, c"recycle", c"()V"), [])
+}
+
+/// A number of pixels or degrees, as an argument.
+priv fn real(n: i64) -> u64 {
+    n.to_f64().to_f32().to_bits().to_u64()
+}
+
+priv const ANIMATOR: std.ffi.CStr = c"android/view/ViewPropertyAnimator"
+
+priv fn animator(j: jni.Jni, v: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    j.object(v, jni.method(VIEW, c"animate", c"()Landroid/view/ViewPropertyAnimator;"), [])
+}
+
+/// Moves the view smoothly. `way` is "translationX" or "translationY".
+priv fn glide(j: jni.Jni, v: u64, way: std.ffi.CStr, to: i64) needs { jni.Vm, std.Unsafe } {
+    let how = animator(j, v)
+    let _ = j.object(how, jni.method(ANIMATOR, c"setDuration", c"(J)Landroid/view/ViewPropertyAnimator;"), [GLIDE_MS])
+    let _ = j.object(how, jni.method(ANIMATOR, way, c"(F)Landroid/view/ViewPropertyAnimator;"), [real(to)])
+}
+
+/// Moves the view at once, also out of a glide.
+priv fn put_at(j: jni.Jni, v: u64, way: std.ffi.CStr, at: i64) needs { jni.Vm, std.Unsafe } {
+    j.do(animator(j, v), jni.method(ANIMATOR, c"cancel", c"()V"), [])
+    j.do(v, jni.method(VIEW, way, c"(F)V"), [real(at)])
+}
+
+/// A finger on a card or on its button. The answer is whether the view takes no press from this touch.
+@export("Java_kataru_Drag_onTouch0")
+pub fn drag_on_touch(env: u64, me: u64, v: u64, event: u64) -> u8 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let .Some(finger) = finger_of(j, event, c"getRawX") else { return 0 }
+            let page = j.field(me, jni.method(DRAG, c"page", OBJECT))
+            let card = j.field(me, jni.method(DRAG, c"card", OBJECT))
+            let kept = jni.method(DRAG, c"drag", STRING)
+            let was = std.json.decode<app.Drag>(j.read(j.field(me, kept))) ?? app.Drag {}
+            let lies = j.float(card, jni.method(VIEW, c"getTranslationX", c"()F"), []).to_i64()
+            let width = j.int(card, jni.method(VIEW, c"getWidth", c"()I"), []).to_i64()
+            let (drag, pushed) = app.touched(was, finger, lies, brush(j, page).px(SLACK).to_i64(), width)
+            j.put_field(me, kept, j.text(std.json.encode(drag)))
+            match pushed {
+                .Not => return 0
+                .Late => {}
+                .Along => {
+                    put_at(j, card, c"setTranslationX", drag.by)
+                    if !was.is_sideways {
+                        take_from(j, v, event)
+                    }
+                    let list = j.object(card, jni.method(VIEW, c"getParent", c"()Landroid/view/ViewParent;"), [])
+                    j.do(list, jni.method(c"android/view/ViewParent", c"requestDisallowInterceptTouchEvent", c"(Z)V"), [1])
+                }
+                .Back => glide(j, card, c"translationX", 0)
+                .Away { to } => {
+                    glide(j, card, c"translationX", to)
+                    after(j, page, task(j, .PushedAway, page, me), GLIDE_MS)
+                }
+            }
+        }
+    }
+    1
+}
+
+/// The card is out of sight. It goes back to its place, for when the press does not take it off the list.
+priv fn finish_push(j: jni.Jni, page: u64, drag: u64) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    press_on(j, page, j.read(j.field(drag, jni.method(DRAG, c"away", STRING))))
+    put_at(j, j.field(drag, jni.method(DRAG, c"card", OBJECT)), c"setTranslationX", 0)
+    j.put_field(drag, jni.method(DRAG, c"drag", STRING), j.text(std.json.encode(app.Drag {})))
+}
+
+// The sign of a list that is read again is a disc that comes down over it. All of these are in dp.
+priv const DISC: u64 = 40
+/// How far above the list it waits, where nothing of it is seen.
+priv const HIDDEN: u64 = 48
+/// How far down from there it stands while the list is read.
+priv const REST: u64 = 64
+/// How far a finger that already moves the list goes before it pulls.
+priv const PULL_SLACK: u64 = 8
+
+/// Gravity.TOP and CENTER_HORIZONTAL
+priv const TOP_CENTER: u64 = 49
+/// View.INVISIBLE
+priv const INVISIBLE: u64 = 4
+
+/// Puts the disc over the list, out of sight, and has fingers on the list come to `pull_on_touch`.
+priv fn build_pull(j: jni.Jni, me: u64, b: Brush, area: u64) needs { jni.Vm, std.Unsafe } {
+    let disc = j.make(c"android/widget/FrameLayout", c"(Landroid/content/Context;)V", [me])
+    b.backdrop(disc, "disc")
+    b.pad(disc, 8, 8, 8, 8)
+    j.do(disc, jni.method(VIEW, c"setElevation", c"(F)V"), [real(b.px(3).to_i64())])
+    // It says nothing to a reader of the screen, with which two fingers pull the list.
+    j.do(disc, jni.method(VIEW, c"setImportantForAccessibility", c"(I)V"), [UNSEEN])
+    let arrow = b.drawing(.Refresh, "primary")
+    b.lay(disc, arrow, FULL)
+    let spinner = b.draw(.Spinner)
+    b.lay(disc, spinner, FULL)
+    show_view(j, spinner, INVISIBLE)
+    let side = b.px(DISC)
+    let place = j.make(c"android/widget/FrameLayout$$LayoutParams", c"(III)V", [side, side, TOP_CENTER])
+    j.do(area, jni.method(c"android/view/ViewGroup", c"addView", c"(Landroid/view/View;Landroid/view/ViewGroup$$LayoutParams;)V"), [disc, place])
+    put_at(j, disc, c"setTranslationY", -b.px(HIDDEN).to_i64())
+    j.put_field(me, part(c"disc"), disc)
+    j.put_field(me, part(c"arrow"), arrow)
+    j.put_field(me, part(c"spinner"), spinner)
+
+    let ear = j.make(PULL, c"()V", [])
+    j.put_field(ear, jni.method(PULL, c"page", OBJECT), me)
+    let listen = jni.method(VIEW, c"setOnTouchListener", c"(Landroid/view/View$$OnTouchListener;)V")
+    j.do(j.field(me, part(c"list")), listen, [ear])
+}
+
+priv fn pull_of(j: jni.Jni, me: u64) -> app.Pull needs { jni.Vm, std.Unsafe } {
+    std.json.decode<app.Pull>(j.read(j.field(me, jni.method(PAGE, c"pull", STRING)))) ?? app.Pull {}
+}
+
+/// Brings the disc down while the list is read again, and away afterwards, unless a finger has it.
+priv fn show_pull(j: jni.Jni, me: u64, b: Brush, is_refreshing: bool) needs { jni.Vm, std.Unsafe } {
+    if pull_of(j, me).is_held {
+        return
+    }
+    // Out of sight it need not turn.
+    show_view(j, j.field(me, part(c"spinner")), if is_refreshing { VISIBLE } else { INVISIBLE })
+    show_view(j, j.field(me, part(c"arrow")), if is_refreshing { INVISIBLE } else { VISIBLE })
+    let down = if is_refreshing { b.px(REST).to_i64() } else { 0 }
+    glide(j, j.field(me, part(c"disc")), c"translationY", down - b.px(HIDDEN).to_i64())
+}
+
+/// A finger on the list, as soon as it does not press one of its rows. The answer is whether the list does not move by
+/// this touch.
+@export("Java_kataru_Pull_onTouch0")
+pub fn pull_on_touch(env: u64, me: u64, list: u64, event: u64) -> u8 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let .Some(finger) = finger_of(j, event, c"getRawY") else { return 0 }
+            let page = j.field(me, jni.method(PULL, c"page", OBJECT))
+            let b = brush(j, page)
+            let was = pull_of(j, page)
+            // The argument is -1, for upwards.
+            let is_ready = !j.yes(list, jni.method(c"android/widget/AbsListView", c"canScrollList", c"(I)Z"), [0xFFFF_FFFF])
+                && app.can_pull(screen_of(j, page))
+            let rest = b.px(REST).to_i64()
+            let (pull, what) = app.pulled(was, finger, is_ready, b.px(PULL_SLACK).to_i64(), rest)
+            j.put_field(page, jni.method(PAGE, c"pull", STRING), j.text(std.json.encode(pull)))
+            match what {
+                .Not => return 0
+                .Along => {
+                    if !was.is_held {
+                        take_from(j, list, event)
+                    }
+                    let arrow = j.field(page, part(c"arrow"))
+                    // One turn, and the colour in full, once it is enough.
+                    j.do(arrow, jni.method(VIEW, c"setRotation", c"(F)V"), [real(pull.by * 360 / std.num.max(rest, 1))])
+                    j.do(arrow, jni.method(VIEW, c"setAlpha", c"(F)V"), [float(if pull.by >= rest { 100 } else { 40 })])
+                    put_at(j, j.field(page, part(c"disc")), c"setTranslationY", pull.by - b.px(HIDDEN).to_i64())
+                }
+                .Back => show_pull(j, page, b, false)
+                .Enough => {
+                    provide { std.sys.SystemFs, Phone(j, page) } {
+                        press_on(j, page, std.json.encode(app.Press.Refresh))
+                    }
+                }
+            }
+        }
+    }
+    1
+}

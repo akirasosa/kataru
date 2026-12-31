@@ -1,0 +1,587 @@
+/// Android starts an app by looking for Java classes by name: its screens, services and listeners. This writes such
+/// classes straight in the form that Android reads, so that the app has no Java or Kotlin file and needs no compiler
+/// for them. A library made in Blood does the work: a method here only hands its call on to a `native` one of the same
+/// name with a 0 at its end, and then sees whether that one failed.
+///
+/// It must be seen here, since Blood ends a function that breaks a rule, such as reading past the end of a list, and
+/// gives Java a 0 as if all were well. `Guard` says how to ask.
+///
+/// The form: https://source.android.com/docs/core/runtime/dex-format
+namespace dex
+
+/// Kinds are in Java's short notation: `V`, `I`, `Z`, `Ljava/lang/String;`. Every name is ASCII.
+pub struct Method {
+    pub name: str
+    pub gives: str
+    pub takes: Vec<str>
+    /// A static one is native itself, with nothing around it.
+    pub is_static: bool
+}
+
+/// The static methods that tell of a failure in the library. A method that is not static calls
+/// them after its native one.
+pub struct Guard {
+    /// The class of `code()I`, not 0 after a failure, and `msg()J`, the address of its description.
+    pub trap: str
+    /// The class of `failed(J)V`, which is given that address and throws.
+    pub report: str
+}
+
+pub struct Field {
+    pub name: str
+    pub kind: str
+    pub is_static: bool
+}
+
+pub struct Class {
+    pub name: str
+    pub above: str
+    pub interfaces: Vec<str>
+    pub fields: Vec<Field>
+    pub methods: Vec<Method>
+}
+
+/// A method as a call names it: with the class it is asked of.
+@derive(Eq)
+priv struct Call {
+    class: str
+    name: str
+    gives: str
+    takes: Vec<str>
+}
+
+priv struct FieldOf {
+    class: str
+    name: str
+    kind: str
+}
+
+/// Everything the file names, each once and in the order that the form asks for. The parts of the file refer to one
+/// another by place in these lists.
+priv struct Pool {
+    strings: Vec<str>
+    kinds: Vec<str>
+    /// What methods give and take, whatever their names: only `gives` and `takes` count here.
+    shapes: Vec<Call>
+    fields: Vec<FieldOf>
+    calls: Vec<Call>
+}
+
+priv const PUBLIC: u64 = 0x1
+priv const PRIVATE: u64 = 0x2
+priv const STATIC: u64 = 0x8
+priv const NATIVE: u64 = 0x100
+priv const CONSTRUCTOR: u64 = 0x1_0000
+/// Says that a class has no source file.
+priv const NONE: u64 = 0xFFFF_FFFF
+priv const HEADER: u64 = 112
+
+priv fn string_at(p: Pool, s: str) -> u64 {
+    p.strings.find_index { x => x == s } ?? 0
+}
+
+priv fn kind_at(p: Pool, kind: str) -> u64 {
+    p.kinds.find_index { x => x == kind } ?? 0
+}
+
+priv fn shape_at(p: Pool, c: Call) -> u64 {
+    p.shapes.find_index { x => same_shape(x, c) } ?? 0
+}
+
+priv fn call_at(p: Pool, c: Call) -> u64 {
+    p.calls.find_index { x => x == c } ?? 0
+}
+
+priv fn same_shape(a: Call, b: Call) -> bool {
+    a.gives == b.gives && a.takes == b.takes
+}
+
+/// A shape in one word: a letter for each kind, `L` for every class.
+priv fn letters(c: Call) -> str {
+    let s = letter(c.gives)
+    for kind in c.takes {
+        s.push(letter(kind))
+    }
+    s
+}
+
+priv fn letter(kind: str) -> str {
+    if kind.len() > 1 { "L" } else { kind.clone() }
+}
+
+priv fn plain_call(class: str, name: str) -> Call {
+    Call { class: class.clone(), name: name.clone(), gives: "V", takes: [] }
+}
+
+priv fn constructor(class: str) -> Call {
+    plain_call(class, "<init>")
+}
+
+/// What runs once, before the class is first used.
+priv fn class_start(class: str) -> Call {
+    plain_call(class, "<clinit>")
+}
+
+priv fn load_library() -> Call {
+    Call { class: "Ljava/lang/System;", name: "loadLibrary", gives: "V", takes: ["Ljava/lang/String;"] }
+}
+
+priv fn trap_code(guard: Guard) -> Call {
+    Call { class: guard.trap.clone(), name: "code", gives: "I", takes: [] }
+}
+
+priv fn trap_text(guard: Guard) -> Call {
+    Call { class: guard.trap.clone(), name: "msg", gives: "J", takes: [] }
+}
+
+priv fn report_failure(guard: Guard) -> Call {
+    Call { class: guard.report.clone(), name: "failed", gives: "V", takes: ["J"] }
+}
+
+/// The native method that does the work of `m`. It is private, so that a class built on this one can have its own of the
+/// same name.
+priv fn worker(class: str, m: Method) -> Call {
+    Call { class: class.clone(), name: "${m.name}0", gives: m.gives.clone(), takes: m.takes.clone() }
+}
+
+priv fn call_of(class: str, m: Method) -> Call {
+    Call { class: class.clone(), name: m.name.clone(), gives: m.gives.clone(), takes: m.takes.clone() }
+}
+
+priv fn gather(classes: Vec<Class>, library: str, guard: Guard) -> Pool {
+    let calls: Vec<Call> = [load_library(), trap_code(guard), trap_text(guard), report_failure(guard)]
+    let fields: Vec<FieldOf> = []
+    let kinds: Vec<str> = []
+    let strings: Vec<str> = [library.clone()]
+    for c in classes {
+        calls.push(constructor(c.name))
+        calls.push(constructor(c.above))
+        if !c.methods.is_empty() {
+            calls.push(class_start(c.name))
+        }
+        for m in c.methods {
+            calls.push(call_of(c.name, m))
+            if !m.is_static {
+                calls.push(worker(c.name, m))
+            }
+        }
+        for f in c.fields {
+            fields.push(FieldOf { class: c.name.clone(), name: f.name.clone(), kind: f.kind.clone() })
+        }
+        kinds.push(c.name.clone())
+        kinds.push(c.above.clone())
+        Vec.append_cloned(mut kinds, c.interfaces)
+    }
+    for c in calls {
+        kinds.push(c.class.clone())
+        kinds.push(c.gives.clone())
+        Vec.append_cloned(mut kinds, c.takes)
+        strings.push(c.name.clone())
+        strings.push(letters(c))
+    }
+    for f in fields {
+        kinds.push(f.kind.clone())
+        strings.push(f.name.clone())
+    }
+    order_texts(mut kinds)
+    Vec.append_cloned(mut strings, kinds)
+    order_texts(mut strings)
+
+    // Each list is ordered by places in the ones before it.
+    let p = Pool { strings: move strings, kinds: move kinds, shapes: [], fields: [], calls: [] }
+    for i in order_by([shape_key(p, c) for c in calls]) {
+        if p.shapes.is_empty() || !same_shape(p.shapes[p.shapes.len() - 1], calls[i]) {
+            p.shapes.push(calls[i].clone())
+        }
+    }
+    for i in order_by([[kind_at(p, f.class), string_at(p, f.name)] for f in fields]) {
+        p.fields.push(fields[i].clone())
+    }
+    for i in order_by([[kind_at(p, c.class), string_at(p, c.name), shape_at(p, c)] for c in calls]) {
+        if p.calls.is_empty() || p.calls[p.calls.len() - 1] != calls[i] {
+            p.calls.push(calls[i].clone())
+        }
+    }
+    p
+}
+
+priv fn shape_key(p: Pool, c: Call) -> Vec<u64> {
+    let key = [kind_at(p, c.gives)]
+    for kind in c.takes {
+        key.push(kind_at(p, kind))
+    }
+    key
+}
+
+/// The places of `keys`, smallest key first. A key that another begins with comes before it.
+priv fn order_by(keys: Vec<Vec<u64>>) -> Vec<u64> {
+    let places = [i for i in 0..keys.len()]
+    places.sort_by { (a: u64, b: u64) -> Ordering => compare(keys[a], keys[b]) }
+    places
+}
+
+priv fn compare(a: Vec<u64>, b: Vec<u64>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { .Less } else { .Greater }
+        }
+    }
+    if a.len() == b.len() { .Equal } else if a.len() < b.len() { .Less } else { .Greater }
+}
+
+priv fn order_texts(mut v: Vec<str>) {
+    v.sort_by { (a: str, b: str) -> Ordering => std.bytes.cmp(a, b) }
+    v.dedup_by { (a: str, b: str) -> bool => a == b }
+}
+
+/// Seven bits a byte, the lowest first.
+priv fn put_small(mut out: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left > 127 {
+        out.push_byte((left & 127 | 128).to_u8())
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv fn put16(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u16_le(n.to_u16())
+}
+
+priv fn put32(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u32_le(n.to_u32())
+}
+
+/// Fills up to a multiple of four bytes, where most parts must begin.
+priv fn align(mut out: std.bytes.Bytes) {
+    while out.len() % 4 != 0 {
+        out.push_byte(0)
+    }
+}
+
+/// Where a list of kinds stands in the file. An empty list is not written, and stands at 0.
+priv struct Lists {
+    written: Vec<(Vec<str>, u64)>
+}
+
+priv fn put_list(mut out: std.bytes.Bytes, p: Pool, mut lists: Lists, kinds: Vec<str>) -> u64 {
+    if kinds.is_empty() {
+        return 0
+    }
+    for one in lists.written {
+        if one.0 == kinds {
+            return one.1
+        }
+    }
+    align(mut out)
+    let at = out.len()
+    put32(mut out, kinds.len())
+    for kind in kinds {
+        put16(mut out, kind_at(p, kind))
+    }
+    lists.written.push((kinds.clone(), at))
+    at
+}
+
+/// The steps of a method. Of its `registers` the last `takes` hold what it is given; `hands` is the most it gives on.
+priv fn put_code(mut out: std.bytes.Bytes, registers: u64, takes: u64, hands: u64, steps: Vec<u64>) -> u64 {
+    align(mut out)
+    let at = out.len()
+    for n in [registers, takes, hands, 0] {
+        put16(mut out, n)
+    }
+    put32(mut out, 0)
+    put32(mut out, steps.len())
+    for step in steps {
+        put16(mut out, step)
+    }
+    at
+}
+
+/// const-string v0, library; invoke-static {v0}, System.loadLibrary; return-void
+priv fn put_class_start(mut out: std.bytes.Bytes, p: Pool, library: str) -> u64 {
+    put_code(mut out, 1, 0, 1, [0x001A, string_at(p, library), 0x1071, call_at(p, load_library()), 0, 0x000E])
+}
+
+/// invoke-direct {v0}, the constructor above; return-void
+priv fn put_constructor(mut out: std.bytes.Bytes, p: Pool, above: str) -> u64 {
+    put_code(mut out, 1, 1, 1, [0x1070, call_at(p, constructor(above)), 0, 0x000E])
+}
+
+/// How many registers a value takes.
+priv fn width(kind: str) -> u64 {
+    if kind == "V" { 0 } else if kind == "J" || kind == "D" { 2 } else { 1 }
+}
+
+/// Calls the native method with everything given, and reports a failure in it. v0 and v1 are for the answer, v2 and v3
+/// for the failure, and what is given follows.
+priv fn put_guarded(mut out: std.bytes.Bytes, p: Pool, class: str, m: Method, guard: Guard) -> u64 {
+    let given = 1u64
+    for kind in m.takes {
+        given += width(kind)
+    }
+    // invoke-direct/range {v4 ..}, the native method
+    let steps: Vec<u64> = [0x0076 | given << 8, call_at(p, worker(class, m)), 4]
+    let (keep, give_back): (Option<u64>, u64) = if m.gives == "V" {
+        (.None, 0x000Eu64)
+    } else if width(m.gives) == 2 {
+        (.Some(0x000Bu64), 0x0010u64)
+    } else if m.gives.len() > 1 {
+        (.Some(0x000Cu64), 0x0011u64)
+    } else {
+        (.Some(0x000Au64), 0x000Fu64)
+    }
+    if keep is .Some(step) {
+        steps.push(step)
+    }
+    Vec.append_copy(mut steps, [
+        // invoke-static code; move-result v2; if-eqz v2, past the report
+        0x0071, call_at(p, trap_code(guard)), 0, 0x020A, 0x0238, 9
+        // invoke-static msg; move-result-wide v2; invoke-static {v2, v3}, failed
+        0x0071, call_at(p, trap_text(guard)), 0, 0x020B, 0x2071, call_at(p, report_failure(guard)), 0x0032
+    ])
+    steps.push(give_back)
+    put_code(mut out, 4 + given, given, std.num.max(given, 2), steps)
+}
+
+/// One of the lists of fixed-size entries that follow the header.
+@derive(Copy)
+priv struct Table {
+    count: u64
+    at: u64
+}
+
+/// A part of the file as the map at its end names it.
+@derive(Copy)
+priv struct Part {
+    kind: u64
+    count: u64
+    at: u64
+}
+
+/// The whole file. `library` is what `System.loadLibrary` takes: `app` for `libapp.so`. If one class is built on
+/// another of `classes`, that other must come first.
+pub fn write(classes: Vec<Class>, library: str, guard: Guard) -> std.bytes.Bytes {
+    let p = gather(classes, library, guard)
+    let tables: Vec<Table> = []
+    let end = HEADER
+    for t in [
+        (p.strings.len(), 4u64), (p.kinds.len(), 4), (p.shapes.len(), 12), (p.fields.len(), 8), (p.calls.len(), 8), (classes.len(), 32)
+    ] {
+        tables.push(Table { count: t.0, at: end })
+        end += t.0 * t.1
+    }
+    // Zeros for now: the tables point at what comes after them.
+    let out = std.bytes.Bytes.zeroed(end)
+
+    let code_at = out.len()
+    let code_count = 0u64
+    let starts: Vec<u64> = []
+    let constructors: Vec<u64> = []
+    let guarded: Vec<(Call, u64)> = []
+    for c in classes {
+        if !c.methods.is_empty() {
+            starts.push(put_class_start(mut out, p, library))
+            code_count += 1
+        } else {
+            starts.push(0)
+        }
+        constructors.push(put_constructor(mut out, p, c.above))
+        code_count += 1
+        for m in c.methods {
+            if !m.is_static {
+                guarded.push((call_of(c.name, m), put_guarded(mut out, p, c.name, m, guard)))
+                code_count += 1
+            }
+        }
+    }
+
+    align(mut out)
+    let lists_at = out.len()
+    let lists = Lists { written: [] }
+    let takes: Vec<u64> = []
+    for shape in p.shapes {
+        takes.push(put_list(mut out, p, mut lists, shape.takes))
+    }
+    let interfaces: Vec<u64> = []
+    for c in classes {
+        interfaces.push(put_list(mut out, p, mut lists, c.interfaces))
+    }
+
+    let texts_at = out.len()
+    for i in 0..p.strings.len() {
+        out.put_u32_le(tables[0].at + i * 4, out.len().to_u32())
+        put_small(mut out, p.strings[i].len())
+        out.push_str(p.strings[i])
+        out.push_byte(0)
+    }
+
+    let members_at = out.len()
+    let members: Vec<u64> = []
+    for i in 0..classes.len() {
+        members.push(out.len())
+        put_members(mut out, p, classes[i], starts[i], constructors[i], guarded)
+    }
+
+    align(mut out)
+    let map_at = out.len()
+    let parts: Vec<Part> = [Part { kind: 0, count: 1, at: 0 }]
+    for i in 0..tables.len() {
+        if tables[i].count > 0 {
+            parts.push(Part { kind: i + 1, count: tables[i].count, at: tables[i].at })
+        }
+    }
+    if code_count > 0 {
+        parts.push(Part { kind: 0x2001, count: code_count, at: code_at })
+    }
+    if !lists.written.is_empty() {
+        parts.push(Part { kind: 0x1001, count: lists.written.len(), at: lists_at })
+    }
+    parts.push(Part { kind: 0x2002, count: p.strings.len(), at: texts_at })
+    if !classes.is_empty() {
+        parts.push(Part { kind: 0x2000, count: classes.len(), at: members_at })
+    }
+    parts.push(Part { kind: 0x1000, count: 1, at: map_at })
+    put32(mut out, parts.len())
+    for part in parts {
+        put16(mut out, part.kind)
+        put16(mut out, 0)
+        put32(mut out, part.count)
+        put32(mut out, part.at)
+    }
+
+    for i in 0..p.kinds.len() {
+        fill32(mut out, tables[1].at + i * 4, [string_at(p, p.kinds[i])])
+    }
+    for i in 0..p.shapes.len() {
+        let shape = p.shapes[i]
+        fill32(mut out, tables[2].at + i * 12, [string_at(p, letters(shape)), kind_at(p, shape.gives), takes[i]])
+    }
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        let at = tables[3].at + i * 8
+        fill32(mut out, at, [kind_at(p, f.class) | kind_at(p, f.kind) << 16, string_at(p, f.name)])
+    }
+    for i in 0..p.calls.len() {
+        let c = p.calls[i]
+        let at = tables[4].at + i * 8
+        fill32(mut out, at, [kind_at(p, c.class) | shape_at(p, c) << 16, string_at(p, c.name)])
+    }
+    for i in 0..classes.len() {
+        let c = classes[i]
+        let at = tables[5].at + i * 32
+        fill32(mut out, at, [kind_at(p, c.name), PUBLIC, kind_at(p, c.above), interfaces[i], NONE, 0, members[i], 0])
+    }
+    fill_header(mut out, tables, end, map_at)
+    out
+}
+
+priv fn fill32(mut out: std.bytes.Bytes, at: u64, words: Vec<u64>) {
+    for i in 0..words.len() {
+        out.put_u32_le(at + i * 4, words[i].to_u32())
+    }
+}
+
+@derive(Copy)
+priv struct Member {
+    place: u64
+    how: u64
+    /// Where a method's steps stand, 0 for a native one. A field has no such place.
+    code: Option<u64>
+}
+
+/// The fields and methods of a class. `start` and `made` are where the steps of its start and constructor stand, and
+/// `guarded` those of the methods that call a native one.
+priv fn put_members(mut out: std.bytes.Bytes, p: Pool, c: Class, start: u64, made: u64, guarded: Vec<(Call, u64)>) {
+    let shared: Vec<Member> = []
+    let own: Vec<Member> = []
+    for i in 0..p.fields.len() {
+        if p.fields[i].class != c.name {
+            continue
+        }
+        for f in c.fields {
+            if f.name == p.fields[i].name {
+                if f.is_static {
+                    shared.push(Member { place: i, how: PUBLIC | STATIC, code: .None })
+                } else {
+                    own.push(Member { place: i, how: PUBLIC, code: .None })
+                }
+            }
+        }
+    }
+    let direct: Vec<Member> = []
+    let virtual: Vec<Member> = []
+    for i in 0..p.calls.len() {
+        if p.calls[i].class != c.name {
+            continue
+        }
+        if p.calls[i].name == "<clinit>" {
+            direct.push(Member { place: i, how: STATIC | CONSTRUCTOR, code: .Some(start) })
+        } else if p.calls[i].name == "<init>" {
+            direct.push(Member { place: i, how: PUBLIC | CONSTRUCTOR, code: .Some(made) })
+        } else if is_static_of(c, p.calls[i]) {
+            direct.push(Member { place: i, how: PUBLIC | STATIC | NATIVE, code: .Some(0) })
+        } else {
+            // What is not guarded is the native method behind one that is.
+            let steps = guarded.find_index { one => one.0 == p.calls[i] }
+            match steps {
+                .Some(k) => virtual.push(Member { place: i, how: PUBLIC, code: .Some(guarded[k].1) })
+                .None => direct.push(Member { place: i, how: PRIVATE | NATIVE, code: .Some(0) })
+            }
+        }
+    }
+    let groups = [move shared, move own, move direct, move virtual]
+    for group in groups {
+        put_small(mut out, group.len())
+    }
+    for group in groups {
+        let last = 0u64
+        for m in group {
+            put_small(mut out, m.place - last)
+            put_small(mut out, m.how)
+            if m.code is .Some(at) {
+                put_small(mut out, at)
+            }
+            last = m.place
+        }
+    }
+}
+
+priv fn is_static_of(c: Class, call: Call) -> bool {
+    for m in c.methods {
+        if m.is_static && call_of(c.name, m) == call {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fill_header(mut out: std.bytes.Bytes, tables: Vec<Table>, tables_end: u64, map_at: u64) {
+    let size = out.len()
+    // "dex\n035\0", which every Android version reads.
+    fill32(mut out, 0, [0x0A78_6564, 0x0035_3330])
+    // The size, that of the header, the byte order, and nothing linked.
+    let words: Vec<u64> = [size, HEADER, 0x1234_5678, 0, 0, map_at]
+    for t in tables {
+        words.push(t.count)
+        words.push(if t.count == 0 { 0 } else { t.at })
+    }
+    words.push(size - tables_end)
+    words.push(tables_end)
+    fill32(mut out, 32, words)
+    let sum = std.crypto.sha1(out.view_range(32, size))
+    for i in 0..sum.len() {
+        out.set(12 + i, sum[i])
+    }
+    out.put_u32_le(8, adler32(out.view_range(12, size)))
+}
+
+priv fn adler32(v: [u8]) -> u32 {
+    let a = 1u64
+    let b = 0u64
+    for x in v {
+        a = (a + x.to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16 | a).to_u32()
+}

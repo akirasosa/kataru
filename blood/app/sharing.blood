@@ -1,0 +1,181 @@
+/// A post shared from another app. It is written down and sent by a job, since the screen that receives it must close
+/// at once: while it is open, it lies over the app the post came from and takes every touch.
+///
+/// The first try runs right away and tells the user how it went. If no answer comes, a later try waits for a network,
+/// and is quiet.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Try {
+    First
+    Later
+}
+
+/// One try at sending one post. Android knows a job by a number alone, so the number says which post and which try.
+@derive(Copy, Eq, Show)
+pub struct Job {
+    pub post: u32
+    pub attempt: Try
+}
+
+/// How a job ended. `Again` asks Android to run it once more, after a while.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Over
+    Again
+}
+
+pub service Phone {
+    /// Shows words over whatever is on the screen, for a moment.
+    fn tell(words: str)
+    /// Runs the job in the background, even if the app is gone by then. A first try starts at once, a later one when
+    /// there is a network. False if the phone refuses it.
+    fn schedule(job: Job) -> bool
+    /// Whether the job is scheduled and has not ended.
+    fn is_scheduled(job: Job) -> bool
+    /// Keeps an event for the server's log, as `keep_event` does.
+    fn saw(event: str, facts: Vec<(str, str)>)
+}
+
+/// Posts are numbered from here, which leaves the job numbers below twice this to other jobs.
+priv const FIRST_POST: u32 = 1024
+priv const POSTS: u32 = 0x2000_0000
+
+pub fn Job.number(job: Job) -> i32 {
+    let odd = match job.attempt {
+        .First => 0u32
+        .Later => 1u32
+    }
+    (job.post * 2 + odd).to_i32()
+}
+
+/// None for a number that is not a shared post's.
+pub fn job_of(number: i32) -> Option<Job> {
+    if number < (FIRST_POST * 2).to_i32() {
+        return .None
+    }
+    let n = number.to_u32()
+    let attempt: Try = if n % 2 == 0 { .First } else { .Later }
+    .Some(Job { post: n / 2, attempt })
+}
+
+priv fn shares(files: str) -> str {
+    "$files/shares"
+}
+
+priv fn file_of(files: str, post: u32) -> str {
+    "${shares(files)}/$post.txt"
+}
+
+/// Keeps what was shared under `files`, the app's own folder, and has it sent. Many apps put the page's title in
+/// `subject`.
+pub fn receive(files: str, text: str, subject: str) needs { Phone, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let words = if subject.is_empty() || text.is_empty() { "$text$subject" } else { "$text\n$subject" }
+    std.sys.Fs.make_dir_all(shares(files))?
+    let post = free_post(files)?
+    std.sys.Fs.write(file_of(files, post), std.bytes.of_str(words))?
+    if !Phone.schedule(Job { post, attempt: .First }) {
+        std.sys.Fs.remove(file_of(files, post))?
+        Phone.tell("送れませんでした")
+    }
+}
+
+/// Has every waiting post sent that no job is left for: Android drops an app's jobs when the user stops the app by
+/// force.
+pub fn resume(files: str) needs { Phone, std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(shares(files))? {
+        return
+    }
+    for entry in std.sys.Fs.list(shares(files))? {
+        if post_of(entry.name) is .Some(post) {
+            let later = Job { post, attempt: .Later }
+            if !Phone.is_scheduled(Job { post, attempt: .First }) && !Phone.is_scheduled(later) {
+                let _ = Phone.schedule(later)
+            }
+        }
+    }
+}
+
+/// None for a file that is not a waiting post, such as one half written.
+priv fn post_of(name: str) -> Option<u32> {
+    if !name.ends_with(".txt") {
+        return .None
+    }
+    let post = std.text.parse_u64(name[0..name.len() - 4]) ?? 0
+    if post < FIRST_POST.to_u64() || post >= POSTS.to_u64() { .None } else { .Some(post.to_u32()) }
+}
+
+/// A number that no waiting post has.
+priv fn free_post(files: str) -> u32 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    loop {
+        let any = 0u32
+        for b in std.sys.Random.bytes(4)? {
+            any = any << 8 | b.to_u32()
+        }
+        let post = FIRST_POST + any % (POSTS - FIRST_POST)
+        if !std.sys.Fs.exists(file_of(files, post))? {
+            return post
+        }
+    }
+}
+
+priv enum Outcome {
+    /// The server answered for good, with these words for the user.
+    Answered(str)
+    NoAnswer
+}
+
+/// Does one try. A post with no file has been sent already: Android may run a job again that it stopped halfway.
+pub fn send(files: str, job: Job) -> Ending needs { Api, Phone, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = file_of(files, job.post)
+    if !std.sys.Fs.exists(file)? {
+        return .Over
+    }
+    let outcome = submit(std.sys.Fs.read_text(file)?)
+    let answer = if outcome is .Answered(words) { words.clone() } else { "none" }
+    Phone.saw("share", [("answer", move answer), ("try", "${job.attempt}")])
+    match outcome {
+        .Answered(words) => {
+            remove_sent(file)?
+            if job.attempt == .First {
+                Phone.tell(words)
+            }
+            .Over
+        }
+        .NoAnswer => match job.attempt {
+            .First => if Phone.schedule(Job { post: job.post, attempt: .Later }) {
+                Phone.tell("つながったら送ります")
+                .Over
+            } else {
+                .Again
+            }
+            .Later => .Again
+        }
+    }
+}
+
+/// Another run of the same job may have been faster: Android starts one before the one it stopped has ended.
+priv fn remove_sent(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.remove(file)) is .Err(e) {
+        if e.kind != .NotFound {
+            fail e
+        }
+    }
+}
+
+priv fn submit(text: str) -> Outcome needs { Api } {
+    let body = std.json.encode(contract.Submission { text: text.clone() })
+    let answer = try { Api.ask("POST", "/items", body)? } catch { Offline => return .NoAnswer }
+    if answer.status == 201 {
+        .Answered("kataru に追加しました")
+    } else if answer.status == 200 {
+        .Answered("もう追加されています")
+    } else if answer.status == 400 {
+        .Answered(reason(answer))
+    } else if answer.status >= 401 && answer.status < 500 {
+        // It would fail the same way again. Anything else may pass once the server is back.
+        .Answered("送れませんでした（${reason(answer)}）")
+    } else {
+        .NoAnswer
+    }
+}

@@ -1,0 +1,301 @@
+/// Both doors over real sockets, with a server behind them that says what each test needs.
+namespace front
+
+priv const LONG: u64 = 3_000_000
+
+/// What the server behind answers to a path.
+priv fn body_of(path: str) -> str { if path == "/long" { std.text.repeat("0123456789", LONG / 10) } else { "you asked for $path" } }
+
+/// Answers one connection as its first request wants it.
+priv fn behind_one(own: std.os.Fd, stop: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    loop {
+        let got = std.bytes.Bytes.new()
+        while std.bytes.find(got, 0, got.len(), std.bytes.of_str("\r\n\r\n")) == got.len() { if std.sys.Net.recv_upto(own, mut got, 65_536)? == 0 { return } }
+        let text = std.text.from_utf8_lossy(got)
+        let path = text.split(" ")[1].clone()
+        // Hears none of the body, and ends the connection.
+        if path == "/refuse" {
+            std.sys.Net.send(own, std.bytes.of_str("HTTP/1.1 413 Too Long\r\nContent-Length: 2\r\n\r\nno"))?
+            std.sys.Net.shutdown_write(own)?
+            std.sys.Clock.sleep(std.time.millis(200))
+            return
+        }
+        if path == "/count" {
+            let head = std.bytes.find(got, 0, got.len(), std.bytes.of_str("\r\n\r\n")) + 4
+            let n = got.len() - head
+            while n < LONG {
+                got.clear()
+                n += std.sys.Net.recv_upto(own, mut got, 65_536)?
+            }
+            std.sys.Net.send(own, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n$n"))?
+            return
+        }
+        // Stops the front, and answers when it has long seen that.
+        if path == "/last" {
+            stop.cancel()
+            std.sys.Clock.sleep(std.time.millis(1_500))
+        }
+        if path == "/slow" { std.sys.Clock.sleep(std.time.millis(1_500)) }
+        let body = body_of(path)
+        std.sys.Net.send(own, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+        if text.contains("Connection: close") { return }
+    }
+}
+
+/// The server behind, for up to 8 at once.
+priv fn behind(listener: std.os.Fd, stop: std.tasks.CancelToken, over: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let _ = std.tasks.for_n_bounded(8, 8) { _ =>
+        while !over.is_cancelled() {
+            match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(own) => {
+                    let _: Option<()> = try std.sys.Net.set_nonblocking(own, false)
+                    let _: Option<()> = try behind_one(own, stop)
+                    std.sys.Net.close(move own) ?? ()
+                },
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(2)),
+            }
+        }
+        true
+    }
+}
+
+@derive(Copy)
+priv struct Ports { https: u16, http: u16 }
+
+/// Has `work` done while the doors are open, before the server behind.
+priv fn with_doors<T>(folder: str, current: Mutex<Current>, work: Ports -> T) -> T
+    needs { openssl.Guests, openssl.Keys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error, std.sys.IoError }
+{
+    let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move server) ?? ()
+    std.sys.Net.set_nonblocking(server, true)?
+    let https = listen(0)?
+    defer std.sys.Net.close(move https) ?? ()
+    let http = listen(0)?
+    defer std.sys.Net.close(move http) ?? ()
+    let ports = Ports { https: std.sys.Net.local_port(https)?, http: std.sys.Net.local_port(http)? }
+    let front = Front { host: "wiki.test", server_port: std.sys.Net.local_port(server)?, folder: folder.clone() }
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let over = std.tasks.CancelSource.new()
+    defer over.close()
+    let (made, ended) = scope {
+        let backing = fork { behind(server, stop.token(), over.token()) }
+        let serving = fork { serve(front, "thumb", https, http, current, stop.token())? }
+        let made = work(ports)
+        stop.cancel()
+        let ended = serving.join()
+        over.cancel()
+        backing.join_ok()
+        (made, ended)
+    }
+    ended?
+    move made
+}
+
+/// A certificate for `wiki.test` that its own holder signed, and the key.
+priv fn own_certificate(folder: str, name: str) -> str needs { std.sys.Process, openssl.Keys } fails { openssl.Error } {
+    let key = openssl.new_key()?
+    let made = sh(folder, "cat >k.pem <<'E'\n${key}E\nopenssl req -x509 -key k.pem -subj /CN=$name -days 90 -addext subjectAltName=DNS:wiki.test 2>/dev/null | tee $name.pem")
+    "$key$made"
+}
+
+/// What `openssl s_client` gives of the answer to a request, for one that trusts the certificate `trusts`, up to the end of
+/// the connection.
+priv fn over_https(folder: str, trusts: str, ports: Ports, host: str, request: str, sends: u64) -> str needs { std.sys.Process } {
+    sh(folder, "(printf '${request.replace("\r\n", "\\r\\n")}'; head -c $sends /dev/zero) | timeout 20 openssl s_client -quiet -verify_return_error -CAfile $trusts.pem -verify_hostname wiki.test -servername $host -connect 127.0.0.1:${ports.https} 2>$host.log")
+}
+
+priv fn get(path: str) -> str { "GET $path HTTP/1.1\r\nHost: wiki.test\r\nConnection: close\r\n\r\n" }
+
+/// What a socket is told that says `asked`, up to the end.
+priv fn said_to(port: u16, asked: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let own = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close(move own) ?? ()
+    std.sys.Net.send(own, std.bytes.of_str(asked))?
+    let heard = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(own, mut heard, 65_536)? > 0 {}
+    std.text.from_utf8_lossy(heard)
+}
+
+test "what is asked over HTTPS goes to the server and comes back whole, for many at once" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let current = Mutex.new<Current>(Current { pem: own_certificate(folder.path(), "one")?, changes: 1 })
+        defer { let _ = Mutex.into_inner(move current) }
+        let answers = with_doors(folder.path(), current) { ports =>
+            std.tasks.for_n_bounded(20, 5) { i =>
+                match i % 5 {
+                    0 => over_https(folder.path(), "one", ports, "wiki.test", get("/long"), 0).ends_with("\r\n\r\n${body_of("/long")}"),
+                    1 => over_https(folder.path(), "one", ports, "wiki.test", get("/$i"), 0).ends_with("\r\n\r\nyou asked for /$i"),
+                    2 => over_https(folder.path(), "one", ports, "wiki.test", "POST /count HTTP/1.1\r\nContent-Length: $LONG\r\n\r\n", LONG).ends_with("\r\n\r\n$LONG"),
+                    3 => over_https(folder.path(), "one", ports, "wiki.test", "POST /refuse HTTP/1.1\r\nContent-Length: $LONG\r\n\r\n", LONG).ends_with("\r\n\r\nno"),
+                    _ => over_https(folder.path(), "one", ports, "other.test", get("/$i"), 0).is_empty(),
+                }
+            }
+        }?
+        for i in 0..20 { assert "$i ${answers[i]}" == "$i true" }
+    }
+}
+
+test "port 80 shows the authority that the host is ours, and sends all others to HTTPS" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks } {
+        let current = Mutex.new<Current>(Current {})
+        defer { let _ = Mutex.into_inner(move current) }
+        let told = with_doors("/none", current) { ports =>
+            // Without a certificate there is nothing to say over HTTPS.
+            let https = said_to(ports.https, "GET / HTTP/1.1\r\n\r\n") ?? ""
+            [
+                https,
+                said_to(ports.http, "GET /.well-known/acme-challenge/a-B_9 HTTP/1.1\r\nHost: wiki.test\r\n\r\n") ?? "",
+                said_to(ports.http, "GET /p/a?b=c HTTP/1.1\r\nHost: evil.test\r\n\r\n") ?? "",
+                said_to(ports.http, "GET / HTTP/1.1\r\nX: ${std.text.repeat("a", 60_000)}") ?? "",
+            ]
+        }?
+        assert told[0].is_empty()
+        assert told[1].starts_with("HTTP/1.1 200 OK\r\n") && told[1].ends_with("\r\n\r\na-B_9.thumb")
+        assert told[2].starts_with("HTTP/1.1 308 ") && told[2].contains("\r\nLocation: https://wiki.test/p/a?b=c\r\n")
+        assert told[3].starts_with("HTTP/1.1 308 ")
+    }
+}
+
+priv fn answer(request: str) -> str { plain_answer("wiki.test", "thumb", std.bytes.of_str(request)) }
+
+test "a token is given back only when it is one, and a place only as it can be written" {
+    for path in ["", "a<b", "a/b", "a.b", "a%41", "a?b"] {
+        let said = answer("GET $CHALLENGE$path HTTP/1.1\r\n\r\n")
+        assert said.starts_with("HTTP/1.1 308 ") && !said.contains("thumb")
+    }
+    assert answer("POST ${CHALLENGE}a HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 308 ")
+    assert answer("GET /a\tb HTTP/1.1\r\n\r\n").contains("Location: https://wiki.test/\r\n")
+    assert answer("GET /あ HTTP/1.1\r\n\r\n").contains("Location: https://wiki.test/\r\n")
+    for wrong in ["", "GET", "GET / x", "GET http://a/ HTTP/1.1", "GET  / HTTP/1.1", "\r\n"] { assert answer("$wrong\r\n\r\n").starts_with("HTTP/1.1 400 ") }
+}
+
+test "a new certificate is shown at once, and those inside finish after the stop" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path().clone()
+        let current = Mutex.new<Current>(Current { pem: own_certificate(at, "one")?, changes: 1 })
+        defer { let _ = Mutex.into_inner(move current) }
+        let next = own_certificate(at, "two")?
+        let told = with_doors(folder.path(), current) { ports =>
+            let first = over_https(at, "one", ports, "wiki.test", get("/1"), 0)
+            show_now(current, "no certificate")
+            let still = over_https(at, "one", ports, "wiki.test", get("/2"), 0)
+            show_now(current, next)
+            let old = over_https(at, "one", ports, "wiki.test", get("/3"), 0)
+            let new = over_https(at, "two", ports, "wiki.test", get("/4"), 0)
+            let last = over_https(at, "two", ports, "wiki.test", get("/last"), 0)
+            [first, still, old, new, last]
+        }?
+        let ends = ["/1", "/2", "", "/4", "/last"]
+        for i in 0..5 { assert if ends[i].is_empty() { told[i].is_empty() } else { told[i].ends_with("you asked for ${ends[i]}") } }
+    }
+}
+
+test "those who hold connections open and say nothing do not keep others out" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let current = Mutex.new<Current>(Current { pem: own_certificate(folder.path(), "one")?, changes: 1 })
+        defer { let _ = Mutex.into_inner(move current) }
+        let said = with_doors(folder.path(), current) { ports =>
+            let held: Vec<i32> = []
+            for i in 0..MOST + 50 {
+                let one: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(if i % 2 == 0 { ports.https } else { ports.http }), .None)
+                if move one is .Some(fd) { held.push(std.os.into_raw(move fd)) }
+            }
+            let said = over_https(folder.path(), "one", ports, "wiki.test", get("/1"), 0)
+            for fd in held { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+            (held.len(), said)
+        }?
+        assert said.0 == MOST + 50 && said.1.ends_with("you asked for /1")
+    }
+}
+
+/// What is told to one who asked for something slow, when many others come and say nothing meanwhile.
+priv fn asked_in_a_crowd(folder: str, ports: Ports) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let waiting = fork { over_https(folder, "one", ports, "wiki.test", get("/slow"), 0) }
+        // The question is with the server by then, and its answer takes longer.
+        std.sys.Clock.sleep(std.time.millis(700))
+        let held: Vec<i32> = []
+        for i in 0..MOST + 50 {
+            let one: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(if i % 2 == 0 { ports.https } else { ports.http }), .None)
+            if move one is .Some(fd) { held.push(std.os.into_raw(move fd)) }
+        }
+        let said = waiting.join_ok()
+        for fd in held { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+        said
+    }
+}
+
+test "a crowd that says nothing cuts off nobody who waits for an answer" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path().clone()
+        let current = Mutex.new<Current>(Current { pem: own_certificate(at, "one")?, changes: 1 })
+        defer { let _ = Mutex.into_inner(move current) }
+        let said = with_doors(at, current) { ports =>
+            asked_in_a_crowd(at, ports)
+        }?
+        assert said.ends_with("you asked for /slow")
+    }
+}
+
+/// What a client that speaks one version of TLS is told, one that keeps what it is given to resume the connection by.
+priv fn over_version(folder: str, ports: Ports, version: str, session: str) -> str needs { std.sys.Process } {
+    sh(folder, "printf 'GET /again HTTP/1.1\\r\\nConnection: close\\r\\n\\r\\n' | timeout 10 openssl s_client -quiet $version $session -servername wiki.test -connect 127.0.0.1:${ports.https} 2>&1")
+}
+
+test "who comes back is let in again, whatever they kept" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path().clone()
+        let current = Mutex.new<Current>(Current { pem: own_certificate(at, "one")?, changes: 1 })
+        defer { let _ = Mutex.into_inner(move current) }
+        let said = with_doors(at, current) { ports =>
+            std.tasks.for_n_bounded(2, 2) { i =>
+                let version = if i == 0 { "-tls1_2" } else { "-tls1_3" }
+                let first = over_version(at, ports, version, "-sess_out s$i.pem")
+                "$first ${over_version(at, ports, version, "$([ -e s$i.pem ] && echo -sess_in s$i.pem)")}"
+            }
+        }?
+        for one in said { assert one.split("you asked for /again").len() == 3 }
+    }
+}
+
+test "small pieces go to the server without a wait between them" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let own = std.os.from_raw(dial(std.sys.Net.local_port(listener)?)?)
+        defer std.sys.Net.close(move own) ?? ()
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        let began = std.sys.Clock.now()
+        for _ in 0..40 {
+            for piece in ["a", "b", "c"] { std.sys.Net.send(own, std.bytes.of_str(piece))? }
+            let got = std.bytes.Bytes.new()
+            while got.len() < 3 { assert std.sys.Net.recv_upto(peer, mut got, 3)? > 0 }
+            std.sys.Net.send(peer, std.bytes.of_str("d"))?
+        }
+        // Held back, each round takes 40 ms.
+        assert std.sys.Clock.now() - began < 600_000_000
+    }
+}
+
+test "a connection has only so long, by what it is doing" {
+    let one = Conn { stage: .Shaking, since: 5, moved: 9 }
+    assert limit_of(one) == 5 + HANDSHAKE_NS
+    one.stage = .Leaving
+    assert limit_of(one) == 5 + FAREWELL_NS
+    // On port 80 there is no TLS, and no time but the handshake's.
+    one.stage = .Open
+    assert limit_of(one) == 5 + HANDSHAKE_NS
+}

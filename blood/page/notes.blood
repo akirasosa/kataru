@@ -1,0 +1,262 @@
+/// Footnotes, which the Markdown reader knows nothing of.
+namespace page
+
+priv struct Note {
+    label: str
+    text: str = ""
+    /// Its place in the list below the article, from 1, once it is referred to.
+    number: Option<u64> = .None
+    uses: u64 = 0
+}
+
+/// Where the first of each label is, by halving: an article may bring thousands of them, and a hash table without a
+/// secret could be slowed on purpose.
+priv struct Index { sorted: Vec<(str, u64)> = [] }
+
+priv fn Index.from_labels(labels: [str]) -> Index {
+    let sorted = [(labels[i].clone(), i) for i in 0..labels.len()]
+    std.slice.sort_unstable(mut sorted[..])
+    Index { sorted }
+}
+
+priv fn place_in(x: Index, label: str) -> Option<u64> {
+    let from: u64 = 0
+    let to = x.sorted.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if x.sorted[middle].0 < label { from = middle + 1 } else { to = middle }
+    }
+    if from < x.sorted.len() && x.sorted[from].0 == label { .Some(x.sorted[from].1) } else { .None }
+}
+
+/// The footnotes of an article, and the `[label]: address` lines it has for its links.
+priv struct Notes {
+    all: Vec<Note> = []
+    by_label: Index = Index {}
+    /// Those referred to, in the order of the first reference.
+    order: Vec<u64> = []
+    /// Each reference marked in the text: its note, and how it was written.
+    references: Vec<(u64, str)> = []
+    addresses: Vec<str> = []
+    address_by_label: Index = Index {}
+}
+
+/// Where the ] of a label is, whose text starts at `at`.
+priv fn label_end(s: str, at: u64) -> Option<u64> {
+    let end = at
+    while end < s.len() && s.byte(end) != ']' {
+        let b = s.byte(end)
+        if b == '[' || b == ' ' || b == '\t' || b == '\n' { return .None }
+        end += if b == '\\' { 2 } else { 1 }
+    }
+    if end < s.len() && end > at { .Some(end) } else { .None }
+}
+
+/// The label a line defines a footnote by, and where the text after it starts.
+priv fn definition(line: str) -> Option<(str, u64)> {
+    let at = line.len() - std.text.trim_start(line).len()
+    if at > 3 || line.starts_with("\t") || !std.text.matches_at(line, at, "[^") { return .None }
+    let .Some(end) = label_end(line, at + 2) else { return .None }
+    if !std.text.matches_at(line, end, "]:") { return .None }
+    .Some((std.text.lower(line[at + 2..end]), end + 2))
+}
+
+/// The label a line gives an address for links to.
+priv fn address_label(line: str) -> Option<str> {
+    let s = std.text.trim_start(line)
+    if line.len() - s.len() > 3 || !s.starts_with("[") || s.starts_with("[^") { return .None }
+    let .Ok(end) = (try std.text.find(s, "]:")) else { return .None }
+    if end > 1 && !s[1..end].contains("[") { .Some(folded(s[1..end])) } else { .None }
+}
+
+/// A link's label as it is compared: whatever its letters' case and the white space in it.
+priv fn folded(label: str) -> str { std.text.lower(std.text.join(text.words_of(label), " ")) }
+
+/// The marks a fence of code starts with, if the line is one.
+priv fn fence_of(line: str) -> Option<str> {
+    let s = std.text.trim_start(line)
+    for mark in ["`", "~"] {
+        let end: u64 = 0
+        while std.text.matches_at(s, end, mark) { end += 1 }
+        if end >= 3 && !(mark == "`" && s[end..].contains(mark)) { return .Some(s[..end].clone()) }
+    }
+    .None
+}
+
+/// Whether a line begins something that no paragraph goes on into.
+priv fn begins_block(line: str) -> bool {
+    let s = std.text.trim_start(line)
+    if line.len() - s.len() > 3 { return false }
+    if is_wordless(s) || s.starts_with(">") || definition(line) is .Some(_) { return true }
+    let digits: u64 = 0
+    while digits < s.len() && digits < 9 && s.byte(digits) >= '0' && s.byte(digits) <= '9' { digits += 1 }
+    for item in if digits > 0 { ".)" } else { "-*+" }.chars() {
+        if digits < s.len() && s.byte(digits).to_u32() == item && (s.len() == digits + 1 || s.byte(digits + 1) == ' ' || s.byte(digits + 1) == '\t') { return true }
+    }
+    let lower = std.text.ascii_lower_str(s)
+    for tag in ["<!--", "<div", "</div", "<p>", "</p", "<table", "<details", "<summary", "<script", "<style", "<pre", "<ul", "<ol", "<hr", "<h1", "<h2", "<h3", "<h4", "<h5", "<h6"] {
+        if lower.starts_with(tag) { return true }
+    }
+    false
+}
+
+/// Whether a line is of a kind that holds no paragraph, so that none goes on after it.
+priv fn is_wordless(s: str) -> bool {
+    let marks: u64 = 0
+    while std.text.matches_at(s, marks, "#") { marks += 1 }
+    let heading = marks >= 1 && marks <= 6 && (marks == s.len() || s.byte(marks) == ' ' || s.byte(marks) == '\t')
+    heading || fence_of(s) is .Some(_) || is_rule(s)
+}
+
+/// Whether a line is a rule: three of one mark or more, and nothing else but spaces.
+priv fn is_rule(s: str) -> bool {
+    let bare = s.replace(" ", "").replace("\t", "")
+    if bare.len() < 3 { return false }
+    let mark = bare.byte(0)
+    if mark != '-' && mark != '*' && mark != '_' { return false }
+    for b in std.bytes.of_str(bare) { if b != mark { return false } }
+    true
+}
+
+/// Takes the footnotes' definitions out of the Markdown.
+priv fn take_notes(markdown: str) -> (str, Notes) {
+    if !markdown.contains("]:") { return (markdown.clone(), Notes {}) }
+    let rest = std.text.with_capacity(markdown.len())
+    let all: Vec<Note> = []
+    let addresses: Vec<str> = []
+    let address_labels: Vec<str> = []
+    // Whether the address of the last label stands on the next line.
+    let address_follows = false
+    let fence = ""
+    let in_note = false
+    // Whether the line before was of a paragraph in the definition, which the next goes on without an indent.
+    let in_words = false
+    for line in markdown.split("\n") {
+        if in_note {
+            let blank = text.trimmed(line).is_empty()
+            if blank || line.starts_with("    ") || line.starts_with("\t") || (in_words && !begins_block(line)) {
+                let cut: u64 = if line.starts_with("    ") { 4 } else if line.starts_with("\t") { 1 } else { 0 }
+                let last = all.len() - 1
+                all[last].text.push("\n")
+                all[last].text.push(line[cut..])
+                // After a blank line or the like, four spaces more make it code.
+                in_words = !blank && !is_wordless(line[cut..]) && (in_words || !line[cut..].starts_with("    "))
+                continue
+            }
+            in_note = false
+            rest.push("\n")
+        }
+        if fence.is_empty() {
+            if definition(line) is .Some((label, start)) {
+                all.push(Note { label, text: line[start..].clone() })
+                in_note = true
+                in_words = !text.trimmed(line[start..]).is_empty() && !is_wordless(text.trimmed(line[start..]))
+                continue
+            }
+            if address_follows {
+                let last = addresses.len() - 1
+                addresses[last].push("\n")
+                addresses[last].push(line)
+                address_follows = false
+            } else if address_label(line) is .Some(label) {
+                address_labels.push(label)
+                addresses.push(line.clone())
+                address_follows = std.text.trim_end(line).ends_with("]:")
+            }
+            if fence_of(line) is .Some(marks) { fence = marks }
+        } else if fence_of(line) is .Some(marks) {
+            if marks.starts_with(fence) && text.trimmed(line).len() == marks.len() { fence = "" }
+        }
+        rest.push(line)
+        rest.push("\n")
+    }
+    let labels = [note.label.clone() for note in all]
+    let by_label = Index.from_labels(labels)
+    let address_by_label = Index.from_labels(address_labels)
+    (rest, Notes { all, by_label, addresses, address_by_label })
+}
+
+/// The text of a note, with the addresses its links name: it is read apart from the article that gives them.
+priv fn Notes.text_of(n: Notes, place: u64) -> str {
+    let made = n.all[place].text.clone()
+    if n.addresses.is_empty() { return made }
+    let named: Vec<u64> = []
+    let open: Option<u64> = .None
+    let bytes: [u8] = n.all[place].text
+    for at in 0..bytes.len() {
+        if bytes[at] == '[' { open = .Some(at + 1) }
+        if bytes[at] == ']' && open is .Some(from) {
+            if place_in(n.address_by_label, folded(n.all[place].text[from..at])) is .Some(i) { named.push(i) }
+            open = .None
+        }
+    }
+    std.slice.sort_u64(mut named[..])
+    made.push("\n")
+    for i in 0..named.len() {
+        if i > 0 && named[i] == named[i - 1] { continue }
+        made.push("\n")
+        made.push(n.addresses[named[i]])
+    }
+    made
+}
+
+/// Writes a reference to a note, the number of which is given by the first.
+priv fn put_reference(mut p: Page, place: u64) {
+    if p.notes.all[place].number is .None {
+        p.notes.order.push(place)
+        p.notes.all[place].number = .Some(p.notes.order.len())
+    }
+    let number = p.notes.all[place].number ?? 0
+    // A link holds no other link.
+    if p.links.contains(true) { p.out.push_str("<sup>$number</sup>"); return }
+    p.notes.all[place].uses += 1
+    let again = p.notes.all[place].uses
+    let label = p.notes.all[place].label.clone()
+    p.out.push_str("<sup><a href=\"#user-content-fn-")
+    put_address(mut p, label)
+    p.out.push_str("\" id=\"user-content-fnref-")
+    put_address(mut p, label)
+    if again > 1 { p.out.push_str("-$again") }
+    p.out.push_str("\" data-footnote-ref aria-describedby=\"footnote-label\">$number</a></sup>")
+}
+
+/// The footnotes referred to, below the article. One may refer to others, so all are made before the links back to
+/// their references are written.
+priv fn put_notes(mut p: Page) {
+    if p.notes.order.is_empty() { return }
+    let article = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    p.spent += article.len()
+    let made: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0
+    while i < p.notes.order.len() {
+        if !is_full(p) { put_markdown(mut p, p.notes.text_of(p.notes.order[i])) }
+        let one = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+        p.spent += one.len()
+        made.push(move one)
+        i += 1
+    }
+    p.out = move article
+    p.spent = 0
+    p.out.push_str("<section data-footnotes class=\"footnotes\"><h3 id=\"footnote-label\">注</h3>\n<ol>\n")
+    for i in 0..made.len() {
+        let label = p.notes.all[p.notes.order[i]].label.clone()
+        p.out.push_str("<li id=\"user-content-fn-")
+        put_address(mut p, label)
+        p.out.push_str("\">\n")
+        let html: [u8] = made[i].view_of()
+        // The links back stand at the end of the last paragraph.
+        let ends_in_words = html.ends_with(b"</p>\n")
+        p.out.push_bytes(if ends_in_words { html[..html.len() - 5] } else { html })
+        for n in 1..=p.notes.all[p.notes.order[i]].uses {
+            p.out.push_str(if ends_in_words || n > 1 { " " } else { "" })
+            p.out.push_str("<a href=\"#user-content-fnref-")
+            put_address(mut p, label)
+            if n > 1 { p.out.push_str("-$n") }
+            p.out.push_str("\" data-footnote-backref=\"\" aria-label=\"本文に戻る\" class=\"data-footnote-backref\">↩")
+            if n > 1 { p.out.push_str("<sup>$n</sup>") }
+            p.out.push_str("</a>")
+        }
+        p.out.push_str(if ends_in_words { "</p>\n</li>\n" } else { "\n</li>\n" })
+    }
+    p.out.push_str("</ol>\n</section>\n")
+}

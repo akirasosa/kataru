@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Usage: scripts/build-blood-app   (or: mise run build-blood-app)
+# Makes the Android app of blood/android, for phones alone (arm64), and puts it in build/kataru-blood.apk. There is no
+# Gradle: Blood writes both the library and the Java classes, and the SDK's own tools pack and sign them.
+# KATARU_URL and KATARU_API_TOKEN say which server it talks to, and go into the APK as they are: keep such an APK private.
+# Without them the app asks for a server and its key on its first screen.
+# KATARU_GOOGLE_SERVICES names the google-services.json by which Google's push knows the app. Without it the app receives
+# no notifications.
+# KATARU_KEYSTORE and KATARU_KEYSTORE_PASSWORD are the key that signs it. Without them it is this machine's debug key,
+# which is made the first time.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+sdk=${ANDROID_HOME:-$(mise where android-sdk)}
+tools=$sdk/build-tools/37.0.0
+platform=$sdk/platforms/android-37.0/android.jar
+export ANDROID_NDK_HOME=$sdk/ndk/27.1.12297006
+for part in "$tools" "$platform" "$ANDROID_NDK_HOME"; do
+  if [ ! -e "$part" ]; then
+    echo "missing: $part (install it with sdkmanager)" >&2
+    exit 1
+  fi
+done
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+apk=$work/apk
+mkdir -p "$apk/lib/arm64-v8a" "$apk/assets" build
+
+cd blood
+# Blood's own functions get a name by which Java can call them: see kataru.blood.last.trap in android/classes.
+blood build android --emit cdylib --release --opt=z --lto=full --target android-arm64 \
+  --rt-prefix Java_kataru_blood -o "$apk/lib/arm64-v8a/libapp.so"
+blood build android.classes.main -o "$work/classes"
+"$work/classes" "$apk/classes.dex"
+# It refuses a file whose tables do not fit together, so that stops here and not on the phone.
+"$tools/dexdump" "$apk/classes.dex" >"$work/dump"
+# What Java declares and what the library answers must be the same, or a call fails on the phone.
+awk -F"'" '
+  /Class descriptor/ { class = $2; gsub(/^L|;$/, "", class); gsub("/", "_", class) }
+  /^ +name +:/ { name = $2 }
+  /^ +access +:.*NATIVE/ { print "Java_" class "_" name }
+' "$work/dump" | sort >"$work/declared"
+"$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm -D --defined-only --format=just-symbols "$apk/lib/arm64-v8a/libapp.so" |
+  grep '^Java_' | grep -vE '^Java_kataru_blood_(thread|cdylib)_' | sort >"$work/answered"
+diff "$work/declared" "$work/answered" >&2
+cd ..
+
+url=${KATARU_URL:-}
+printf '%s' "${url%/}" >"$apk/assets/url"
+printf '%s' "${KATARU_API_TOKEN:-}" >"$apk/assets/token"
+git rev-parse --short HEAD | tr -d '\n' >"$apk/assets/version"
+# Only a fake server of the tests speaks plain HTTP.
+case "$url" in
+http://*) cleartext=true ;;
+*) cleartext=false ;;
+esac
+sed "s/@CLEARTEXT@/$cleartext/" blood/android/AndroidManifest.xml >"$work/AndroidManifest.xml"
+
+# Numbered by when the commit was made, in minutes since 2026: a later commit installs over an earlier one,
+# and never the other way round.
+start_of_2026=1767225600
+version_code=$((($(git log -1 --format=%ct) - start_of_2026) / 60))
+
+names=(google_app_id gcm_defaultSenderId google_api_key project_id)
+mkdir -p "$work/res/values" "$work/names"
+{
+  echo '<resources>'
+  if [ -n "${KATARU_GOOGLE_SERVICES:-}" ]; then
+    values=$(jq -er '.project_info as $project
+      | (.client | map(select(.client_info.android_client_info.package_name == "io.github.akirasosa.kataru")) | first) as $client
+      | $client.client_info.mobilesdk_app_id, $project.project_number, $client.api_key[0].current_key, $project.project_id
+      | if . == null then error("it does not have this app") else @html end' "$KATARU_GOOGLE_SERVICES")
+    for name in "${names[@]}"; do
+      read -r value
+      printf '<string name="%s" translatable="false">%s</string>\n' "$name" "$value"
+    done <<<"$values"
+  fi
+  echo '</resources>'
+} >"$work/res/values/google.xml"
+
+mkdir -p "$work/res/drawable-nodpi"
+cp blood/android/icon.png "$work/res/drawable-nodpi/icon_picture.png"
+"$tools/aapt2" compile --dir blood/android/res -o "$work/res.zip"
+"$tools/aapt2" compile --dir "$work/res" -o "$work/made.zip"
+resources=$(scripts/build-blood-push resources)
+"$tools/aapt2" link -I "$platform" --manifest "$work/AndroidManifest.xml" \
+  --java "$work/names" --extra-packages androidx.core:com.google.android.gms.base:com.google.android.gms.common \
+  --version-code "$version_code" --version-name "$(git rev-parse --short HEAD)" -o "$work/packed.apk" "$resources"/*.zip "$work/res.zip" "$work/made.zip"
+scripts/build-blood-push code "$work/names" "$apk/classes2.dex"
+# Stored, not squeezed: Android maps the library straight from the APK.
+(cd "$apk" && zip -q0r "$work/packed.apk" classes.dex classes2.dex lib assets)
+"$tools/zipalign" -P 16 4 "$work/packed.apk" "$work/aligned.apk"
+
+key=${KATARU_KEYSTORE:-}
+export KATARU_KEYSTORE_PASSWORD
+if [ -z "$key" ]; then
+  key=$HOME/.android/debug.keystore
+  KATARU_KEYSTORE_PASSWORD=android
+  if [ ! -f "$key" ]; then
+    mkdir -p "$(dirname "$key")"
+    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey \
+      -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+  fi
+fi
+"$tools/apksigner" sign --ks "$key" --ks-pass env:KATARU_KEYSTORE_PASSWORD --out build/kataru-blood.apk "$work/aligned.apk"
+echo "$PWD/build/kataru-blood.apk" >&2

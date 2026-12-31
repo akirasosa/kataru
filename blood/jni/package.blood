@@ -1,0 +1,9 @@
+/// The way from Blood to Android's own classes. The only package of the app that touches raw addresses.
+Package {
+    name: "jni"
+    caps: []
+    ffi: Ffi {
+        symbols: ["@indirect", "__android_log_write", "uname"]
+        common: Link { libs: ["log"] }
+    }
+}

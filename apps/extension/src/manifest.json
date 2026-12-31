@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "kataru に送る",
+  "version": "1.1",
+  "description": "開いている X の投稿やそのリンクを kataru に送る",
+  "minimum_chrome_version": "126",
+  "permissions": ["activeTab", "contextMenus", "scripting", "storage"],
+  "host_permissions": ["https://x.com/*"],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "content_scripts": [{ "matches": ["https://x.com/*"], "js": ["timeline.js"] }],
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "action": { "default_title": "この投稿を kataru に送る" },
+  "commands": {
+    "_execute_action": { "suggested_key": { "default": "Alt+X" } }
+  }
+}

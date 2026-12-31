@@ -1,0 +1,85 @@
+/// What the server remembers beside the items: the phones, the chosen model and the models there are, and how its daily
+/// jobs went.
+namespace store
+
+pub fn add_device(mut db: bsqlite.Database, token: str) needs { std.sys.Fs } fails { Error } {
+    run_sql(mut db, "INSERT OR IGNORE INTO devices (token) VALUES (?)", [.text(token)])?
+}
+
+pub fn device_tokens(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    each_row(mut db, "SELECT token FROM devices ORDER BY rowid", []) { st => out.push(text_at(st, 0) ?? ""); true }?
+    out
+}
+
+pub fn remove_device(mut db: bsqlite.Database, token: str) needs { std.sys.Fs } fails { Error } {
+    run_sql(mut db, "DELETE FROM devices WHERE token = ?", [.text(token)])?
+}
+
+pub fn chosen_model(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let model: Option<str> = .None
+    each_row(mut db, "SELECT value FROM settings WHERE name = 'model'", []) { st => model = text_at(st, 0); true }?
+    model
+}
+
+pub fn choose_model(mut db: bsqlite.Database, model: str) needs { std.sys.Fs } fails { Error } {
+    run_sql(mut db, "INSERT OR REPLACE INTO settings (name, value) VALUES ('model', ?)", [.text(model)])?
+}
+
+/// A model an agent offers, as its own command names it.
+@derive(Eq, Show)
+pub struct Model {
+    pub id: str
+    pub name: str
+    pub effort: Option<str>
+}
+
+pub fn kept_models(mut db: bsqlite.Database) -> Vec<Model> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Model> = []
+    each_row(mut db, "SELECT id, name, effort FROM agent_models ORDER BY position", []) { st =>
+        out.push(Model { id: text_at(st, 0) ?? "", name: text_at(st, 1) ?? "", effort: text_at(st, 2) })
+        true
+    }?
+    out
+}
+
+pub fn keep_models(mut db: bsqlite.Database, models: Vec<Model>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    begin(mut db)?
+    settle(mut db, try keep_models_now(mut db, models))?
+}
+
+priv fn keep_models_now(mut db: bsqlite.Database, models: Vec<Model>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    run_sql(mut db, "DELETE FROM agent_models", [])?
+    let place: i64 = 0
+    for m in models {
+        run_sql(mut db, "INSERT INTO agent_models (position, id, name, effort, listed_at) VALUES (?, ?, ?, ?, ?)",
+            [.Int(place), .text(m.id), .text(m.name), text_param(m.effort), .text(text.timestamp())])?
+        place += 1
+    }
+}
+
+/// How a daily job last went: the day it was last done for in Japan, when it last ran, and why that failed.
+@derive(Eq, Show)
+pub struct JobRun {
+    pub ran_on: Option<str> = .None
+    pub at: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn last_run(mut db: bsqlite.Database, job: str) -> JobRun needs { std.sys.Fs } fails { Error } {
+    let last = JobRun {}
+    each_row(mut db, "SELECT ran_on, at, error FROM job_runs WHERE job = ?", [.text(job)]) { st =>
+        last = JobRun { ran_on: text_at(st, 0), at: text_at(st, 1), error: text_at(st, 2) }
+        true
+    }?
+    last
+}
+
+pub fn job_done(mut db: bsqlite.Database, job: str, day: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    run_sql(mut db, "INSERT OR REPLACE INTO job_runs (job, ran_on, at, error) VALUES (?, ?, ?, NULL)", [.text(job), .text(day), .text(text.timestamp())])?
+}
+
+pub fn job_failed(mut db: bsqlite.Database, job: str, reason: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    run_sql(mut db, "INSERT INTO job_runs (job, ran_on, at, error) VALUES (?, NULL, ?, ?) ON CONFLICT (job) DO UPDATE SET at = excluded.at, error = excluded.error",
+        [.text(job), .text(text.timestamp()), .text(reason)])?
+}

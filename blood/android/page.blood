@@ -1,0 +1,732 @@
+/// The app's screens: `kataru.Main` with the tabs, and `kataru.Read` with one article over it. Both are `kataru.Page`,
+/// whose field `state` holds the `app.Screen` that is shown.
+namespace android
+
+priv const ACTIVITY: std.ffi.CStr = c"android/app/Activity"
+priv const CONTEXT: std.ffi.CStr = c"android/content/Context"
+priv const OBJECT: std.ffi.CStr = c"Ljava/lang/Object;"
+priv const STRING: std.ffi.CStr = c"Ljava/lang/String;"
+priv const PAGE: std.ffi.CStr = c"kataru/Page"
+priv const BUNDLE: std.ffi.CStr = c"android/os/Bundle"
+priv const ROWS: std.ffi.CStr = c"kataru/Rows"
+priv const LIST: std.ffi.CStr = c"java/util/ArrayList"
+priv const LIST_VIEW: std.ffi.CStr = c"android/widget/ListView"
+priv const BAR: std.ffi.CStr = c"android/widget/ProgressBar"
+priv const EDIT: std.ffi.CStr = c"android/widget/EditText"
+priv const WEB: std.ffi.CStr = c"android/webkit/WebView"
+priv const WEB_SETTINGS: std.ffi.CStr = c"android/webkit/WebSettings"
+
+/// Intent.FLAG_ACTIVITY_NEW_TASK and FLAG_ACTIVITY_CLEAR_TASK: no screen of before stays.
+priv const ANEW: u64 = 0x1000_8000
+
+/// How often the player's place is shown anew.
+priv const TICK_MS: u64 = 1000
+
+priv fn part(name: std.ffi.CStr) -> jni.Method {
+    jni.method(PAGE, name, OBJECT)
+}
+
+priv fn front_field() -> jni.Method {
+    jni.method(PAGE, c"front", OBJECT)
+}
+
+priv fn screen_of(j: jni.Jni, me: u64) -> app.Screen needs { jni.Vm, std.Unsafe } {
+    std.json.decode<app.Screen>(j.read(j.field(me, jni.method(PAGE, c"state", STRING)))) ?? app.Screen {}
+}
+
+priv fn keep_screen(j: jni.Jni, me: u64, screen: app.Screen) needs { jni.Vm, std.Unsafe } {
+    j.put_field(me, jni.method(PAGE, c"state", STRING), j.text(std.json.encode(screen)))
+}
+
+@export("Java_kataru_Page_onCreate0")
+pub fn page_on_create(env: u64, me: u64, saved: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            j.above(me, jni.method(ACTIVITY, c"onCreate", c"(Landroid/os/Bundle;)V"), [saved])
+            provide { std.sys.SystemFs, Phone(j, me) } {
+                keep_screen(j, me, first_screen(j, me, saved))
+                build(j, me)
+                show_page(j, me)
+                resume_waiting(j, me)
+                carry_out(j, me, app.opened(screen_of(j, me)))
+                if screen_of(j, me).over == .Nothing {
+                    begin_push(j, me, saved != 0)
+                    let intent = j.object(me, jni.method(ACTIVITY, c"getIntent", c"()Landroid/content/Intent;"), [])
+                    press_by_tap(j, me, opening_of(j, intent, saved != 0))
+                }
+            }
+        }
+    }
+}
+
+priv fn press_by_tap(j: jni.Jni, me: u64, opening: app.Opening) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    if app.is_tap(opening) {
+        app.Phone.saw("tap", [("tap", opening.tap.clone()), ("item", opening.id.clone()), ("again", "${opening.is_restored || opening.is_from_recents}")])
+    }
+    for press in app.tapped(opening) {
+        press_on(j, me, std.json.encode(press))
+    }
+}
+
+/// A tap on a notification while the screen is there.
+@export("Java_kataru_Page_onNewIntent0")
+pub fn page_on_intent(env: u64, me: u64, intent: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            j.above(me, jni.method(ACTIVITY, c"onNewIntent", c"(Landroid/content/Intent;)V"), [intent])
+            provide { std.sys.SystemFs, Phone(j, me) } {
+                press_by_tap(j, me, opening_of(j, intent, false))
+            }
+        }
+    }
+}
+
+/// The screen as it was when Android ended the app, or the one that was asked for.
+priv fn first_screen(j: jni.Jni, me: u64, saved: u64) -> app.Screen needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    let kept = j.read(j.object(saved, jni.method(BUNDLE, c"getString", c"(Ljava/lang/String;)Ljava/lang/String;"), [j.text("state")]))
+    if (try std.json.decode<app.Screen>(kept)) is .Ok(screen) {
+        // Android drew the screen anew without ending the app, as for the dark theme: the article is still here.
+        let html = j.object(me, jni.method(ACTIVITY, c"getLastNonConfigurationInstance", c"()Ljava/lang/Object;"), [])
+        if html != 0 {
+            j.put_field(me, jni.method(PAGE, c"html", STRING), html)
+            return app.reopened(screen, true)
+        }
+        return app.reopened(screen, false)
+    }
+    let intent = j.object(me, jni.method(ACTIVITY, c"getIntent", c"()Landroid/content/Intent;"), [])
+    if words_of(j, intent, EXTRA_SETTINGS) != "" {
+        return app.settings_screen()
+    }
+    let connection = connection_of(j, me)
+    if connection.address == "" || words_of(j, intent, EXTRA_CONNECT) != "" {
+        return app.connect_screen(connection)
+    }
+    let id = words_of(j, intent, EXTRA_ID)
+    if id == "" { app.Screen {} } else { app.reading(id) }
+}
+
+@export("Java_kataru_Page_onSaveInstanceState0")
+pub fn page_on_save(env: u64, me: u64, into: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            j.above(me, jni.method(ACTIVITY, c"onSaveInstanceState", c"(Landroid/os/Bundle;)V"), [into])
+            let put = jni.method(BUNDLE, c"putString", c"(Ljava/lang/String;Ljava/lang/String;)V")
+            j.do(into, put, [j.text("state"), j.field(me, jni.method(PAGE, c"state", STRING))])
+        }
+    }
+}
+
+/// Android draws the screen anew at once. What it hands over to that is the article.
+@export("Java_kataru_Page_onRetainNonConfigurationInstance0")
+pub fn page_on_retain(env: u64, me: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            return jni.Jni { env }.field(me, jni.method(PAGE, c"html", STRING))
+        }
+    }
+}
+
+/// The screen is seen from here on: it follows the player, and keeps the list fresh.
+@export("Java_kataru_Page_onStart0")
+pub fn page_on_start(env: u64, me: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            j.above(me, jni.method(ACTIVITY, c"onStart", c"()V"), [])
+            j.put_static_field(front_field(), me)
+            keep_screen(j, me, app.seen_again(screen_of(j, me)))
+            provide { std.sys.SystemFs } {
+                show_page(j, me)
+            }
+            for (name, kind) in [(c"tick", Kind.Tick), (c"fresh", .Fresh)] {
+                let again = task(j, kind, me, 0)
+                j.put_field(me, part(name), again)
+                after(j, me, again, 0)
+            }
+        }
+    }
+}
+
+@export("Java_kataru_Page_onStop0")
+pub fn page_on_stop(env: u64, me: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            // The next screen comes to the front before this one goes.
+            if is_front(j, me) {
+                j.put_static_field(front_field(), 0)
+            }
+            for name in [c"tick", c"fresh"] {
+                forget(j, me, j.field(me, part(name)))
+            }
+            j.above(me, jni.method(ACTIVITY, c"onStop", c"()V"), [])
+        }
+    }
+}
+
+@export("Java_kataru_Page_onDestroy0")
+pub fn page_on_destroy(env: u64, me: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            end_web(j, me)
+            j.above(me, jni.method(ACTIVITY, c"onDestroy", c"()V"), [])
+        }
+    }
+}
+
+priv fn is_front(j: jni.Jni, me: u64) -> bool needs { jni.Vm, std.Unsafe } {
+    j.yes(me, jni.method(c"java/lang/Object", c"equals", c"(Ljava/lang/Object;)Z"), [j.static_field(front_field())])
+}
+
+/// Runs a task on the main thread after a while, unless the screen goes before.
+priv fn after(j: jni.Jni, me: u64, what: u64, ms: u64) needs { jni.Vm, std.Unsafe } {
+    let ask = jni.method(c"android/view/View", c"postDelayed", c"(Ljava/lang/Runnable;J)Z")
+    let _ = j.yes(j.field(me, part(c"root")), ask, [what, ms])
+}
+
+priv fn forget(j: jni.Jni, me: u64, what: u64) needs { jni.Vm, std.Unsafe } {
+    let stop = jni.method(c"android/view/View", c"removeCallbacks", c"(Ljava/lang/Runnable;)Z")
+    let _ = j.yes(j.field(me, part(c"root")), stop, [what])
+}
+
+/// The places of a page, empty: `show_page` fills them.
+priv fn build(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe } {
+    let b = brush(j, me)
+    let root = b.column()
+    // Keeps clear of the bars of the phone.
+    j.do(root, jni.method(c"android/view/View", c"setFitsSystemWindows", c"(Z)V"), [1])
+    j.put_field(me, part(c"root"), root)
+
+    let header = b.column()
+    b.pad(header, 4, 4, 4, 4)
+    b.add(root, header, FULL, OWN, 0)
+    j.put_field(me, part(c"header"), header)
+
+    j.put_field(me, part(c"search"), build_search(j, me, b, root))
+
+    let note = b.column()
+    b.pad(note, 20, 0, 16, 0)
+    b.add(root, note, FULL, OWN, 0)
+    j.put_field(me, part(c"note"), note)
+
+    let rows = j.make(ROWS, c"()V", [])
+    j.put_field(rows, jni.method(ROWS, c"page", OBJECT), me)
+    j.put_field(rows, jni.method(ROWS, c"rows", OBJECT), j.make(LIST, c"()V", []))
+    j.put_field(me, part(c"rows"), rows)
+    let area = j.make(c"android/widget/FrameLayout", c"(Landroid/content/Context;)V", [me])
+    j.put_field(me, part(c"area"), area)
+    let list = j.make(LIST_VIEW, c"(Landroid/content/Context;)V", [me])
+    j.do(list, jni.method(LIST_VIEW, c"setDivider", c"(Landroid/graphics/drawable/Drawable;)V"), [0])
+    j.do(list, jni.method(LIST_VIEW, c"setDividerHeight", c"(I)V"), [b.px(8)])
+    j.do(list, jni.method(LIST_VIEW, c"setSelector", c"(I)V"), [CLEAR])
+    j.do(list, jni.method(c"android/view/ViewGroup", c"setClipToPadding", c"(Z)V"), [0])
+    b.pad(list, 16, 4, 16, 16)
+    j.do(list, jni.method(LIST_VIEW, c"setAdapter", c"(Landroid/widget/ListAdapter;)V"), [rows])
+    b.lay(area, list, FULL)
+    j.put_field(me, part(c"list"), list)
+    build_pull(j, me, b, area)
+    b.add(root, area, FULL, 0, 100)
+
+    let footer = b.column()
+    b.backdrop(footer, "footer")
+    b.add(root, footer, FULL, OWN, 0)
+    j.put_field(me, part(c"footer"), footer)
+
+    j.do(me, jni.method(ACTIVITY, c"setContentView", c"(Landroid/view/View;)V"), [root])
+}
+
+/// The field for searching, with a place beside it for the button that empties it.
+priv fn build_search(j: jni.Jni, me: u64, b: Brush, root: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let search = b.row()
+    b.pad(search, 16, 0, 4, 8)
+    b.add(root, search, FULL, OWN, 0)
+    let field = j.make(EDIT, c"(Landroid/content/Context;)V", [me])
+    j.do(field, jni.method(EDIT, c"setHint", c"(Ljava/lang/CharSequence;)V"), [j.text("記事の中身で探す")])
+    // android.text.InputType.TYPE_CLASS_TEXT: one line.
+    j.do(field, jni.method(EDIT, c"setInputType", c"(I)V"), [1])
+    // EditorInfo.IME_ACTION_DONE, which puts the keyboard away, as the search goes by itself.
+    j.do(field, jni.method(EDIT, c"setImeOptions", c"(I)V"), [6])
+    let ear = j.make(c"kataru/Typed", c"()V", [])
+    j.put_field(ear, jni.method(c"kataru/Typed", c"page", OBJECT), me)
+    j.do(field, jni.method(EDIT, c"addTextChangedListener", c"(Landroid/text/TextWatcher;)V"), [ear])
+    b.add(search, field, 0, OWN, 100)
+    j.put_field(me, part(c"field"), field)
+    let clear = b.column()
+    b.add(search, clear, OWN, OWN, 0)
+    j.put_field(me, part(c"clear"), clear)
+    search
+}
+
+/// The keyboard goes with the field, unless the page has others to type in.
+priv fn show_search(j: jni.Jni, me: u64, b: Brush, search: Option<str>, keeps_keyboard: bool) needs { jni.Vm, std.Unsafe } {
+    show_view(j, j.field(me, part(c"search")), if search is .Some(_) { VISIBLE } else { GONE })
+    let field = j.field(me, part(c"field"))
+    if search is .Some(query) {
+        let there = j.read(j.object(j.object(field, jni.method(EDIT, c"getText", c"()Landroid/text/Editable;"), []),
+            jni.method(c"java/lang/Object", c"toString", c"()Ljava/lang/String;"), []))
+        // To put it there anew would move the cursor.
+        if there != query {
+            set_words(j, field, query)
+        }
+        let button: Vec<app.Node> = if query == "" { [] } else { [app.clear_button()] }
+        b.put(j.field(me, part(c"clear")), button)
+    } else if !keeps_keyboard {
+        let keys = system_service(j, me, "input_method")
+        let window = j.object(field, jni.method(c"android/view/View", c"getWindowToken", c"()Landroid/os/IBinder;"), [])
+        let hide = jni.method(c"android/view/inputmethod/InputMethodManager", c"hideSoftInputFromWindow", c"(Landroid/os/IBinder;I)Z")
+        let _ = j.yes(keys, hide, [window, 0])
+    }
+}
+
+/// android.R.color.transparent
+priv const CLEAR: u64 = 0x0106_000D
+
+/// Draws the screen as it is now. What has not changed stays as it was.
+priv fn show_page(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    let b = brush(j, me)
+    let files = files_of(j, me)
+    let screen = screen_of(j, me)
+    let page = app.page(files, screen, app.now(files, playing_now(j).0), zone_sec(j))
+    let header: Vec<app.Node> = [page.header.clone()]
+    b.put(j.field(me, part(c"header")), header)
+    show_search(j, me, b, page.search, page.keeps_keyboard)
+    b.put(j.field(me, part(c"note")), page.note)
+    b.put(j.field(me, part(c"footer")), page.footer)
+    if page.article is .Some(_) {
+        show_article(j, me)
+    } else {
+        fill_rows(j, me, b, page.rows)
+        show_pull(j, me, b, page.is_refreshing)
+    }
+    follow_player(j, me)
+}
+
+/// How far the phone's clock is ahead of UTC.
+priv fn zone_sec(j: jni.Jni) -> i64 needs { jni.Vm, std.Unsafe } {
+    let today = j.make(c"java/util/Date", c"()V", [])
+    0 - j.int(today, jni.method(c"java/util/Date", c"getTimezoneOffset", c"()I"), []).to_i64() * 60
+}
+
+/// Hands the rows to the list, which asks `rows_get_view` for those that are seen.
+priv fn fill_rows(j: jni.Jni, me: u64, b: Brush, of: Vec<app.Node>) needs { jni.Vm, std.Unsafe } {
+    let list = j.field(me, part(c"list"))
+    let shown = std.json.encode(of)
+    if j.read(j.object(list, jni.method(c"android/view/View", c"getTag", c"()Ljava/lang/Object;"), [])) == shown {
+        return
+    }
+    let adapter = j.field(me, part(c"rows"))
+    let rows = j.field(adapter, jni.method(ROWS, c"rows", OBJECT))
+    j.do(rows, jni.method(LIST, c"clear", c"()V"), [])
+    for one in of {
+        let _ = j.yes(rows, jni.method(LIST, c"add", c"(Ljava/lang/Object;)Z"), [j.text(std.json.encode(one))])
+    }
+    j.do(adapter, jni.method(c"android/widget/BaseAdapter", c"notifyDataSetChanged", c"()V"), [])
+    b.tag(list, shown)
+}
+
+priv fn rows_in(j: jni.Jni, adapter: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    j.field(adapter, jni.method(ROWS, c"rows", OBJECT))
+}
+
+@export("Java_kataru_Rows_getCount0")
+pub fn rows_get_count(env: u64, me: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            return j.int(rows_in(j, me), jni.method(LIST, c"size", c"()I"), [])
+        }
+    }
+}
+
+@export("Java_kataru_Rows_getItem0")
+pub fn rows_get_item(_env: u64, _me: u64, _at: i32) -> u64 {
+    0
+}
+
+@export("Java_kataru_Rows_getItemId0")
+pub fn rows_get_id(_env: u64, _me: u64, at: i32) -> i64 {
+    at.to_i64()
+}
+
+@export("Java_kataru_Rows_getView0")
+pub fn rows_get_view(env: u64, me: u64, at: i32, _old: u64, _parent: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let b = brush(j, j.field(me, jni.method(ROWS, c"page", OBJECT)))
+            let row = j.read(j.object(rows_in(j, me), jni.method(LIST, c"get", c"(I)Ljava/lang/Object;"), [at.to_u32().to_u64()]))
+            if (try std.json.decode<app.Node>(row)) is .Ok(node) {
+                return b.draw(node)
+            }
+            // The list takes no null.
+            return b.column()
+        }
+    }
+}
+
+/// Puts the article in the list's place. Android's own browser draws it, with no script and no files; a link in it
+/// comes to `links_on_link`.
+priv fn show_article(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe } {
+    if j.field(me, part(c"web")) != 0 {
+        return
+    }
+    let web = j.make(WEB, c"(Landroid/content/Context;)V", [me])
+    let settings = j.object(web, jni.method(WEB, c"getSettings", c"()Landroid/webkit/WebSettings;"), [])
+    j.do(settings, jni.method(WEB_SETTINGS, c"setJavaScriptEnabled", c"(Z)V"), [0])
+    j.do(settings, jni.method(WEB_SETTINGS, c"setAllowFileAccess", c"(Z)V"), [0])
+    j.do(settings, jni.method(WEB_SETTINGS, c"setAllowContentAccess", c"(Z)V"), [0])
+    let links = j.make(c"kataru/Links", c"()V", [])
+    j.put_field(links, jni.method(c"kataru/Links", c"page", OBJECT), me)
+    j.do(web, jni.method(WEB, c"setWebViewClient", c"(Landroid/webkit/WebViewClient;)V"), [links])
+    j.do(web, jni.method(c"android/view/View", c"setBackgroundColor", c"(I)V"), [0])
+    let load = jni.method(WEB, c"loadDataWithBaseURL", c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V")
+    let b = brush(j, me)
+    // The names are those of `page/style.blood`.
+    let colors: Vec<(str, u64)> = []
+    for (name, ours) in [("paper", "surface"), ("ink", "on_surface"), ("soft", "muted"), ("line", "line"), ("fill", "container"), ("link", "primary")] {
+        colors.push((name.clone(), b.color(ours)))
+    }
+    let html = app.in_colors(j.read(j.field(me, jni.method(PAGE, c"html", STRING))), colors)
+    j.do(web, load, [0, j.text(html), j.text("text/html"), j.text("utf-8"), 0])
+    show_view(j, j.field(me, part(c"area")), GONE)
+    let place = j.make(c"android/widget/LinearLayout$$LayoutParams", c"(IIF)V", [FULL, 0, float(100)])
+    let add = jni.method(c"android/view/ViewGroup", c"addView", c"(Landroid/view/View;ILandroid/view/ViewGroup$$LayoutParams;)V")
+    j.do(j.field(me, part(c"root")), add, [web, ABOVE_FOOTER, place])
+    j.put_field(me, part(c"web"), web)
+}
+
+/// Ends the browser that shows the article, if there is one. It has to be out of the page by then.
+priv fn end_web(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe } {
+    let web = j.field(me, part(c"web"))
+    if web != 0 {
+        j.do(j.field(me, part(c"root")), jni.method(c"android/view/ViewGroup", c"removeView", c"(Landroid/view/View;)V"), [web])
+        j.do(web, jni.method(WEB, c"destroy", c"()V"), [])
+        j.put_field(me, part(c"web"), 0)
+    }
+}
+
+/// The browser's own process ended, as when the phone runs out of memory. The answer keeps the app from ending with it.
+@export("Java_kataru_Links_onRenderProcessGone0")
+pub fn links_on_gone(env: u64, me: u64, _web: u64, _detail: u64) -> u8 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            jni.note("the browser that shows the article ended")
+            let page = j.field(me, jni.method(c"kataru/Links", c"page", OBJECT))
+            end_web(j, page)
+            show_view(j, j.field(page, part(c"area")), VISIBLE)
+            keep_screen(j, page, app.lost_article(screen_of(j, page)))
+            provide { std.sys.SystemFs } {
+                show_page(j, page)
+            }
+        }
+    }
+    1
+}
+
+/// Where the article goes among the places of the page: the header, the field for searching, the note and the list
+/// stand before it.
+priv const ABOVE_FOOTER: u64 = 4
+
+/// The answer says that the browser in the page shall not follow the link itself.
+@export("Java_kataru_Links_shouldOverrideUrlLoading0")
+pub fn links_on_link(env: u64, me: u64, _web: u64, request: u64) -> u8 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let address = j.object(request, jni.method(c"android/webkit/WebResourceRequest", c"getUrl", c"()Landroid/net/Uri;"), [])
+            let url = j.read(j.object(address, jni.method(c"java/lang/Object", c"toString", c"()Ljava/lang/String;"), []))
+            if app.is_inside(url) {
+                return 0
+            }
+            let page = j.field(me, jni.method(c"kataru/Links", c"page", OBJECT))
+            provide { std.sys.SystemFs, Phone(j, page) } {
+                carry_out(j, page, app.browse_url(url))
+            }
+        }
+    }
+    1
+}
+
+/// What the player is at, and its place in milliseconds.
+priv fn playing_now(j: jni.Jni) -> (app.Playing, u64) needs { jni.Vm, std.Unsafe } {
+    let play = j.static_field(jni.method(PLAY, c"now", OBJECT))
+    if play == 0 {
+        return (app.SILENT, 0)
+    }
+    let playing = state_of(j, play)
+    (playing, if playing.loaded == .Ready { position_of(j, play) } else { playing.from_ms })
+}
+
+/// Shows how far the player is, in the views that are there for it.
+priv fn follow_player(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    let root = j.field(me, part(c"root"))
+    let find = jni.method(c"android/view/View", c"findViewWithTag", c"(Ljava/lang/Object;)Landroid/view/View;")
+    let times = j.object(root, find, [j.text(TIMES)])
+    let line = j.object(root, find, [j.text(PROGRESS)])
+    if times == 0 || line == 0 {
+        return
+    }
+    let whole = whole_now(j, me)
+    j.do(line, jni.method(BAR, c"setMax", c"(I)V"), [std.num.max(whole, 1).to_u64()])
+    // Not while the user holds the thumb: `slide_on_move` shows where that is.
+    if !j.yes(line, jni.method(c"android/view/View", c"isPressed", c"()Z"), []) {
+        let at = playing_now(j).1 / 1000
+        j.do(line, jni.method(BAR, c"setProgress", c"(I)V"), [at])
+        set_words(j, times, app.times(at.to_i64(), whole))
+    }
+}
+
+/// How long what plays is, in seconds: as the list says, or else the player.
+priv fn whole_now(j: jni.Jni, me: u64) -> i64 needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    let play = j.static_field(jni.method(PLAY, c"now", OBJECT))
+    let whole = app.whole_sec(files_of(j, me))
+    if whole == 0 && play != 0 && state_of(j, play).loaded == .Ready { (length_of(j, play) / 1000).to_i64() } else { whole }
+}
+
+priv fn tick(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    follow_player(j, me)
+    after(j, me, j.field(me, part(c"tick")), TICK_MS)
+}
+
+/// Reads the list once more. When it has come, `bring_to_front` sets the time of the next.
+priv fn freshen(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe } {
+    on_thread(j, .Refresh, app_of(j, me), 0)
+}
+
+@export("Java_kataru_Slide_onProgressChanged0")
+pub fn slide_on_move(env: u64, me: u64, bar: u64, at: i32, by_hand: u8) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let page = j.field(me, jni.method(c"kataru/Slide", c"page", OBJECT))
+            let find = jni.method(c"android/view/View", c"findViewWithTag", c"(Ljava/lang/Object;)Landroid/view/View;")
+            let times = j.object(j.field(page, part(c"root")), find, [j.text(TIMES)])
+            // By a key or a reader of the screen: no finger lets go of it afterwards.
+            if by_hand != 0 && at >= 0 && !j.yes(bar, jni.method(c"android/view/View", c"isPressed", c"()Z"), []) {
+                tell_player(j, page, .Seek { ms: at.to_u64() * 1000 })
+            }
+            if by_hand != 0 && times != 0 {
+                provide { std.sys.SystemFs } {
+                    set_words(j, times, app.times(at.to_i64(), whole_now(j, page)))
+                }
+            }
+        }
+    }
+}
+
+@export("Java_kataru_Slide_onStartTrackingTouch0")
+pub fn slide_on_take(_env: u64, _me: u64, _bar: u64) {}
+
+@export("Java_kataru_Slide_onStopTrackingTouch0")
+pub fn slide_on_let_go(env: u64, me: u64, bar: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let at = j.int(bar, jni.method(BAR, c"getProgress", c"()I"), [])
+            if at >= 0 {
+                tell_player(j, j.field(me, jni.method(c"kataru/Slide", c"page", OBJECT)), .Seek { ms: at.to_u64() * 1000 })
+            }
+        }
+    }
+}
+
+@export("Java_kataru_Press_onClick0")
+pub fn press_on_click(env: u64, me: u64, _view: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let page = j.field(me, jni.method(c"kataru/Press", c"page", OBJECT))
+            provide { std.sys.SystemFs, Phone(j, page) } {
+                press_on(j, page, j.read(j.field(me, jni.method(c"kataru/Press", c"press", STRING))))
+            }
+        }
+    }
+}
+
+/// Does an `app.Press` on a screen.
+priv fn press_on(j: jni.Jni, page: u64, press: str) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    let .Ok(what) = (try std.json.decode<app.Press>(press)) else { return }
+    let (screen, then) = app.pressed(files_of(j, page), screen_of(j, page), what)
+    keep_screen(j, page, screen)
+    carry_out(j, page, then)
+    show_page(j, page)
+    if app.starts_over(what) {
+        j.do(j.field(page, part(c"list")), jni.method(LIST_VIEW, c"setSelection", c"(I)V"), [0])
+    }
+}
+
+/// Text in the field for searching, or in one for the connection, has changed.
+@export("Java_kataru_Typed_afterTextChanged0")
+pub fn typed_after(env: u64, me: u64, text: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let page = j.field(me, jni.method(c"kataru/Typed", c"page", OBJECT))
+            let query = j.read(j.object(text, jni.method(c"java/lang/Object", c"toString", c"()Ljava/lang/String;"), []))
+            if (try std.json.decode<app.Entry>(j.read(j.field(me, jni.method(c"kataru/Typed", c"entry", STRING))))) is .Ok(entry) {
+                provide { std.sys.SystemFs, Phone(j, page) } {
+                    press_on(j, page, std.json.encode(app.Press.Enter { entry, text: move query }))
+                }
+                return
+            }
+            // It is told also of what `show_search` puts there.
+            if query != screen_of(j, page).query {
+                provide { std.sys.SystemFs, Phone(j, page) } {
+                    press_on(j, page, std.json.encode(app.Press.Type { query: move query }))
+                }
+            }
+        }
+    }
+}
+
+@export("Java_kataru_Typed_beforeTextChanged0")
+pub fn typed_before(_env: u64, _me: u64, _text: u64, _at: i32, _count: i32, _after: i32) {}
+
+@export("Java_kataru_Typed_onTextChanged0")
+pub fn typed_on(_env: u64, _me: u64, _text: u64, _at: i32, _before: i32, _count: i32) {}
+
+priv fn carry_out(j: jni.Jni, me: u64, then: app.Then) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    match then {
+        .Nothing => {}
+        .Refresh => on_thread(j, .Refresh, app_of(j, me), 0)
+        .RefreshShown => on_thread(j, .RefreshShown, app_of(j, me), 0)
+        .RefreshAndSay { words } => {
+            app.Phone.tell(words)
+            on_thread(j, .Refresh, app_of(j, me), 0)
+        }
+        .Run { errand } => on_thread(j, .Errand, me, j.text(std.json.encode(errand)))
+        .Later { press, ms } => after(j, me, task(j, .Press, me, j.text(std.json.encode(press))), ms)
+        .RefreshAndLater { press, ms } => {
+            on_thread(j, .Refresh, app_of(j, me), 0)
+            after(j, me, task(j, .Press, me, j.text(std.json.encode(press))), ms)
+        }
+        .RefreshAndPlay { wanted } => on_thread(j, .Refresh, app_of(j, me), j.text(std.json.encode(wanted)))
+        .Play { id, scope } => play_post(j, me, id, scope)
+        .Tell { what } => tell_player(j, me, what)
+        .Read { id } => {
+            let intent = intent_for(j, me, "kataru.Read")
+            put_words(j, intent, EXTRA_ID, id)
+            let _ = start_screen(j, me, intent)
+        }
+        .Settings => {
+            let intent = intent_for(j, me, "kataru.Read")
+            put_words(j, intent, EXTRA_SETTINGS, "yes")
+            let _ = start_screen(j, me, intent)
+        }
+        .Connect => {
+            let intent = intent_for(j, me, "kataru.Read")
+            put_words(j, intent, EXTRA_CONNECT, "yes")
+            let _ = start_screen(j, me, intent)
+        }
+        .Connected { to } => {
+            if (try app.keep_connection(files_of(j, me), to)) is .Err(_) {
+                app.Phone.tell("保存できませんでした")
+                return
+            }
+            let intent = launch_intent(j, me)
+            let _ = j.object(intent, jni.method(INTENT, c"addFlags", c"(I)Landroid/content/Intent;"), [ANEW])
+            let _ = start_screen(j, me, intent)
+        }
+        .Share { url, title } => share_link(j, me, url, title)
+        .Browse { url } => {
+            let address = j.static_object(jni.method(c"android/net/Uri", c"parse", c"(Ljava/lang/String;)Landroid/net/Uri;"), [j.text(url)])
+            let intent = j.make(INTENT, c"(Ljava/lang/String;Landroid/net/Uri;)V", [j.text("android.intent.action.VIEW"), address])
+            if !start_screen(j, me, intent) {
+                app.Phone.tell("開けるアプリがありません")
+            }
+        }
+        .Leave => j.do(me, jni.method(ACTIVITY, c"finish", c"()V"), [])
+        .Say { words } => app.Phone.tell(words)
+    }
+}
+
+/// Lets the user choose the app that gets the link. The link goes alone, so that a copy fits an address bar; the title
+/// is only what the sheet shows. This app is left out of it: it would send its own page to the server.
+priv fn share_link(j: jni.Jni, me: u64, url: str, title: str) needs { jni.Vm, std.Unsafe } {
+    let send = j.make(INTENT, c"(Ljava/lang/String;)V", [j.text("android.intent.action.SEND")])
+    let _ = j.object(send, jni.method(INTENT, c"setType", c"(Ljava/lang/String;)Landroid/content/Intent;"), [j.text("text/plain")])
+    put_words(j, send, "android.intent.extra.TEXT", url)
+    put_words(j, send, "android.intent.extra.TITLE", title)
+    let choose = c"(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;"
+    let sheet = j.static_object(jni.method(INTENT, c"createChooser", choose), [send, 0])
+    let name = c"android/content/ComponentName"
+    let own = j.make(name, c"(Landroid/content/Context;Ljava/lang/String;)V", [me, j.text("kataru.Share")])
+    let put = jni.method(INTENT, c"putExtra", c"(Ljava/lang/String;[Landroid/os/Parcelable;)Landroid/content/Intent;")
+    let _ = j.object(sheet, put, [j.text("android.intent.extra.EXCLUDE_COMPONENTS"), array_of(j, own)])
+    let _ = start_screen(j, me, sheet)
+}
+
+priv fn put_words(j: jni.Jni, intent: u64, name: str, words: str) needs { jni.Vm, std.Unsafe } {
+    let put = jni.method(INTENT, c"putExtra", c"(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;")
+    let _ = j.object(intent, put, [j.text(name), j.text(words)])
+}
+
+/// A Java array with one object, of that object's class.
+priv fn array_of(j: jni.Jni, one: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let kind = j.object(one, jni.method(c"java/lang/Object", c"getClass", c"()Ljava/lang/Class;"), [])
+    let array = c"java/lang/reflect/Array"
+    let made = j.static_object(jni.method(array, c"newInstance", c"(Ljava/lang/Class;I)Ljava/lang/Object;"), [kind, 1])
+    j.static_do(jni.method(array, c"set", c"(Ljava/lang/Object;ILjava/lang/Object;)V"), [made, 0, one])
+    made
+}
+
+/// False if no app takes the intent.
+priv fn start_screen(j: jni.Jni, me: u64, intent: u64) -> bool needs { jni.Vm, std.Unsafe } {
+    j.did(me, jni.method(ACTIVITY, c"startActivity", c"(Landroid/content/Intent;)V"), [intent])
+}
+
+priv fn play_post(j: jni.Jni, me: u64, id: str, scope: app.Scope) needs { jni.Vm, std.Unsafe } {
+    let intent = intent_for(j, me, "kataru.Play")
+    put_words(j, intent, EXTRA_ID, id)
+    put_words(j, intent, EXTRA_SCOPE, scope.name())
+    start_player(j, me, intent, PLAY_POST)
+}
+
+priv fn start_player(j: jni.Jni, me: u64, intent: u64, action: str) needs { jni.Vm, std.Unsafe } {
+    let _ = j.object(intent, jni.method(INTENT, c"setAction", c"(Ljava/lang/String;)Landroid/content/Intent;"), [j.text(action)])
+    let _ = j.object(me, jni.method(CONTEXT, c"startService", c"(Landroid/content/Intent;)Landroid/content/ComponentName;"), [intent])
+}
+
+priv fn tell_player(j: jni.Jni, me: u64, what: app.Happening) needs { jni.Vm, std.Unsafe } {
+    start_player(j, me, intent_for(j, me, "kataru.Play"), app.order_of(what))
+}
+
+/// Something came for a screen, which may be gone by now.
+priv fn bring(j: jni.Jni, me: u64, arrival: str) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    if j.yes(me, jni.method(ACTIVITY, c"isDestroyed", c"()Z"), []) {
+        return
+    }
+    if (try std.json.decode<app.Arrival>(arrival)) is .Ok(what) {
+        if what is .Answer { errand: .Article, got: .Body { text: html } } {
+            j.put_field(me, jni.method(PAGE, c"html", STRING), j.text(html))
+        }
+        let (screen, then) = app.arrived(screen_of(j, me), what)
+        keep_screen(j, me, screen)
+        carry_out(j, me, then)
+        show_page(j, me)
+    }
+}
+
+/// The list was read, for the screen that is seen, if one is.
+priv fn bring_to_front(j: jni.Jni, arrival: str) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    let me = j.static_field(front_field())
+    if me != 0 {
+        bring(j, me, arrival)
+        let fresh = j.field(me, part(c"fresh"))
+        forget(j, me, fresh)
+        after(j, me, fresh, app.fresh_ms(files_of(j, me)))
+    }
+}
+
+/// The player changed.
+priv fn redraw_front(j: jni.Jni) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    let me = j.static_field(front_field())
+    if me != 0 {
+        show_page(j, me)
+    }
+}

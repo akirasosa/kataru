@@ -1,0 +1,6 @@
+/// Text, times and links.
+Package {
+    name: "text"
+    caps: []
+    test_caps: [.Clock]
+}

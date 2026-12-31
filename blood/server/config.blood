@@ -1,0 +1,238 @@
+/// What the server is started with.
+namespace server
+
+/// The model used until the user chooses one, unless the environment names another.
+priv const USUAL_MODEL: str = "gemini-4-hydrogen-high"
+
+priv const JAPAN_NS: i64 = 9 * HOUR_NS
+
+/// For whom the articles are made.
+@derive(Eq, Show)
+pub struct Reader {
+    /// What the agents call whoever reads them.
+    pub name: str = "読者"
+    /// The language of the articles and the audio, such as `ja`.
+    pub language: str = "ja"
+    /// How far their clocks are ahead of UTC. It stays the same all year: there is no table of time zones here.
+    pub ahead_ns: i64 = JAPAN_NS
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub port: u16
+    /// Everything kataru keeps: the database, and the items' articles and audio.
+    pub data: str
+    /// The model used until the user chooses one.
+    pub usual_model: str = USUAL_MODEL
+    pub reader: Reader = Reader {}
+}
+
+/// Why a command of the server could not go on, such as a setting that is missing.
+@derive(Eq, Show)
+pub struct Error { pub why: str }
+
+pub fn Config.items_dir(config: Config) -> str { "${config.data}/items" }
+
+pub fn Config.database(config: Config) -> str { "${config.data}/kataru.db" }
+
+/// Hours, and minutes if any, ahead of UTC, such as 9, -5 or +5:30; none for what is no offset.
+priv fn offset_of(written: str) -> Option<i64> {
+    let is_behind = written.starts_with("-")
+    let digits = if is_behind || written.starts_with("+") { written[1..].clone() } else { written.clone() }
+    let parts = digits.split(":")
+    if parts.len() > 2 { return .None }
+    let hours = std.num.parse_u64(parts[0]) ?? return .None
+    let minutes = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? return .None } else { 0 }
+    if hours > 14 || minutes > 59 { return .None }
+    let ahead_ns = (hours * 60 + minutes).to_i64() * (HOUR_NS / 60)
+    .Some(if is_behind { -ahead_ns } else { ahead_ns })
+}
+
+priv fn read_reader() -> Reader needs { std.sys.Env } fails { Error } {
+    let usual = Reader {}
+    let language = setting("KATARU_LANGUAGE") ?? usual.language.clone()
+    // It goes into the pages as it is.
+    for b in std.bytes.of_str(language) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-') { fail Error { why: "KATARU_LANGUAGE is no language such as ja" } }
+    }
+    Reader {
+        name: setting("KATARU_READER") ?? usual.name.clone(),
+        language,
+        ahead_ns: offset_of(setting("KATARU_UTC_OFFSET") ?? "+9") ?? fail Error { why: "KATARU_UTC_OFFSET is no offset such as +9" },
+    }
+}
+
+/// All but the keys, which not every command needs.
+pub fn read_config() -> Config needs { std.sys.Env } fails { Error } {
+    let share = std.sys.Env.var("XDG_DATA_HOME") ?? match std.sys.Env.var("HOME") {
+        .Some(home) => "$home/.local/share",
+        .None => fail Error { why: "HOME is not set" },
+    }
+    let written = std.sys.Env.var("KATARU_PORT") ?? "8080"
+    let port = std.num.parse_u64(written) ?? fail Error { why: "KATARU_PORT is no port" }
+    if port == 0 || port > 65_535 { fail Error { why: "KATARU_PORT is no port" } }
+    Config { port: port.to_u16(), data: "$share/kataru", usual_model: setting("KATARU_MODEL") ?? USUAL_MODEL, reader: read_reader()? }
+}
+
+/// The HTTPS in front of the server, when it takes that on itself; none when something else, such as Caddy, does.
+pub fn read_front(config: Config) -> Option<front.Front> needs { std.sys.Env } {
+    let host = std.sys.Env.var("KATARU_HOST") ?? ""
+    if host.is_empty() { return .None }
+    let named = std.sys.Env.var("KATARU_ACME") ?? ""
+    .Some(front.Front { host: std.text.lower(host), server_port: config.port, folder: "${config.data}/front", authority: if named.is_empty() { front.LETS_ENCRYPT } else { named } })
+}
+
+/// What the articles are made with.
+pub struct Making {
+    /// Where kataru's own files are, among them what the agents are told.
+    pub repo: str
+    /// Where the folders of the runs are.
+    pub runs: str
+    /// How long an agent may take for one article.
+    pub limit_s: u64
+    /// Who reads the articles aloud; none for articles without audio.
+    pub speaker: Option<clients.Speaker>
+    /// Whether this is the VM, whose own account may notify the phones and fill the bucket.
+    pub on_vm: bool
+    /// Where the articles are copied to; none for the bucket named after the project.
+    pub bucket: Option<str>
+    /// Whether the agents have a user of their own, whose commands systemd runs.
+    pub in_units: bool
+    /// Whether this is a container. See `agents.Job`.
+    pub in_container: bool = false
+    pub agent: agents.AgentEnv
+}
+
+/// A time such as 20m or 1h30m, in seconds; none for no time at all.
+priv fn seconds_of(written: str) -> Option<u64> {
+    let total: u64 = 0
+    let n: u64 = 0
+    let has_digits = false
+    let units = "hms"
+    for b in std.bytes.of_str(written) {
+        if b >= '0' && b <= '9' {
+            n = n * 10 + (b - '0').to_u64()
+            // No run takes a day.
+            if n > 86_400 { return .None }
+            has_digits = true
+            continue
+        }
+        // Each unit once, the longest first.
+        let at: Option<u64> = try std.text.find(units, std.text.from_utf8_lossy([b]))
+        if at is .None || !has_digits { return .None }
+        total += n * match b { 'h' => 3_600, 'm' => 60, _ => 1 }
+        units = units[(at ?? 0) + 1..].clone()
+        n = 0
+        has_digits = false
+    }
+    if has_digits || total == 0 { .None } else { .Some(total) }
+}
+
+priv fn is_told(name: str) -> bool needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var(name) ?? "false" {
+        "true" => true,
+        "false" => false,
+        _ => fail Error { why: "$name is true or false" },
+    }
+}
+
+/// What a setting is; none when it is empty, as one that a compose file passes on is.
+priv fn setting(name: str) -> Option<str> needs { std.sys.Env } {
+    let found = std.sys.Env.var(name) ?? ""
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// The language of one of Google's voices, by which its name begins, as in `ja-JP-Chirp3-HD-Puck`.
+priv fn language_of(voice: str) -> str {
+    let parts = voice.split("-")
+    if parts.len() < 3 { "ja-JP" } else { "${parts[0]}-${parts[1]}" }
+}
+
+/// The speech server that is named, or else Google Cloud, which only the VM's own account may ask.
+priv fn read_speaker(on_vm: bool) -> Option<clients.Speaker> needs { std.sys.Env } fails { Error } {
+    let server = setting("SPEAK_URL")
+    if server is .None && !on_vm { return .None }
+    let rate = std.num.parse_f64(setting("SPEAK_RATE") ?? if server is .Some(_) { "1" } else { "1.23" }) ?? fail Error { why: "SPEAK_RATE is no number" }
+    let .Some(url) = server else {
+        let name = setting("SPEAK_VOICE") ?? "ja-JP-Chirp3-HD-Puck"
+        return .Some(.Google(clients.Voice { language: language_of(name), name, rate }))
+    }
+    let base = if url.ends_with("/") { url[..url.len() - 1].clone() } else { url }
+    .Some(.Server(clients.SpeechServer { url: base, key: setting("SPEAK_KEY"), model: setting("SPEAK_MODEL") ?? "tts-1", voice: setting("SPEAK_VOICE") ?? "alloy", rate }))
+}
+
+pub fn read_making() -> Making needs { std.sys.Env } fails { Error } {
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? match std.sys.Env.var("HOME") {
+        .Some(home) => "$home/.local/state",
+        .None => fail Error { why: "HOME is not set" },
+    }
+    let others: Vec<(str, str)> = []
+    for name in ["HOME", "LANG", "XDG_RUNTIME_DIR"] { if std.sys.Env.var(name) is .Some(value) { others.push((name.clone(), value)) } }
+    let on_vm = is_told("KATARU_GCP")?
+    Making {
+        repo: std.sys.Env.var("KATARU_REPO") ?? fail Error { why: "KATARU_REPO is not set" },
+        runs: "$state/kataru",
+        limit_s: seconds_of(setting("KATARU_TIME_LIMIT") ?? "20m") ?? fail Error { why: "KATARU_TIME_LIMIT is no time such as 20m" },
+        speaker: read_speaker(on_vm)?,
+        on_vm,
+        bucket: setting("KATARU_BUCKET"),
+        in_units: is_told("KATARU_AGENT_UNITS")?,
+        in_container: is_told("KATARU_CONTAINER")?,
+        agent: agents.AgentEnv { path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin", others },
+    }
+}
+
+/// A key from the environment or, on the VM, where KATARU_GCP is true, from Secret Manager; none when it is empty.
+priv fn found_key(name: str) -> Option<str> needs { std.sys.Env, clients.Web } fails { Error } {
+    let found = std.sys.Env.var(name) ?? if std.sys.Env.var("KATARU_GCP") == .Some("true") {
+        clients.secret(name) catch { e => fail Error { why: e.words() } }
+    } else {
+        ""
+    }
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// A key the server cannot do without. An empty one would let in whoever gives none.
+priv fn key(name: str) -> str needs { std.sys.Env, clients.Web } fails { Error } {
+    found_key(name)? ?? fail Error { why: "$name is not set" }
+}
+
+pub fn read_keys() -> Keys needs { std.sys.Env, clients.Web } fails { Error } {
+    let account = found_key("CLOUDFLARE_ACCOUNT_ID")?
+    let token = found_key("CLOUDFLARE_AI_TOKEN")?
+    Keys {
+        api: key("KATARU_API_TOKEN")?,
+        search: key("KATARU_SEARCH_TOKEN")?,
+        gemini: key("GEMINI_API_KEY")?,
+        judge: match (account, token) { (.Some(a), .Some(t)) => .Some(clients.Cloudflare { account: a, token: t }), _ => .None },
+    }
+}
+
+/// What the day's pick goes by.
+pub struct Picking {
+    /// The file of posts like those to pick, for when few were sent yet; none to go by what was sent alone.
+    pub examples: Option<str>
+    /// How many are chosen for being like what the user sends, and how many as a surprise.
+    pub similar: u64
+    pub surprise: u64
+    /// The hour, by the reader's clocks, from which the pick is made.
+    pub hour: u64
+}
+
+priv fn count_told(name: str, usual: str) -> u64 needs { std.sys.Env } fails { Error } {
+    std.num.parse_u64(setting(name) ?? usual) ?? fail Error { why: "$name is no count" }
+}
+
+pub fn read_picking() -> Picking needs { std.sys.Env } fails { Error } {
+    Picking {
+        examples: setting("KATARU_EXAMPLES"),
+        similar: count_told("KATARU_PICK_SIMILAR", "3")?,
+        surprise: count_told("KATARU_PICK_SURPRISE", "1")?,
+        hour: count_told("KATARU_PICK_HOUR", "6")?,
+    }
+}
+
+/// The one key a trial of the pick needs. The others are of the server's API, which does not run beside it.
+pub fn read_trial_keys() -> Keys needs { std.sys.Env, clients.Web } fails { Error } {
+    Keys { api: "", search: "", gemini: key("GEMINI_API_KEY")?, judge: .None }
+}

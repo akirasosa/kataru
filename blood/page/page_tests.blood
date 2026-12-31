@@ -1,0 +1,120 @@
+namespace page
+
+/// What stands below the title.
+priv fn body(markdown: str) -> str {
+    let made = std.text.from_utf8_lossy(article_page("題", markdown, "ja"))
+    let from = (std.text.find(made, "<h1>題</h1>") ?? 0) + "<h1>題</h1>".len()
+    made[from..std.text.find(made, "</article>") ?? made.len()].clone()
+}
+
+/// Each case is what it is about, the Markdown, and the HTML of it.
+priv fn check_bodies(cases: [(str, str, str)]) {
+    // The name is on both sides, so that a failure says which case it is.
+    for c in cases { assert "${c.0}: ${std.text.trim_end(body(c.1))}" == "${c.0}: ${c.2}" }
+}
+
+test "GitHub's Markdown is read" {
+    check_bodies([
+        ("keeps line breaks", "一行目\n二行目", "<p>一行目<br>\n二行目</p>"),
+        ("puts headings under the page's title", "# 大\n## 中\n#### 小", "<h3>大</h3>\n<h3>中</h3>\n<h4>小</h4>"),
+        ("bold around Japanese punctuation", "これは**「重要」**です", "<p>これは<strong>「重要」</strong>です</p>"),
+        ("strikethrough", "~~古い~~", "<p><del>古い</del></p>"),
+        ("a range is not struck out", "3~5日、10~20日", "<p>3~5日、10~20日</p>"),
+        ("link", "[ラベル](https://a.example/x)", "<p><a href=\"https://a.example/x\">ラベル</a></p>"),
+        ("link by reference", "[ラベル][1]\n\n[1]: https://a.example/x", "<p><a href=\"https://a.example/x\">ラベル</a></p>"),
+        ("link by its own words", "[**「資料」**の話]\n\n[**「資料」**の話]: https://a.example", "<p><a href=\"https://a.example\">**「資料」**の話</a></p>"),
+        ("inline code", "`go test` を走らせる", "<p><code>go test</code> を走らせる</p>"),
+        ("code block", "```go\nf(\"<x>\")\n```", "<pre><code class=\"language-go\">f(\"&lt;x>\")\n</code></pre>"),
+        ("nested list", "- a\n  - b\n- c", "<ul><li>\na\n<ul><li>\nb\n</li></ul>\n</li>\n<li>\nc\n</li></ul>"),
+        ("quote", "> 引用", "<blockquote>\n<p>引用</p>\n</blockquote>"),
+        ("rule", "a\n\n---\n\nb", "<p>a</p>\n<hr>\n<p>b</p>"),
+    ])
+}
+
+test "a bare URL is linked" {
+    check_bodies([
+        ("after Japanese", "元の投稿：https://b.example/y」です", "<p>元の投稿：<a href=\"https://b.example/y\">https://b.example/y</a>」です</p>"),
+        ("after a space", "元の投稿： https://b.example/y", "<p>元の投稿： <a href=\"https://b.example/y\">https://b.example/y</a></p>"),
+        ("before a full stop", "見る https://b.example/y.", "<p>見る <a href=\"https://b.example/y\">https://b.example/y</a>.</p>"),
+        ("with underscores", "見て https://example.com/a_b_c", "<p>見て <a href=\"https://example.com/a_b_c\">https://example.com/a_b_c</a></p>"),
+        ("with #!", "日本語https://a.example/#!foo です", "<p>日本語<a href=\"https://a.example/#!foo\">https://a.example/#!foo</a> です</p>"),
+        ("with &amp;", "見てhttps://e.example/?a=1&amp;b=2", "<p>見て<a href=\"https://e.example/?a=1&amp;b=2\">https://e.example/?a=1&amp;b=2</a></p>"),
+        ("before a Japanese bracket", "あhttps://a.example/x【注】", "<p>あ<a href=\"https://a.example/x\">https://a.example/x</a>【注】</p>"),
+        ("with round brackets", "見て https://w.example/Foo_(bar) です", "<p>見て <a href=\"https://w.example/Foo_(bar)\">https://w.example/Foo_(bar)</a> です</p>"),
+        ("in two asides", "元(https://a.example/x)と(https://b.example/y)を", "<p>元(<a href=\"https://a.example/x\">https://a.example/x</a>)と(<a href=\"https://b.example/y\">https://b.example/y</a>)を</p>"),
+        ("in square brackets", "[参考: https://a.com/p_q]", "<p>[参考: <a href=\"https://a.com/p_q\">https://a.com/p_q</a>]</p>"),
+        ("in Japanese brackets", "（https://a.com/x）「https://b.com/y」", "<p>（<a href=\"https://a.com/x\">https://a.com/x</a>）「<a href=\"https://b.com/y\">https://b.com/y</a>」</p>"),
+        ("before an emphasis mark", "https://a.com/x_ を見る", "<p><a href=\"https://a.com/x\">https://a.com/x</a>_ を見る</p>"),
+        ("on two lines", "https://a.com/a_b\nと https://b.com/c", "<p><a href=\"https://a.com/a_b\">https://a.com/a_b</a><br>\nと <a href=\"https://b.com/c\">https://b.com/c</a></p>"),
+        ("in bold", "**https://a.example/x**", "<p><strong><a href=\"https://a.example/x\">https://a.example/x</a></strong></p>"),
+        ("not in a link", "[https://a.example/x](https://b.example/y)", "<p><a href=\"https://b.example/y\">https://a.example/x</a></p>"),
+        ("before Markdown", "https://a.example/x**重要**と`code`", "<p><a href=\"https://a.example/x\">https://a.example/x</a><strong>重要</strong>と<code>code</code></p>"),
+        ("with a star beside Japanese", "https://a.example/日*!本", "<p><a href=\"https://a.example/日*!本\">https://a.example/日*!本</a></p>"),
+        ("between < and >", "<https://a.example/a_(b))>", "<p><a href=\"https://a.example/a_(b))\">https://a.example/a_(b))</a></p>"),
+        ("not in code", "`https://a.example/x`", "<p><code>https://a.example/x</code></p>"),
+    ])
+}
+
+test "the markup an article brings shows as text" {
+    check_bodies([
+        ("an HTML block", "<script>alert(1)</script>", "<p>&lt;script>alert(1)&lt;/script></p>"),
+        ("an HTML block of two lines", "<div>\na</div>", "<p>&lt;div><br>a&lt;/div></p>"),
+        ("inline HTML", "a <img src=x onerror=alert(1)> b", "<p>a &lt;img src=x onerror=alert(1)> b</p>"),
+        ("a script link", "[x](javascript:alert(1))", "<p>x</p>"),
+        ("a script link by reference", "[x][1]\n\n[1]: javascript:alert(1)", "<p>x</p>"),
+        ("a script autolink", "<javascript:alert(1)>", "<p>javascript:alert(1)</p>"),
+        ("a mail autolink", "<a@example.com>", "<p>a@example.com</p>"),
+        ("a link into the page", "[x](#fn)", "<p>x</p>"),
+        ("an image", "![代替](https://a.example/x.png)", "<p>代替</p>"),
+        ("an image by reference", "![代替][1]\n\n[1]: https://a.example/x.png", "<p>代替</p>"),
+        ("an image in a link", "[![代替](https://i.example/x.png)](https://a.example)", "<p><a href=\"https://a.example\">代替</a></p>"),
+        ("an image in an image", "![a ![b](http://c.example)](http://d.example)", "<p>a b</p>"),
+        ("a script link in an image", "![foo [bar](javascript:alert(1))](http://a.example/i.png)", "<p>foo bar</p>"),
+        ("a quote in the title of a link", "[x](https://a.example 'a\" onclick=\"b')", "<p><a href=\"https://a.example\" title=\"a&quot; onclick=&quot;b\">x</a></p>"),
+        ("HTML in a link", "[<b>x</b>](https://x.example)", "<p><a href=\"https://x.example\">&lt;b>x&lt;/b></a></p>"),
+        ("an autolink in a link", "[<http://in.com>](http://out.com)", "<p><a href=\"http://out.com\">http://in.com</a></p>"),
+        ("a comment", "<!-- x -->", "<p>&lt;!-- x --></p>"),
+    ])
+}
+
+test "tables are read, with a | in code as GitHub reads it" {
+    let table = body("| 項目 | 値 |\n|:--|---|\n| a | `1` |\n| b |")
+    assert table.contains("<th align=\"left\">項目</th>") && table.contains("<td><code>1</code></td>")
+    assert table.contains("<td align=\"left\">b</td><td></td>")
+}
+
+test "only the opening heading that repeats the title is dropped" {
+    check_bodies([
+        ("the same", "\n# 題です\n本文", "<p>本文</p>"),
+        ("another", "# 別の話\n本文", "<h3>別の話</h3>\n<p>本文</p>"),
+        ("the same after a full-width space", "\u{3000}#\u{3000}題\r本文", "<p>本文</p>"),
+        ("a lower one", "### 題\n本文", "<h4>題</h4>\n<p>本文</p>"),
+    ])
+}
+
+test "the page is named, and loads nothing" {
+    let made = std.text.from_utf8_lossy(article_page("A & \"<B>\"", "本文", "en"))
+    assert made.contains("<html lang=\"en\">")
+    assert made.contains("<title>A &amp; &quot;&lt;B>&quot;</title>")
+    assert made.contains("<meta property=\"og:title\" content=\"A &amp; &quot;&lt;B>&quot;\">")
+    assert made.contains("default-src 'none'")
+    // The WebView darkens a page by itself unless the page says it has its own dark colors.
+    assert made.contains("color-scheme: light dark;")
+    assert std.text.from_utf8_lossy(article_page("", "本文", "ja")).contains("<title>kataru</title>")
+}
+
+test "a page ends somewhere, however much its Markdown asks for" {
+    let wide = "|${std.text.repeat("a|", 3_000)}\n|${std.text.repeat("-|", 3_000)}\n${std.text.repeat("|\n", 3_000)}"
+    let page = article_page("題", wide, "ja")
+    assert page.len() < PAGE_BYTES + 200_000
+    let end = std.text.from_utf8_lossy(page)
+    assert end.ends_with("長すぎるため、ここまでを表示しています。</p></article></body></html>\n")
+    let long = "${std.text.repeat("あ", ARTICLE_BYTES)}終"
+    assert std.text.from_utf8_lossy(article_page("題", long, "ja")).contains("長すぎるため") && !std.text.from_utf8_lossy(article_page("題", long, "ja")).contains("終")
+    let address = "[x]: https://a.example/${std.text.repeat("a", 20_000)}\n\n"
+    assert article_page("題", "$address${std.text.repeat("[x] ", 5_000)}", "ja").len() < PAGE_BYTES + 200_000
+    assert article_page("題", "$address${std.text.repeat("[^1] ", 5)}\n\n[^1]: ${std.text.repeat("[x] ", 5_000)}", "ja").len() < PAGE_BYTES + 200_000
+    // One that is written whole does not say so.
+    let whole = article_page("題", "$address${std.text.repeat("[x] ", 130)}[^1]\n\n[^1]: 注", "ja")
+    assert whole.len() > PAGE_BYTES / 2 && !std.text.from_utf8_lossy(whole).contains("長すぎるため")
+}

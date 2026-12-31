@@ -1,0 +1,7 @@
+#!/bin/sh
+# Starts a command of kataru. The agents may pass through the folder of the runs, but not see what is in it, and get
+# nowhere near the data.
+set -eu
+install -d -m 700 /data
+install -d -m 711 /var/lib/kataru/kataru
+exec /opt/kataru/kataru "$@"

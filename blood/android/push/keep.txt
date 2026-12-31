@@ -1,0 +1,19 @@
+# What R8 leaves in the libraries: what blood/android calls by name, and what the manifest names.
+-dontobfuscate
+-keep class com.google.firebase.messaging.FirebaseMessagingService { public protected *; }
+-keep class com.google.firebase.messaging.FirebaseMessaging { public static *** getInstance(); public *** getToken(); }
+-keep class com.google.firebase.messaging.RemoteMessage { public *** getData(); }
+-keep class com.google.android.gms.tasks.Task
+-keep class com.google.android.gms.tasks.Tasks { public static *** await(com.google.android.gms.tasks.Task); }
+-keep class com.google.firebase.iid.FirebaseInstanceIdReceiver { <init>(); }
+-keep class com.google.firebase.provider.FirebaseInitProvider { <init>(); }
+-keep class com.google.firebase.components.ComponentDiscoveryService { <init>(); }
+-keep class * implements com.google.firebase.components.ComponentRegistrar { <init>(); }
+-keep class com.google.android.gms.common.api.GoogleApiActivity { <init>(); }
+-keep class com.google.android.datatransport.cct.CctBackendFactory { <init>(); }
+-keep class com.google.android.datatransport.runtime.backends.TransportBackendDiscovery { <init>(); }
+-keep class com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService { <init>(); }
+-keep class com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver { <init>(); }
+# Only for the compiler.
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**

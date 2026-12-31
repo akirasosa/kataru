@@ -1,0 +1,32 @@
+# main, when it changes the server: checks it, builds it and puts it on the VM.
+steps:
+  - id: build
+    # The VM's own Ubuntu (infra/main.tf): the binary finds there the C library and the OpenSSL it was built with.
+    name: buildpack-deps:26.04
+    automapSubstitutions: true
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      apt-get update -qq
+      # Blood hands the linking to clang.
+      apt-get install -y -qq clang >/dev/null
+      . scripts/build-tools bun http:blood
+      scripts/build-cache restore --project "$PROJECT_ID"
+      (cd blood && blood pkg fetch)
+      mise run check
+      mise run build
+      scripts/build-cache save --project "$PROJECT_ID"
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/google-cloud-cli:stable
+    automapSubstitutions: true
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      apt-get update -qq
+      apt-get install -y -qq git openssh-client >/dev/null
+      deploy/push --project "$PROJECT_ID" --vm "$_VM"
+      deploy/on-vm --project "$PROJECT_ID" --vm "$_VM" 'sudo bash -s' <deploy/vm/status
+timeout: 5400s
+options:
+  machineType: E2_STANDARD_2
+  logging: CLOUD_LOGGING_ONLY

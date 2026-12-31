@@ -1,0 +1,124 @@
+namespace server
+
+/// Bytes as the numbers that make them, each in the width given, the low byte first.
+priv fn push_numbers(mut out: std.bytes.Bytes, fields: [(u64, u64)]) {
+    for (value, count) in fields { for i in 0..count { out.push_byte(((value >> (8 * i)) & 255).to_u8()) } }
+}
+
+/// A page of Ogg with no checksum, which nothing under test reads.
+priv fn push_page(mut out: std.bytes.Bytes, flags: u8, time: u64, lengths: [u8], body: [u8]) {
+    out.push_str("OggS")
+    out.push_byte(0)
+    out.push_byte(flags)
+    push_numbers(mut out, [(time, 8), (7, 4), (0, 4), (0, 4), (lengths.len(), 1)])
+    out.push_bytes(lengths)
+    out.push_bytes(body)
+}
+
+/// The first byte of a packet of one frame of 20 ms.
+priv const ONE_FRAME: u8 = 0x98
+
+/// An Ogg Opus file of one packet of 20 ms, which carries the words in place of sound and has 15 ms to be heard.
+priv fn ogg_of(words: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    head.push_str("OpusHead")
+    push_numbers(mut head, [(1, 1), (1, 1), (240, 2), (24_000, 4), (0, 2), (0, 1)])
+    push_page(mut out, 2, 0, [19], head)
+    push_page(mut out, 0, 0, [16], std.bytes.of_str("OpusTags\0\0\0\0\0\0\0\0"))
+    let packet: Vec<u8> = [ONE_FRAME]
+    packet.push_bytes(std.bytes.of_str(words))
+    let lengths: Vec<u8> = Vec.filled(packet.len() / 255, FULL)
+    lengths.push((packet.len() % 255).to_u8())
+    if lengths.len() > 1 {
+        // A page ends in the middle of the packet, as one does when a packet is long.
+        push_page(mut out, 0, NO_TIME, lengths[0..1], packet[0..255])
+        push_page(mut out, CONTINUED | LAST, 960, lengths[1..], packet[255..])
+    } else {
+        push_page(mut out, LAST, 960, lengths, packet)
+    }
+    out.into_vec()
+}
+
+/// What a file's pages say of a field of so many bytes.
+priv fn told_by_pages(file: [u8], at: u64, count: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for p in pages_of(file) ?? [] { all.push(number_at(file, p.start + at, count)) }
+    all
+}
+
+/// The words that a file's sound carries.
+priv fn words_in(file: [u8]) -> Vec<str> {
+    let words: Vec<str> = []
+    let packet: Vec<u8> = []
+    for p in pages_of(file) ?? [] {
+        let at = p.body
+        for i in p.start + HEADER_BYTES..p.body {
+            packet.push_bytes(file[at..at + file[i].to_u64()])
+            at += file[i].to_u64()
+            if file[i] == FULL { continue }
+            if packet[0] == ONE_FRAME { words.push(std.text.from_utf8_lossy(packet[1..])) }
+            packet = []
+        }
+    }
+    words
+}
+
+/// Of 100 ms and of 130 ms, made by libopus.
+priv const FIRST: str = "T2dnUwACAAAAAAAAAAAAAAAAAAAAAENewaEBE09wdXNIZWFkAQE4AcBdAAAAAABPZ2dTAAAAAAAAAAAAAAAAAAABAAAASZW+VAEuT3B1c1RhZ3MGAAAAZmZtcGVnAQAAABQAAABlbmNvZGVyPUxhdmMgbGlib3B1c09nZ1MAAIAHAAAAAAAAAAAAAAIAAACeYiXSAg4SCAxxWuwEUoxCMqU5m04IgFczSfrZrOgPL8r6qMROQWBPZ2dTAAAADwAAAAAAAAAAAAADAAAAdVr+FAITEQiQ56Ab20viXDSoqezDz66wpEAIg5geym/FcaUBmxwNCZKDOE9nZ1MABPgTAAAAAAAAAAAAAAQAAABiPHPLAhkSCLc9Q8ZNtZKNJZU9DwqQpA3c3YYiCJVbRAgGcxHicvrjPIVf+gP2hgHzmA=="
+priv const SECOND: str = "T2dnUwACAAAAAAAAAAAAAAAAAAAAAENewaEBE09wdXNIZWFkAQE4AcBdAAAAAABPZ2dTAAAAAAAAAAAAAAAAAAABAAAASZW+VAEuT3B1c1RhZ3MGAAAAZmZtcGVnAQAAABQAAABlbmNvZGVyPUxhdmMgbGlib3B1c09nZ1MAAIAHAAAAAAAAAAAAAAIAAADhyI6YAg0GCAvuXhhsgFlybPTtgAgHxrMOxk9nZ1MAAAAPAAAAAAAAAAAAAAMAAABNWjITAgYGCAfGsw7GCAfGsw7GT2dnUwAAgBYAAAAAAAAAAAAABAAAALrWhMMCBgYIB8azDsYIB8azDsZPZ2dTAASYGQAAAAAAAAAAAAAFAAAA6fenxgEGCAfGsw7G"
+
+priv fn bytes_of(base64: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(base64), .Standard)? }
+
+test "one file comes back as it is, with how long it plays" {
+    let first = bytes_of(FIRST)?
+    let made = joined([first.clone()]) ?? Audio { bytes: [], seconds: 0.0 }
+    assert made.bytes == first && made.seconds > 0.0999 && made.seconds < 0.1001
+}
+
+test "several files become one stream, each after the whole packets of the one before" {
+    let made = joined([bytes_of(FIRST)?, bytes_of(SECOND)?]) ?? Audio { bytes: [], seconds: 0.0 }
+    assert told_by_pages(made.bytes, SEQUENCE, 4) == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert told_by_pages(made.bytes, FLAGS, 1) == [2, 0, 0, 0, 0, 0, 0, 0, 4]
+    let serials = told_by_pages(made.bytes, SERIAL, 4)
+    for s in serials { assert s == serials[0] }
+    // Six packets of 960 samples, then the times of the second file.
+    assert told_by_pages(made.bytes, GRANULE, 8) == [0, 0, 1_920, 3_840, 5_760, 7_680, 9_600, 11_520, 12_312]
+    assert made.seconds > 0.2499 && made.seconds < 0.2501
+    // What is joined reads as any other file, whose checksums are its own.
+    assert (joined([made.bytes.clone()]) ?? Audio { bytes: [], seconds: 0.0 }).bytes == made.bytes
+}
+
+test "a packet that goes on over a page is counted once" {
+    let long = std.text.repeat("a", 300)
+    let made = joined([ogg_of(long), ogg_of("b")]) ?? Audio { bytes: [], seconds: 0.0 }
+    assert words_in(made.bytes) == [long, "b"]
+    assert told_by_pages(made.bytes, GRANULE, 8) == [0, 0, NO_TIME, 960, 1_920]
+}
+
+test "nothing is made with a file that is broken, or is something else" {
+    let first = bytes_of(FIRST)?
+    let second = bytes_of(SECOND)?
+    let ends = pages_of(second) ?? []
+    let two = first.clone()
+    two.push_bytes(second)
+    let no_comments = first[0..47].to_vec()
+    no_comments.push_bytes(first[121..])
+    let late = first.clone()
+    put_number(mut late, (pages_of(first) ?? [])[4].start + GRANULE, 8, NO_TIME - 1)
+    let bad: Vec<(str, Vec<u8>)> = [
+        ("empty", []),
+        ("no Ogg", std.bytes.of_str(std.text.repeat("RIFF", 20)).clone()),
+        ("cut short", second[0..second.len() - 1].to_vec()),
+        ("without its last page", second[0..ends[ends.len() - 1].start].to_vec()),
+        ("two streams", two),
+        ("no comments", no_comments),
+        ("no sound", first[0..121].to_vec()),
+        ("no head", first[47..].to_vec()),
+        ("of a time too late", late),
+    ]
+    for (name, file) in bad { assert "$name ${joined([first.clone(), file.clone()]) is .None}" == "$name true" }
+    // Cut anywhere, it is refused and not read past its end.
+    for end in 0..first.len() { assert joined([first[0..end].to_vec()]) is .None }
+    assert joined([]) is .None
+}

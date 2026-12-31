@@ -1,0 +1,134 @@
+namespace server
+
+priv layer NoWeb: clients.Web {
+    fn ask(_ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } { fail .NotReached }
+}
+
+/// Google Cloud with one secret, "from the cloud".
+priv layer OneSecret: clients.Web {
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        let body = if ask.url.ends_with("/token") { "{\"access_token\":\"t\"}" } else if ask.url.contains("secretmanager") { "{\"payload\":{\"data\":\"ZnJvbSB0aGUgY2xvdWQ=\"}}" } else { "proj" }
+        clients.Answer { status: 200, body: std.bytes.of_str(body) }
+    }
+}
+
+test "the data is under the home, or where it is said to be" {
+    provide { std.sys.Env.Test } {
+        assert (try read_config()) == .Err(Error { why: "HOME is not set" })
+        std.sys.Env.Test.set("HOME", "/home/a")
+        let config = read_config()?
+        assert config == Config { port: 8_080, data: "/home/a/.local/share/kataru" }
+        assert config.items_dir() == "/home/a/.local/share/kataru/items" && config.database() == "/home/a/.local/share/kataru/kataru.db"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        std.sys.Env.Test.set("KATARU_PORT", "9000")
+        std.sys.Env.Test.set("KATARU_MODEL", "m")
+        assert read_config()? == Config { port: 9_000, data: "/data/kataru", usual_model: "m" }
+        for bad in ["0", "65536", "x", "-1", ""] {
+            std.sys.Env.Test.set("KATARU_PORT", bad)
+            assert "$bad ${(try read_config()) is .Err(_)}" == "$bad true"
+        }
+    }
+}
+
+test "the server takes HTTPS on itself only when it is told its name" {
+    provide { std.sys.Env.Test } {
+        let config = Config { port: 9_000, data: "/data/kataru" }
+        assert read_front(config) is .None
+        std.sys.Env.Test.set("KATARU_HOST", "")
+        assert read_front(config) is .None
+        std.sys.Env.Test.set("KATARU_HOST", "Wiki.test")
+        let .Some(usual) = read_front(config) else { assert false; return }
+        assert usual.host == "wiki.test" && usual.server_port == 9_000 && usual.folder == "/data/kataru/front" && usual.authority == front.LETS_ENCRYPT
+        std.sys.Env.Test.set("KATARU_ACME", "")
+        assert read_front(config) is .Some(same) && same.authority == front.LETS_ENCRYPT
+        std.sys.Env.Test.set("KATARU_ACME", "https://ca.test/directory")
+        let .Some(other) = read_front(config) else { assert false; return }
+        assert other.authority == "https://ca.test/directory" && other.https_port == 443 && other.http_port == 80
+    }
+}
+
+test "a key comes from the environment, or on the VM from the cloud" {
+    provide { std.sys.Env.Test, NoWeb } {
+        assert (try key("K")) == .Err(Error { why: "K is not set" })
+        std.sys.Env.Test.set("K", "")
+        assert (try key("K")) == .Err(Error { why: "K is not set" })
+        std.sys.Env.Test.set("KATARU_GCP", "true")
+        std.sys.Env.Test.set("K", "mine")
+        assert key("K")? == "mine"
+        assert (try key("L")) is .Err(_)
+    }
+    provide { std.sys.Env.Test, OneSecret } {
+        std.sys.Env.Test.set("KATARU_GCP", "true")
+        assert key("K")? == "from the cloud"
+    }
+}
+
+test "what the articles are made with has usual values, and refuses what makes no sense" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/a")
+        assert (try read_making()) is .Err(Error { why: "KATARU_REPO is not set" })
+        std.sys.Env.Test.set("KATARU_REPO", "/repo")
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.Env.Test.set("GEMINI_API_KEY", "secret")
+        let making = read_making()?
+        assert making.runs == "/home/a/.local/state/kataru" && making.limit_s == 1_200
+        assert making.bucket is .None && !making.on_vm && !making.in_units && making.speaker is .None
+        assert making.agent.path == "/bin" && making.agent.others == [("HOME", "/home/a")]
+        for (name, value) in [("XDG_STATE_HOME", "/state"), ("KATARU_GCP", "true"), ("KATARU_AGENT_UNITS", "true"), ("SPEAK_VOICE", "Kore"), ("SPEAK_RATE", "1"), ("KATARU_BUCKET", "other")] { std.sys.Env.Test.set(name, value) }
+        let on_vm = read_making()?
+        let .Some(.Google(voice)) = on_vm.speaker else { assert false; return }
+        assert on_vm.runs == "/state/kataru" && on_vm.in_units && on_vm.on_vm && on_vm.bucket == .Some("other") && voice.name == "Kore" && voice.rate == 1.0
+        std.sys.Env.Test.set("KATARU_BUCKET", "")
+        assert read_making()?.bucket is .None
+        for (name, value) in [("SPEAK_RATE", "fast"), ("KATARU_AGENT_UNITS", "yes"), ("KATARU_TIME_LIMIT", "soon")] {
+            std.sys.Env.Test.set(name, value)
+            assert "$name ${(try read_making()) is .Err(_)}" == "$name true"
+            std.sys.Env.Test.set(name, if name == "SPEAK_RATE" { "1" } else if name == "KATARU_TIME_LIMIT" { "1m" } else { "true" })
+        }
+    }
+}
+
+test "the articles are for a reader in Japan unless another is named" {
+    provide { std.sys.Env.Test } {
+        assert read_reader()? == Reader { name: "読者", language: "ja", ahead_ns: 9 * HOUR_NS }
+        for (name, value) in [("KATARU_READER", "Kim"), ("KATARU_LANGUAGE", "pt-BR"), ("KATARU_UTC_OFFSET", "-3:30")] { std.sys.Env.Test.set(name, value) }
+        assert read_reader()? == Reader { name: "Kim", language: "pt-BR", ahead_ns: -7 * HOUR_NS / 2 }
+        std.sys.Env.Test.set("KATARU_LANGUAGE", "\"><script>")
+        assert (try read_reader()) is .Err(_)
+    }
+    for (written, hours) in [("9", 9i64), ("+5:00", 5), ("-11", -11), ("0", 0)] { assert "$written ${offset_of(written)}" == "$written ${Option.Some(hours * HOUR_NS)}" }
+    for bad in ["", "+", "15", "1:60", "1:2:3", "--1", "Asia/Tokyo"] { assert "$bad ${offset_of(bad) is .None}" == "$bad true" }
+}
+
+test "a speech server that is named goes before Google, whose voices tell their language" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SPEAK_VOICE", "en-US-Chirp3-HD-Kore")
+        let .Some(.Google(voice)) = read_speaker(true)? else { assert false; return }
+        assert voice.language == "en-US" && voice.rate == 1.23
+        for (name, value) in [("SPEAK_URL", "http://kokoro:8880/v1/"), ("SPEAK_KEY", ""), ("SPEAK_VOICE", "")] { std.sys.Env.Test.set(name, value) }
+        for on_vm in [true, false] {
+            let .Some(.Server(server)) = read_speaker(on_vm)? else { assert false; return }
+            assert server.url == "http://kokoro:8880/v1" && server.key is .None && server.voice == "alloy" && server.rate == 1.0
+        }
+    }
+}
+
+test "a time limit is written with its units, the longest first" {
+    for (written, seconds) in [("20m", 1_200u64), ("1h30m", 5_400), ("0h0m1s", 1), ("90s", 90)] { assert seconds_of(written) == .Some(seconds) }
+    for bad in ["", "0m", "20", "soon", "1m1h", "m", "1m1m", "-1m", "1.5h", "99999999999999999999s"] { assert "$bad ${seconds_of(bad) is .None}" == "$bad true" }
+}
+
+test "the pick has usual counts and an hour, and one can be tried with Gemini's key alone" {
+    provide { std.sys.Env.Test, NoWeb } {
+        let usual = read_picking()?
+        assert usual.similar == 3 && usual.surprise == 1 && usual.hour == 6
+        for (name, value) in [("KATARU_PICK_SIMILAR", "5"), ("KATARU_PICK_SURPRISE", "0"), ("KATARU_PICK_HOUR", "7")] { std.sys.Env.Test.set(name, value) }
+        let told = read_picking()?
+        assert told.similar == 5 && told.surprise == 0 && told.hour == 7
+        std.sys.Env.Test.set("KATARU_PICK_HOUR", "-1")
+        assert (try read_picking()) is .Err(Error { why: "KATARU_PICK_HOUR is no count" })
+        assert (try read_trial_keys()) is .Err(_)
+        std.sys.Env.Test.set("GEMINI_API_KEY", "g")
+        assert read_trial_keys()?.gemini == "g"
+    }
+}

@@ -1,0 +1,112 @@
+namespace app.tests
+
+priv fn keep(name: str, facts: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    app.keep_event("/files", app.Event { name: name.clone(), at: "2026-12-27T00:00:00Z", app: "blood 1", facts: facts.clone() })?
+}
+
+/// How many events each request so far had.
+priv fn sent() -> Vec<u64> needs { std.sys.Fs } {
+    [line.split("\"event\"").len() - 1 for line in lines()]
+}
+
+test "an event reaches the server once" {
+    provide { std.sys.MemFs(), Server(200, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        keep("play", [("item", A)])?
+        app.send_events("/files")?
+        app.send_events("/files")?
+        assert lines() == ["POST /events {\"events\":[{\"event\":\"play\",\"at\":\"2026-12-27T00:00:00Z\",\"app\":\"blood 1\",\"item\":\"$A\"}]}"]
+    }
+}
+
+test "events wait while the server cannot take them, and keep their order" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/files")?
+        keep("one", [])?
+        for status in [0i64, 401, 502] {
+            provide { Server(status, "") } {
+                app.send_events("/files")?
+            }
+        }
+        keep("two", [])?
+        std.sys.Fs.remove(LOG)?
+        provide { Server(200, "") } {
+            app.send_events("/files")?
+        }
+        assert sent() == [2]
+        assert lines()[0].find("one")? < lines()[0].find("two")?
+    }
+}
+
+test "what the server refuses for good does not hold up the rest" {
+    provide { std.sys.MemFs(), Server(400, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        keep("one", [])?
+        app.send_events("/files")?
+        app.send_events("/files")?
+        assert lines().len() == 1
+    }
+}
+
+test "many events go in requests that the server takes, the newest 300 of them" {
+    provide { std.sys.MemFs(), Server(200, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        for i in 0..305 {
+            keep("e$i", [])?
+        }
+        app.send_events("/files")?
+        assert sent() == [100, 100, 100]
+        assert !lines()[0].contains("\"e4\"") && lines()[0].contains("\"e5\"")
+    }
+}
+
+test "long values are cut in the middle, and long events go in more requests" {
+    provide { std.sys.MemFs(), Server(200, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        for _ in 0..5 {
+            keep("crash", [("error", "始${"あ".repeat(9000)}終")])?
+        }
+        app.send_events("/files")?
+        assert sent().len() == 2
+        for line in lines() {
+            assert line.len() < 65_536
+            assert line.contains("始") && line.contains("終")
+        }
+    }
+}
+
+test "a line that is no event is passed over" {
+    provide { std.sys.MemFs(), Server(200, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        // The first byte of a letter of three.
+        let broken = std.bytes.of_str("{\"event\":\"")
+        broken.push(0xE3)
+        broken.push(10)
+        std.sys.Fs.write("/files/events.jsonl", broken)?
+        keep("play", [])?
+        app.send_events("/files")?
+        assert sent() == [1]
+    }
+}
+
+test "a crash is sent after what came before it" {
+    provide { std.sys.MemFs(), Server(200, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        keep("play", [])?
+        app.keep_crash("/files", app.Event { name: "crash", at: "t", app: "blood 1", facts: [] })?
+        app.send_events("/files")?
+        app.send_events("/files")?
+        assert sent() == [2]
+        assert lines()[0].find("play")? < lines()[0].find("crash")?
+    }
+}
+
+test "events do not pile up while nothing is sent" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/files")?
+        for _ in 0..700 {
+            keep("play", [("was", "x".repeat(1000))])?
+        }
+        assert std.sys.Fs.read("/files/events.jsonl")?.len() < 600_000
+    }
+}

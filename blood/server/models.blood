@@ -1,0 +1,139 @@
+/// The agents' models, of which the user chooses the one that articles are made with, and what keeps the agents up to
+/// date.
+namespace server
+
+/// The agents' update among the jobs that run by the day.
+priv const UPDATE_JOB: str = "update"
+
+/// How long an update holds.
+priv const UPDATED_NS: i64 = 24 * HOUR_NS
+
+/// Why the models are not known.
+priv enum ListError {
+    Agent { why: str }
+    Store { cause: store.Error }
+}
+
+/// The model articles are made with.
+pub fn model_used(app: App) -> str needs { std.sys.Fs } fails { store.Error } {
+    app.stored() { mut db => try store.chosen_model(mut db) }? ?? app.usual_model.clone()
+}
+
+/// Asks the agents for their models, and keeps them. When one cannot list its models for now, those kept from the last
+/// list stay, so that the model chosen does not vanish from the app. A codex signed out, and an agent not on this machine,
+/// offer none.
+priv fn list_models(app: App, making: Making) -> Vec<store.Model>
+    needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ListError }
+{
+    let before = app.stored() { mut db => try store.kept_models(mut db) } catch { cause => fail .Store { cause } }
+    let models: Vec<store.Model> = []
+    // Told when codex offers none either.
+    let agy_failed: Option<str> = .None
+    match (try app.counted { stop => try agents.agy_models(making.runs, stop) }) {
+        .Ok(listed) => for m in listed { models.push(kept_as(m)) },
+        .Err(e) => {
+            agy_failed = .Some(e.words())
+            if !(e is .Missing) {
+                log(.Warn, "could not list agy's models; those kept before stay", [("cause", e.words())])
+                for m in before { if agents.agent_of(m.id) == "agy" { models.push(m.clone()) } }
+            }
+        },
+    }
+    match (try app.counted { stop => try agents.codex_models(making.runs, stop) }) {
+        .Ok(.Some(listed)) => for m in listed { models.push(kept_as(m)) },
+        .Ok(.None) => log(.Warn, "codex is signed out", []),
+        .Err(.Missing) => (),
+        .Err(e) => {
+            log(.Warn, "could not list codex's models; those kept before stay", [("cause", e.words())])
+            for m in before { if agents.agent_of(m.id) == "codex" { models.push(m.clone()) } }
+        },
+    }
+    if models.is_empty() && agy_failed is .Some(why) { fail .Agent { why: why.clone() } }
+    app.stored() { mut db => try store.keep_models(mut db, models.clone()) } catch { cause => fail .Store { cause } }
+    models
+}
+
+priv fn kept_as(m: agents.Offered) -> store.Model { store.Model { id: m.id.clone(), name: m.name.clone(), effort: m.effort.clone() } }
+
+/// Lists the models again and looks at agy's version, for the app to be told of both.
+pub fn look_at_agents(app: App, making: Making) needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    see_version(app, making)
+    // For the log and for the app: the name of a database's error would tell the user nothing.
+    let failure: Option<(str, str)> = match (try list_models(app, making)) {
+        .Ok(_) => .None,
+        .Err(.Agent { why }) => .Some((why.clone(), why)),
+        .Err(.Store { cause }) => .Some(("$cause", "サーバーのデータベースを読み書きできませんでした")),
+    }
+    if failure is .Some((cause, _)) { log(.Warn, "could not list the models", [("cause", cause.clone())]) }
+    let shown: Option<str> = if failure is .Some((_, words)) { .Some(words.clone()) } else { .None }
+    app.seen.with_mutex { mut seen => seen.no_models = shown.clone() }
+}
+
+/// Asks the agents again for what they did not tell: their models, as before anyone signed in to agy, or agy's version.
+pub fn ask_what_is_missing(app: App, making: Making)
+    needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { store.Error }
+{
+    if (app.stored() { mut db => try store.kept_models(mut db) })?.is_empty() { look_at_agents(app, making) }
+    else if app.seen.with_mutex({ mut seen => seen.agy_version is .None }) { let _ = see_version(app, making) }
+}
+
+/// agy's version, kept for the app; none when it does not say.
+priv fn see_version(app: App, making: Making) -> Option<str> needs { agents.Commands, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let said: Option<str> = try { app.counted { stop => try agents.agy_version(making.runs, stop) }? }
+    let version: Option<str> = if said == .Some("") { .None } else { said }
+    app.seen.with_mutex { mut seen => seen.agy_version = version.clone() }
+    version
+}
+
+/// Whether a day has passed since the agents were last brought up to date.
+priv fn is_update_due(app: App) -> bool needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    let last = app.stored() { mut db => try store.last_run(mut db, UPDATE_JOB) }?
+    let at = std.time.parse_rfc3339(last.at ?? "") catch { std.Malformed => return true }
+    std.sys.Clock.wall().ns >= std.i64.saturating_add(at.ns, UPDATED_NS)
+}
+
+/// Brings the agents up to date, records how it went, and lists their models again. Only for between two articles, so
+/// that no run loses its agent midway.
+priv fn update_agents(app: App, making: Making)
+    needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { store.Error }
+{
+    let before = see_version(app, making)
+    let failures: Vec<str> = []
+    // Each whether or not the other could be.
+    match (try app.counted { stop => try agents.update_agy(making.runs, stop) }) {
+        .Ok(_) | .Err(.Missing) => (),
+        .Err(e) => failures.push(e.words()),
+    }
+    let after = see_version(app, making)
+    // Before codex, whose update may take long: a stop in the middle would leave the old daemon for good.
+    if after is .Some(_) && after != before {
+        if (try app.counted { stop => try agents.restart_agy(making.runs, stop) }) is .Err(e) { log(.Warn, "could not restart agy's daemon", [("cause", e.words())]) }
+    }
+    match (try app.counted { stop => try agents.update_codex(making.runs, stop) }) {
+        .Ok(_) | .Err(.Missing) => (),
+        .Err(e) => failures.push(e.words()),
+    }
+    // Called off, it is made when the server is back.
+    if app.stopping.token().is_cancelled() { return }
+    let reason = std.text.join(failures, "\n")
+    log(.Info, "updated the agents", [("before", before.clone() ?? ""), ("after", after.clone() ?? ""), ("reason", reason.clone())])
+    look_at_agents(app, making)
+    app.stored() { mut db => try {
+        if reason.is_empty() { store.job_done(mut db, UPDATE_JOB, text.day_at(text.timestamp(), app.reader.ahead_ns))? } else { store.job_failed(mut db, UPDATE_JOB, reason)? }
+    } }?
+}
+
+/// Updates the agents when it is time to. False when it is not.
+pub fn keep_agents_new(app: App, making: Making) -> bool
+    needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { store.Error }
+{
+    if !is_update_due(app)? { return false }
+    update_agents(app, making)?
+    true
+}
+
+/// Deletes agy's old conversations, which pile up one an article.
+pub fn clean_conversations(app: App, making: Making) needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if (try app.counted { stop => try agents.clean_agy(making.runs, stop) }) is .Err(e) && !(e is .Missing) { log(.Warn, "could not clean agy's conversations", [("cause", e.words())]) }
+}
+

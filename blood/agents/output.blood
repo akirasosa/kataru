@@ -1,0 +1,58 @@
+/// Commands of the agents that are run for what they print.
+namespace agents
+
+/// The most of an answer that is read; of a longer one, nothing. codex lists its models with all it knows of them, and a
+/// command that failed may have drawn its progress for minutes before it says why.
+priv const OUTPUT_BYTES: u64 = 65_536
+priv const LONG_OUTPUT_BYTES: u64 = 8_388_608
+
+/// The most models taken from an agent and the longest name of one. The agents read untrusted pages, so what they print may
+/// be anything.
+priv const MOST_MODELS: u64 = 200
+priv const NAME_BYTES: u64 = 200
+
+/// How much of a failed command's output its error carries.
+priv const TOLD_CHARS: u64 = 300
+
+/// How long a command has to answer, and to bring its agent up to date.
+priv const ANSWER_S: u64 = 60
+priv const UPDATE_S: u64 = 600
+
+/// The end of what a command that failed printed, where the reason is.
+priv fn end_of(printed: str) -> str {
+    let told = printed.trim()
+    let from = told.len()
+    let chars: u64 = 0
+    while from > 0 && chars < TOLD_CHARS {
+        from -= 1
+        // Not a byte that goes on with a character.
+        if told.byte(from) & 0xc0 != 0x80 { chars += 1 }
+    }
+    told[from..].clone()
+}
+
+/// Runs a command to its end in a folder of its own in `runs`, and gives what it printed.
+priv fn in_own_folder(name: str, runs: str, most: u64, work: str -> Result<Ended, Error>) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let drawn = std.sys.Random.bytes(6) catch { _ => fail .Failed { command: name.clone(), why: "no random name" } }
+    let folder = "$runs/command-${std.enc.hex_str(drawn)}"
+    {
+        std.sys.Fs.make_dir_all(runs)?
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+    } catch { e => fail .Failed { command: name.clone(), why: "no folder: ${e.kind}" } }
+    // One that stays is removed with the folders of the old runs.
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let how = match work(folder)? {
+        .Code(0) => return read_left("$folder/out", most) ?? "",
+        .Code(code) => "exit $code",
+        .Signal(signal) => signal,
+        .TimedOut => "stopped at the time limit",
+        .CalledOff => fail .CalledOff,
+    }
+    let printed = "${read_left("$folder/err", LONG_OUTPUT_BYTES) ?? ""}${read_left("$folder/out", LONG_OUTPUT_BYTES) ?? ""}"
+    fail .Failed { command: name.clone(), why: "$how: ${end_of(printed)}" }
+}
+
+/// What a command prints.
+priv fn output(command: [str], runs: str, limit_s: u64, stop: std.tasks.CancelToken) -> str needs { Commands, std.sys.Fs, std.sys.Random } fails { Error } {
+    in_own_folder(briefly(command), runs, OUTPUT_BYTES) { folder => try Commands.print(command, folder, limit_s, stop) }?
+}

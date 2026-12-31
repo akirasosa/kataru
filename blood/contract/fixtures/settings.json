@@ -1,0 +1,11 @@
+{
+  "model": "gemini-4-hydrogen-high",
+  "models": [
+    { "id": "gemini-4-hydrogen-high", "agent": "agy", "name": "Gemini 4 Hydrogen", "effort": "High" },
+    { "id": "codex/gpt-6/medium", "agent": "codex", "name": "GPT-6", "effort": "Medium" },
+    { "id": "orchestrator", "agent": "agy", "name": "Orchestrator", "effort": null }
+  ],
+  "agy_version": "1.2.3",
+  "agy_checked_at": "2026-12-26T05:00:00+00:00",
+  "agy_update_error": null
+}

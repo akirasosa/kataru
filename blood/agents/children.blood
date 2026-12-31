@@ -1,0 +1,65 @@
+/// Commands as children of the server, under its own user: for a machine that has no other user for them.
+namespace agents
+
+/// How long a command has to stop after it is asked to, before it is killed.
+priv const GRACE_NS: u64 = 30_000_000_000
+
+/// Where a command is looked for, and what else of the server's environment it gets.
+pub struct AgentEnv { pub path: str, pub others: Vec<(str, str)> }
+
+/// Asks a command and what it started to stop, and waits. False when it could not be asked, or its time is over. The
+/// library signals a single process, or kills.
+priv fn end_well(mut child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let asked = try std.sys.Process.run_status(std.sys.argv_command(["/bin/sh", "-c", "kill -TERM -${child.pid()}"]))
+    asked is .Ok(_) && (try child.wait_within(GRACE_NS)) is .Ok(.Some(_))
+}
+
+/// Files take the output rather than pipes: what a command leaves running would hold a pipe open.
+@derive(Copy)
+priv enum Output { Log, Apart }
+
+priv fn run_child(env: AgentEnv, command: [str], folder: str, output: Output, limit_s: u64, stop: std.tasks.CancelToken) -> Ended needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let words = command.to_vec()
+    words[0] = found_in(env.path, command[0]) ?? fail .Missing { command: command[0].clone() }
+    let cmd = std.sys.argv_command(words)
+    let vars: Vec<str> = ["PATH=${env.path}"]
+    for (name, value) in env.others { vars.push("$name=$value") }
+    cmd.env = .Some(vars)
+    cmd.cwd = folder.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let (out, err) = match output { .Log => ("$folder/${command[0]}.log", "$folder/${command[0]}.log"), .Apart => ("$folder/out", "$folder/err") }
+    options.stdout = .File { path: out, append: true }
+    options.stderr = .File { path: err, append: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail not_run(command, e) }
+    let waited = wait_for(mut child, limit_s, stop) catch { e => {
+        child.abort()
+        fail not_run(command, e)
+    } }
+    if output is .Apart && waited is .Exit(.Code { code: 0 }) {
+        let _ = child.wait() catch { e => fail not_run(command, e) }
+        return .Code(0)
+    }
+    // Kills what is left: what an ended command left behind has no work to finish.
+    defer child.abort()
+    match waited {
+        // What was found may be a script that stands for the command, as in deploy/docker.
+        .Exit(.Code { code }) if code.to_i64() == NOT_FOUND => fail .Missing { command: command[0].clone() },
+        .Exit(.Code { code }) => .Code(code.to_i64()),
+        .Exit(.Signal { number }) => .Signal(signal_name(number)),
+        .Exit(.Unknown) => .Signal("a signal"),
+        other => {
+            // What did not end is killed all the same.
+            let _ = end_well(mut child)
+            if other is .TimedOut { .TimedOut } else { .CalledOff }
+        },
+    }
+}
+
+pub layer Commands.Children(env: AgentEnv): Commands needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn run(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> Ended fails { Error } { run_child(env, command, folder, .Log, limit_s, stop)? }
+    fn print(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> Ended fails { Error } { run_child(env, command, folder, .Apart, limit_s, stop)? }
+    fn restart(service: str, folder: str, stop: std.tasks.CancelToken) -> Ended fails { Error } {
+        run_child(env, ["systemctl", "--user", "try-restart", service.clone()], folder, .Apart, RESTART_S, stop)?
+    }
+}

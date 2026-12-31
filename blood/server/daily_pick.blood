@@ -1,0 +1,320 @@
+/// Chooses each day's posts and pages the user would likely want explained.
+///
+/// The picks are listened to in the morning, so what came out after the user last sent something goes first; the rest
+/// of the last day only fills the picks. Most picks are the best by likeness to what the user sends and by popularity.
+/// One is a surprise, popular but unlike what the user usually sends, because likeness alone never finds a new interest.
+/// What tells a story again is passed over: one in the app, one picked lately, one AINews featured from X, or one
+/// already chosen in the same pick.
+namespace server
+
+/// Whose vectors these are among those kept, and the pick's name among the jobs that run by the day.
+priv const PICKS: str = "picks"
+
+/// How many texts are embedded before their vectors are kept: what a pick that fails has made is not made again.
+priv const EMBEDDED_AT_ONCE: u64 = 100
+
+/// The night before the pick, in which the user is taken to have seen nothing more: for one at 6:00, from 21:00.
+priv const NIGHT_NS: i64 = 9 * HOUR_NS
+
+/// Bounds a pick, so that a source that hangs cannot hold back the day's.
+priv const PICK_NS: u64 = 1_800_000_000_000
+
+/// How much of a candidate's text its item shows before the article exists.
+priv const SOURCE_CHARS: u64 = 280
+
+// Measured in December 2026 on 40 pairs of a pick and a post sent before it: vectors alone cannot tell the
+// same story from a near one (a tool built on a model sits as close to the model's launch, 0.79, as two posts on one
+// launch, 0.78), but the judge can. Every pair that told one story was 0.78 or closer and the judge gave it 0.75 or
+// more; every other pair the judge gave 0.64 or less.
+
+/// The judge's probability from which two texts tell the same story.
+priv const SAME: f64 = 0.7
+
+/// How close two texts are taken to tell the same story when the judge cannot answer.
+priv const SAME_WITHOUT_JUDGE: f64 = 0.75
+
+/// How often the judge is asked in a day's pick, so that a day crowded with one launch stays within the free tier. A
+/// trial took 14.
+priv const JUDGEMENTS: u64 = 50
+
+priv const SAME_STORY: str = "投稿Aと投稿Bは、同じ出来事・同じ発表・同じ成果物について書いているか？ 言い方や視点や書き手が違っても、片方を読めばもう片方の中身がほぼ分かるなら「はい」。同じ会社や同じ分野というだけで、別の出来事なら「いいえ」。"
+
+/// Why there is no pick.
+@derive(Eq, Show)
+pub struct PickError { pub why: str }
+
+/// What a pick decided.
+priv struct Choice {
+    chosen: Vec<store.NewItem> = []
+    /// The URLs and texts of what was chosen.
+    told: Vec<(str, str)> = []
+    /// What else came out overnight, best first.
+    left: Vec<store.Candidate> = []
+    weighed: Vec<Weighed> = []
+    /// The hashes of the texts whose vectors the next pick needs; none when nothing was weighed.
+    used: Option<Set<str>> = .None
+}
+
+/// A text that candidates are compared with.
+priv struct Known {
+    words: str
+    /// How many of what the user sent say it.
+    examples: u64 = 0
+    /// Whether it was told before.
+    is_told: bool = false
+}
+
+/// A candidate as an item to queue.
+pub fn item_for(c: store.Candidate, picked: Option<contract.Pick>) -> store.NewItem {
+    let source = contract.Source { author: c.author.clone(), text: text.first_chars(c.text, SOURCE_CHARS).clone() }
+    store.NewItem { url: c.url.clone(), status_id: text.post_id(c.url), picked, source: .Some(source) }
+}
+
+priv fn in_time(until: u64) needs { std.sys.Clock } fails { PickError } {
+    if std.sys.Clock.now() > until { fail PickError { why: "took too long" } }
+}
+
+priv fn stored_or_unpicked<T>(app: App, work: (mut bsqlite.Database) -> Result<T, store.Error>) -> T needs { std.sys.Fs } fails { PickError } {
+    app.stored(work) catch { f => fail PickError { why: "$f" } }
+}
+
+@derive(std.Json)
+priv struct Example { url: str, author: str, text: str }
+
+/// What the user sent and what is in the app, as the picker compares them.
+priv struct InApp {
+    /// What names each item, whichever way it was linked.
+    names: std.SecureMap<str, ()>
+    urls: std.SecureMap<str, ()>
+    /// The URLs and texts of what the user sent.
+    sent: Vec<(str, str)> = []
+    /// What each item is about: its article's title, once there is one, and the post or page it came from.
+    stories: Vec<str> = []
+    /// When the user last sent something.
+    last_sent: i64 = 0
+}
+
+priv fn new_table<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { PickError } {
+    std.SecureMap.new() catch { _ => fail PickError { why: "no random digits" } }
+}
+
+priv fn read_app(app: App) -> InApp needs { std.sys.Fs, std.sys.Random } fails { PickError } {
+    let found = InApp { names: new_table()?, urls: new_table()? }
+    stored_or_unpicked(app) { mut db => try store.each_item(mut db) { item =>
+        found.names.insert(item.status_id.clone() ?? item.url.clone(), ())
+        found.urls.insert(item.url.clone(), ())
+        let said = match item.source {
+            .Some(source) => if source.text.is_empty() { "" } else { "${source.author}: ${source.text}" },
+            .None => "",
+        }
+        if item.picked is .None {
+            if (try std.time.parse_rfc3339(item.created_at)) is .Ok(at) { found.last_sent = std.num.max<i64>(found.last_sent, at.ns) }
+            if !said.is_empty() { found.sent.push((item.url.clone(), text.first_chars(said, CANDIDATE_CHARS).clone())) }
+        }
+        let title = item.title.clone() ?? ""
+        let parts = if title.is_empty() || said.is_empty() { "$title$said" } else { "$title\n$said" }
+        if !parts.is_empty() { found.stories.push(text.first_chars(parts, CANDIDATE_CHARS).clone()) }
+    } }?
+    found
+}
+
+/// The texts of what the user sent: those in the file of examples, and those in the app, each page once.
+priv fn examples_with(file: Option<str>, sent: [(str, str)]) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { PickError } {
+    let kept: Vec<Example> = []
+    if file is .Some(path) {
+        let written = std.sys.Fs.read(path) catch { e => fail PickError { why: "the examples could not be read: ${e.kind}" } }
+        kept = std.json.decode_bytes<Vec<Example>>(written) catch { _ => fail PickError { why: "the examples could not be read" } }
+    }
+    let by_url: std.SecureMap<str, str> = new_table()?
+    for e in kept { by_url.insert(e.url.clone(), text.first_chars("${e.author}: ${e.text}", CANDIDATE_CHARS).clone()) }
+    for (url, words) in sent { by_url.insert(url.clone(), words.clone()) }
+    [words.clone() for words in by_url.values()]
+}
+
+/// Makes the vectors of the texts that have none, each text once.
+priv fn embed_missing(app: App, texts: [str], until: u64) needs { clients.Web, std.sys.Fs, std.sys.Clock } fails { PickError } {
+    let known = stored_or_unpicked(app) { mut db => try store.embedded_hashes(mut db, PICKS) }?
+    let missing: Vec<str> = []
+    for words in texts { if known.insert(hash_of(words)) { missing.push(words.clone()) } }
+    let from: u64 = 0
+    while from < missing.len() {
+        in_time(until)?
+        let some = missing[from..std.num.min<u64>(from + EMBEDDED_AT_ONCE, missing.len())]
+        let made = clients.embed(app.keys.gemini, some) catch { e => fail PickError { why: e.words() } }
+        let vectors = [(hash_of(some[i]), made[i].clone()) for i in 0..some.len()]
+        stored_or_unpicked(app) { mut db => try store.add_vectors(mut db, PICKS, vectors) }?
+        from += EMBEDDED_AT_ONCE
+    }
+}
+
+/// The candidates compared with every text of `known`, by its hash. All have their vectors.
+priv fn weigh(app: App, news: [News], known: Map<str, Known>) -> Vec<Weighed> needs { std.sys.Fs } fails { PickError } {
+    let all: Vec<Weighed> = []
+    let places: Map<str, Vec<u64>> = Map.new()
+    for n in news {
+        let hash = hash_of(n.page.text)
+        let same = places.lookup(hash) ?? []
+        same.push(all.len())
+        places.insert(hash, same)
+        all.push(Weighed { news: n.clone() })
+    }
+    stored_or_unpicked(app) { mut db => try store.each_vector(mut db, PICKS) { hash, vector =>
+        for i in places.lookup(hash) ?? [] { all[i].vector = vector.clone() }
+    } }?
+    stored_or_unpicked(app) { mut db => try store.each_vector(mut db, PICKS) { hash, vector =>
+        if known.get_view(hash) is .Some(text) {
+            for i in 0..all.len() {
+                let closeness = cosine(all[i].vector, vector)
+                for _ in 0..text.examples { push_nearest(mut all[i].nearest, closeness) }
+                if text.is_told { push_near(mut all[i].near, closeness, text.words) }
+            }
+        }
+    } }?
+    score(mut all)
+    all
+}
+
+/// When the night before the day's pick began, for a pick at `hour` by clocks so far ahead of UTC. A pick tried again later
+/// the same day keeps the same evening.
+priv fn evening_before(now: i64, hour: u64, ahead_ns: i64) -> i64 {
+    let day_ns = 24 * HOUR_NS
+    let since_hour = now + ahead_ns - hour.to_i64() * HOUR_NS
+    since_hour / day_ns * day_ns + hour.to_i64() * HOUR_NS - NIGHT_NS - ahead_ns
+}
+
+/// Gemini's judge in one pick, asked once a pair. Once it fails or was asked enough, closeness alone decides for the
+/// rest of the pick.
+priv struct Judge {
+    verdicts: Map<str, bool> = Map.new()
+    left: u64 = JUDGEMENTS
+}
+
+/// Its verdict on whether two texts tell the same story; none when it cannot be asked.
+priv fn verdict(mut judge: Judge, key: str, a: str, b: str) -> Option<bool> needs { clients.Web, std.sys.Clock, std.sys.Stdio } {
+    let pair = "投稿A:\n$a\n\n投稿B:\n$b"
+    let hash = hash_of(pair)
+    if judge.verdicts.lookup(hash) is .Some(before) { return .Some(before) }
+    if judge.left == 0 { return .None }
+    judge.left -= 1
+    let likely = clients.probability(key, pair, SAME_STORY) catch { e => {
+        judge.left = 0
+        log(.Warn, "the judge failed; closeness decides for the rest of this pick", [("cause", e.words())])
+        return .None
+    } }
+    judge.verdicts.insert(hash, likely >= SAME)
+    .Some(likely >= SAME)
+}
+
+/// Whether a story was told already.
+priv fn was_told(mut judge: Judge, key: str, words: str, near: [Near]) -> bool needs { clients.Web, std.sys.Clock, std.sys.Stdio } {
+    for other in near { if verdict(mut judge, key, words, other.words) ?? (other.closeness >= SAME_WITHOUT_JUDGE) { return true } }
+    false
+}
+
+/// Chooses without queueing anything.
+priv fn choose(app: App, picking: Picking) -> Choice needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { PickError } {
+    let until = std.sys.Clock.now() + PICK_NS
+    let in_app = read_app(app)?
+    let recent = stored_or_unpicked(app) { mut db => try store.recent_picks(mut db) }?
+    let today = news_today(until)?
+    let news = [n.clone() for n in today if !in_app.names.contains(text.post_id(n.page.url) ?? n.page.url.clone()) && !recent.any({ r => r.0 == n.page.url })]
+    if news.is_empty() { return Choice {} }
+
+    let examples = examples_with(picking.examples, in_app.sent)?
+    let stories = in_app.stories.clone()
+    // The picks deleted from the app since.
+    for r in recent { if !in_app.urls.contains(r.0) { stories.push(r.1.clone()) } }
+    for words in stories_on_x(until)? { stories.push(words.clone()) }
+    embed_missing(app, examples, until)?
+    embed_missing(app, stories, until)?
+    embed_missing(app, news.map({ n => n.page.text.clone() }), until)?
+
+    let known: Map<str, Known> = Map.new()
+    for words in examples {
+        let hash = hash_of(words)
+        let before = known.lookup(hash) ?? Known { words: words.clone() }
+        known.insert(hash, Known { examples: before.examples + 1, ..before })
+    }
+    for words in stories {
+        let hash = hash_of(words)
+        known.insert(hash.clone(), Known { is_told: true, ..known.lookup(hash) ?? Known { words: words.clone() } })
+    }
+    let used: Set<str> = Set.new()
+    for hash in known.keys() { let _ = used.insert(hash.clone()) }
+    for r in recent { let _ = used.insert(hash_of(r.1)) }
+
+    let weighed = weigh(app, news, known)?
+    let evening = evening_before(std.sys.Clock.wall().ns, picking.hour, app.reader.ahead_ns)
+    let since = std.num.max<i64>(evening, in_app.last_sent)
+    for w in mut weighed { w.unseen = w.news.posted.ns >= since }
+
+    let choice = Choice { used: .Some(used) }
+    let judge = Judge {}
+    let taken: Vec<u64> = []
+    let repeating: Vec<u64> = []
+    for kind in [contract.Pick.Similar, .Surprise] {
+        let is_surprise = kind == .Surprise
+        let full = taken.len() + if is_surprise { picking.surprise } else { picking.similar }
+        for i in unseen_first(weighed, { w => if is_surprise { w.popularity } else { w.score } }) {
+            if taken.len() >= full { break }
+            if taken.contains(i) || (is_surprise && weighed[i].likeness >= 0.0) { continue }
+            in_time(until)?
+            let words = weighed[i].news.page.text.clone()
+            let near = weighed[i].near.clone()
+            for t in taken { push_near(mut near, cosine(weighed[i].vector, weighed[t].vector), weighed[t].news.page.text) }
+            if was_told(mut judge, app.keys.gemini, words, near) {
+                repeating.push(i)
+                continue
+            }
+            taken.push(i)
+            choice.chosen.push(item_for(weighed[i].news.page, .Some(kind)))
+            choice.told.push((weighed[i].news.page.url.clone(), words))
+        }
+    }
+    // From the evening, not from when the user last sent something: a post sent early in the morning would leave the
+    // list all but empty.
+    let by_score = [i for i in 0..weighed.len() if !taken.contains(i) && !repeating.contains(i) && weighed[i].news.posted.ns >= evening]
+    by_score.sort_by { a, b => highest_first(weighed[a].score, weighed[b].score) }
+    for i in by_score { choice.left.push(weighed[i].news.page.clone()) }
+    choice.weighed = weighed
+    choice
+}
+
+/// Queues the day's picks, and keeps what else came out overnight as the candidates the app lists.
+pub fn pick(app: App, picking: Picking) needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { PickError } {
+    let choice = choose(app, picking)?
+    // Queued first: a pick recorded but not queued would be lost for good.
+    stored_or_unpicked(app) { mut db => try store.add_picks(mut db, choice.chosen) }?
+    let _ = app.queued.try_send(())
+    stored_or_unpicked(app) { mut db => try store.record_picks(mut db, choice.told, choice.left) }?
+    if choice.used is .Some(before) {
+        let used = before.clone()
+        for t in choice.told { let _ = used.insert(hash_of(t.1)) }
+        stored_or_unpicked(app) { mut db => try store.forget_vectors(mut db, PICKS, used) }?
+    }
+    log(.Info, "picked", [("weighed", "${choice.weighed.len()}"), ("chosen", "${choice.chosen.len()}")])
+}
+
+/// Words from outside as a terminal may show them.
+priv fn printable(words: str) -> str {
+    let shown = ""
+    for c in words.chars() { std.text.push_char(mut shown, std.text.Char(if is_control(c) { 32 } else { c })) }
+    shown
+}
+
+/// How many of what was weighed a trial shows.
+priv const SHOWN: u64 = 25
+
+/// What a pick would choose now, and the best of what it weighs, a line each. It chooses nothing.
+pub fn trial(app: App, picking: Picking) -> str needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { PickError } {
+    let choice = choose(app, picking)?
+    let told = ""
+    let ranked = unseen_first(choice.weighed, { w => w.score })
+    for i in ranked[..std.num.min<u64>(SHOWN, ranked.len())] {
+        let w = choice.weighed[i].clone()
+        let scores = [w.score, w.likeness, w.popularity].to_vec().map { v => std.text.fmt_f64_fixed(v, 2) }
+        told.push("${if w.unseen { "*" } else { " " }} ${std.text.join(scores, " ")} ${if w.news.from_hn { "hn" } else { "news" }} ${printable(w.news.page.text)}\n")
+    }
+    for c in choice.chosen { told.push("${if c.picked == .Some(.Surprise) { "surprise" } else { "similar" }}: ${c.url}\n") }
+    told
+}

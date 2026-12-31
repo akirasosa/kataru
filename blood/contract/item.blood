@@ -1,0 +1,86 @@
+/// One post or page, in the form the API answers with and the bucket keeps as item.json: the names and the
+/// order never change, and a field left out has nothing in it. Null and a missing field both read as `.None`.
+namespace contract
+
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum Status {
+    Queued
+    Processing
+    Done
+    Failed
+}
+
+/// Why the daily picker chose an item: `Asked` is a candidate it left that the user asked for.
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum Pick {
+    Similar
+    Surprise
+    Asked
+}
+
+/// What the item points at, shown in the app before the article exists.
+@derive(std.Json, Eq, Show)
+pub struct Source {
+    pub author: str
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Item {
+    /// When the item was made, then four random hex digits. Reading does not check it: see `is_item_id`.
+    pub id: str
+    pub url: str
+    /// The X post's id; a page from elsewhere has none.
+    pub status_id: Option<str>
+    /// What the user wrote beside the URL when sending it.
+    pub note: str
+    pub created_at: str
+    pub status: Status
+    pub listened: bool
+    /// None for an item the user sent.
+    @std.Json(omit_empty: true)
+    pub picked: Option<Pick>
+    @std.Json(omit_empty: true)
+    pub source: Option<Source>
+    @std.Json(omit_empty: true)
+    pub title: Option<str>
+    /// The audio's length, when it could be measured, or 0 for an item that has only its article.
+    @std.Json(omit_empty: true)
+    pub duration_sec: Option<i64>
+    pub error: Option<str>
+    @std.Json(omit_empty: true)
+    pub finished_at: Option<str>
+    /// Set once the article is in the bucket.
+    @std.Json(omit_empty: true)
+    pub archived: Option<bool>
+    /// Names the public link /p/<share_id>; `page_url` is that link in full.
+    @std.Json(omit_empty: true)
+    pub share_id: Option<str>
+    @std.Json(omit_empty: true)
+    pub page_url: Option<str>
+}
+
+/// Whether `id` is an item's, like 20261226-063012-9f3a. Ids name folders on the server's disk, so one that comes
+/// from outside is asked about before it is used.
+pub fn is_item_id(id: str) -> bool {
+    if id.len() != 20 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let fits = if i == 8 || i == 15 {
+            b == '-'
+        } else if i < 15 {
+            digit
+        } else {
+            digit || (b >= 'a' && b <= 'f')
+        }
+        if !fits {
+            return false
+        }
+    }
+    true
+}

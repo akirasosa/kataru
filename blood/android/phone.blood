@@ -1,0 +1,73 @@
+/// What `app` asks of a phone, done on Android.
+namespace android
+
+priv const JOB_INFO: std.ffi.CStr = c"android/app/job/JobInfo$$Builder"
+priv const SCHEDULER: std.ffi.CStr = c"android/app/job/JobScheduler"
+priv const TOAST: std.ffi.CStr = c"android/widget/Toast"
+
+/// JobInfo.NETWORK_TYPE_ANY
+priv const ANY_NETWORK: u64 = 1
+/// JobInfo.BACKOFF_POLICY_EXPONENTIAL, from half a minute up.
+priv const EXPONENTIAL: u64 = 1
+priv const FIRST_WAIT_MS: u64 = 30000
+/// JobScheduler.RESULT_SUCCESS
+priv const SCHEDULED: i32 = 1
+
+/// The app's own folder, which no other app can read.
+pub fn files_of(j: jni.Jni, context: u64) -> str needs { jni.Vm, std.Unsafe } {
+    let dir = j.object(context, jni.method(CONTEXT, c"getFilesDir", c"()Ljava/io/File;"), [])
+    j.read(j.object(dir, jni.method(c"java/io/File", c"getPath", c"()Ljava/lang/String;"), []))
+}
+
+pub layer Phone(j: jni.Jni, context: u64): app.Phone needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    fn tell(words: str) {
+        on_main(j, .Tell, context, j.text(words))
+    }
+    fn schedule(job: app.Job) -> bool {
+        // Android starts only so many jobs at once for an app in a day. Past that, a first try waits its turn.
+        let done = (job.attempt == .First && hand_over(j, context, job, true)) || hand_over(j, context, job, false)
+        if !done {
+            jni.note("Android refused job ${job.number()}")
+        }
+        done
+    }
+    fn is_scheduled(job: app.Job) -> bool {
+        let ask = jni.method(SCHEDULER, c"getPendingJob", c"(I)Landroid/app/job/JobInfo;")
+        j.object(system_service(j, context, "jobscheduler"), ask, [job.number().to_u64()]) != 0
+    }
+    fn saw(event: str, facts: Vec<(str, str)>) {
+        saw(j, context, event, facts)
+    }
+}
+
+/// The app itself, which outlives its screens and services.
+priv fn app_of(j: jni.Jni, context: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    j.object(context, jni.method(CONTEXT, c"getApplicationContext", c"()Landroid/content/Context;"), [])
+}
+
+/// One of Android's own services, by the name in `android.content.Context`.
+priv fn system_service(j: jni.Jni, context: u64, name: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    j.object(context, jni.method(CONTEXT, c"getSystemService", c"(Ljava/lang/String;)Ljava/lang/Object;"), [j.text(name)])
+}
+
+/// Gives the job to Android, which starts `kataru.Jobs` for it. `at_once` asks to go before other apps' jobs.
+priv fn hand_over(j: jni.Jni, context: u64, job: app.Job, at_once: bool) -> bool needs { jni.Vm, std.Unsafe } {
+    let service = j.make(c"android/content/ComponentName", c"(Landroid/content/Context;Ljava/lang/String;)V", [context, j.text("kataru.Jobs")])
+    let b = j.make(JOB_INFO, c"(ILandroid/content/ComponentName;)V", [job.number().to_u64(), service])
+    let _ = j.object(b, jni.method(JOB_INFO, c"setPersisted", c"(Z)Landroid/app/job/JobInfo$$Builder;"), [1])
+    if at_once {
+        let _ = j.object(b, jni.method(JOB_INFO, c"setExpedited", c"(Z)Landroid/app/job/JobInfo$$Builder;"), [1])
+    }
+    if job.attempt == .Later {
+        let _ = j.object(b, jni.method(JOB_INFO, c"setRequiredNetworkType", c"(I)Landroid/app/job/JobInfo$$Builder;"), [ANY_NETWORK])
+        let _ = j.object(b, jni.method(JOB_INFO, c"setBackoffCriteria", c"(JI)Landroid/app/job/JobInfo$$Builder;"), [FIRST_WAIT_MS, EXPONENTIAL])
+    }
+    let info = j.object(b, jni.method(JOB_INFO, c"build", c"()Landroid/app/job/JobInfo;"), [])
+    j.int(system_service(j, context, "jobscheduler"), jni.method(SCHEDULER, c"schedule", c"(Landroid/app/job/JobInfo;)I"), [info]) == SCHEDULED
+}
+
+priv fn show_words(j: jni.Jni, context: u64, words: u64) needs { jni.Vm, std.Unsafe } {
+    let sig = c"(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"
+    let toast = j.static_object(jni.method(TOAST, c"makeText", sig), [context, words, 0])
+    j.do(toast, jni.method(TOAST, c"show", c"()V"), [])
+}

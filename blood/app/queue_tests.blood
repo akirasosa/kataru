@@ -1,0 +1,77 @@
+namespace app.tests
+
+priv const PICKED: str = ",\"picked\":\"similar\""
+
+priv fn four(heard: Vec<str>) -> Vec<contract.Item> fails { std.json.Bad } {
+    let posts = [post(D, heard.contains(D), ""), post(C, heard.contains(C), PICKED), post(B, heard.contains(B), ""), post(A, heard.contains(A), PICKED)]
+    std.json.decode<contract.Items>(list_of(posts.to_vec()))?.items
+}
+
+test "what the user sent goes before what was picked, from the chosen post down and then from the top" {
+    assert app.queue_from(four([])?, B, .All).ids == [B, C, A, D]
+    assert app.queue_from(four([])?, D, .All).ids == [D, B, C, A]
+}
+
+test "only the posts of the scope that are not heard follow" {
+    assert app.queue_from(four([])?, D, .Sent).ids == [D, B]
+    assert app.queue_from(four([])?, A, .Picked).ids == [A, C]
+    assert app.queue_from(four([B])?, D, .All).ids == [D, C, A]
+}
+
+test "a post already heard may be played again, and all that is unheard follows" {
+    assert app.queue_from(four([B])?, B, .All).ids == [B, D, C, A]
+}
+
+test "a post of another scope is followed by the whole scope" {
+    assert app.queue_from(four([])?, A, .Sent).ids == [A, D, B]
+}
+
+test "a post alone is followed by nothing, also when others are finished meanwhile" {
+    let q = app.queue_from(four([])?, D, .Alone)
+    assert q == app.Queue { ids: [D], at: 0, is_alone: true }
+    assert q.with_unheard(four([])?).next() == .None
+}
+
+test "a queue takes in what was finished meanwhile and lets go of what was heard" {
+    let q = app.Queue { ids: [A, B, C], at: 1 }
+    assert q.with_unheard(four([A, C])?) == app.Queue { ids: [A, B, D], at: 1 }
+    // Skipped before, and so it comes again.
+    assert q.with_unheard(four([D])?) == app.Queue { ids: [A, B, C, A], at: 1 }
+    // What plays stays, heard or not.
+    assert q.with_unheard(four([A, B, C, D])?) == app.Queue { ids: [A, B], at: 1 }
+}
+
+test "a queue ends after its last post" {
+    let q = app.Queue { ids: [A, B], at: 0 }
+    assert q.next() == .Some(app.Queue { ids: [A, B], at: 1 })
+    assert app.Queue { ids: [A, B], at: 1 }.next() == .None
+}
+
+test "a queue is kept, and one that makes no sense is empty" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/files")?
+        assert app.queue("/files").current() == .None
+        app.keep_queue("/files", app.Queue { ids: [A, B], at: 1 })?
+        assert app.queue("/files").current() == .Some(B)
+        // As the app wrote it before a post could play alone.
+        std.sys.Fs.write("/files/queue.json", std.bytes.of_str("{\"ids\":[\"$A\",\"$B\"],\"at\":1}"))?
+        assert app.queue("/files") == app.Queue { ids: [A, B], at: 1 }
+        app.keep_queue("/files", app.Queue { ids: [A, B], at: 2 })?
+        assert app.queue("/files").current() == .None
+    }
+}
+
+test "with next alone every post comes round once before any comes again" {
+    let q = app.queue_from(four([])?, D, .All)
+    for _ in 0..7 {
+        if q.with_unheard(four([])?).next() is .Some(then) {
+            q = then
+        }
+    }
+    assert q.at == 7
+    assert q.ids[0..8].to_vec() == [D, B, C, A, D, B, C, A]
+}
+
+test "a scope goes by its name" {
+    assert app.scope_of("sent") == .Sent && app.scope_of("picked") == .Picked && app.scope_of("alone") == .Alone && app.scope_of("") == .All
+}

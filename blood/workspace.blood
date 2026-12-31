@@ -1,0 +1,9 @@
+/// What is made in Blood: the server, the Android app, and what both know. Each member holds a `package.blood`.
+Workspace {
+    members: ["agents", "android", "android/classes", "app", "clients", "contract", "dex", "front", "jni", "openssl", "outside", "page", "server", "store", "text"]
+    toolchain: "0.0.28"
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

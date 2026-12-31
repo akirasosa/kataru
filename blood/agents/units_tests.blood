@@ -1,0 +1,150 @@
+namespace agents
+
+/// Does what systemd does with deploy/vm/kataru-agent@.service, for this user, and notes what it was told.
+priv const SYSTEMCTL: str = r#"
+echo "$*" >>"$BIN/told"
+shift
+verb=$1; for unit; do :; done
+name=${unit#*@}; name=${name%.service}
+cd "$BIN/../runs/$name" || exit 1
+case "$verb" in
+  start)
+    [ -e .refused ] && exit 4
+    PATH=$BIN:$PATH setsid "$BIN/run-agent" & echo $! >.pid
+    wait $!; code=$?
+    if [ $code -gt 128 ]; then echo "killed TERM" >.ended; else echo "exited $code" >.ended; fi
+    exit $code ;;
+  stop) kill -TERM -"$(cat .pid)" ;;
+esac"#
+
+/// A folder for a run, in a machine whose systemd is a script and whose agy is another.
+priv fn unit_folder(folder: str, script: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_script(folder, "systemctl", SYSTEMCTL)?
+    put_script(folder, "run-agent", "exec ${std.sys.Fs.resolve("../deploy/vm/run-agent")?}")?
+    put_script(folder, "agy", script)?
+    let run = "$folder/runs/run-1"
+    std.sys.Fs.make_dir_all(run)?
+    set_mode(run, SHARED)?
+    run
+}
+
+priv fn mode_of(folder: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(folder)?.mode.to_u32() & 0o7777 }
+
+priv fn unit_ran(folder: str, run: str, limit_s: u64) -> Result<Ended, Error> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    provide { Commands.Units(path_of(folder)) } { try Commands.run(["agy", "-p", "題 と\n文"], run, limit_s, never.token()) }
+}
+
+test "a command runs in the unit named after its folder, which only then is open to the agents' group" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        let run = unit_folder(at, "echo \"$$1|$$2 $$(ls -ld . | grep -q '^drwxrws---' && echo open) $$(ls -l .command | cut -c1-7)\"; echo no >&2; exit 3")?
+        assert unit_ran(at, run, 10) == .Ok(.Code(3))
+        // The group reads the command: the agents are not the server's user.
+        assert said_in("$run/agy.log") == "-p|題 と\n文 open -rw-r--\nno\n"
+        assert said_in("$at/bin/told") == "--no-ask-password start kataru-agent@run-1.service\n"
+        assert mode_of(run)? == CLOSED
+    }
+}
+
+test "the unit is stopped at the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        let run = unit_folder(at, "exec sleep 30")?
+        assert unit_ran(at, run, 1) == .Ok(.TimedOut)
+        assert said_in("$at/bin/told").contains("stop kataru-agent@run-1.service\n") && mode_of(run)? == CLOSED
+    }
+}
+
+test "the unit is told to stop, not waited for nor shut out, when the server is to stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        let run = unit_folder(at, "touch ready; exec sleep 30")?
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let ended = scope {
+            let running = fork { provide { Commands.Units(path_of(at)) } { try Commands.run(["agy"], run, 20, stop.token()) } }
+            let there = try appears("$run/ready")
+            stop.cancel()
+            assert there is .Ok(_)
+            running.join_ok()
+        }
+        assert ended == .Ok(.CalledOff)
+        assert said_in("$at/bin/told").contains("stop --no-block kataru-agent@run-1.service\n") && mode_of(run)? == SHARED
+        // The next server takes the folder back.
+        assert close_folders("$at/runs").is_empty() && mode_of(run)? == CLOSED
+        assert close_folders("$at/nowhere").is_empty()
+    }
+}
+
+test "a signal, a command this machine lacks, and a unit that did not run are told apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        let run = unit_folder(at, "kill -TERM $$$$; sleep 1")?
+        assert unit_ran(at, run, 10) == .Ok(.Signal("SIGTERM"))
+        std.sys.Fs.remove("$at/bin/agy")?
+        assert unit_ran(at, run, 10) == .Err(.Missing { command: "agy" })
+        std.sys.Fs.write("$run/.refused", [])?
+        assert unit_ran(at, run, 10) == .Err(.Failed { command: "agy -p", why: "kataru-agent@run-1.service did not run" })
+    }
+}
+
+test "a command run for what it prints does so in a unit, and the daemon is restarted by one of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        let _ = unit_folder(at, "echo noise >&2; [ \"$$1\" = --version ] && echo 1.2.3")?
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        provide { Commands.Units(path_of(at)) } {
+            assert (try agy_version("$at/runs", never.token())) == .Ok("1.2.3")
+            assert (try update_agy("$at/runs", never.token())) == .Err(.Failed { command: "agy update", why: "exit 1: noise" })
+            put_script(at, "systemctl", "echo \"$$*\" >$$BIN/told; exit 5")?
+            assert (try restart_agy("$at/runs", never.token())) == .Err(.Failed { command: "the restart of agy's daemon", why: "exit 5: " })
+        }
+        assert said_in("$at/bin/told") == "--no-ask-password start kataru-agent-restart@antigravity-cli-daemon.service\n"
+    }
+}
+
+test "the next command is written over nothing that the last one left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        let run = unit_folder(at, "[ -e ../../kept ] || echo kept >../../kept; ln -sf ../../kept .command")?
+        for _ in 0..2 { assert unit_ran(at, run, 10) == .Ok(.Code(0)) }
+        assert said_in("$at/kept") == "kept\n"
+    }
+}
+
+test "only a file of a usual size is read of what an agent left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        std.sys.Fs.write("$at/file", std.bytes.of_str("1234"))?
+        std.sys.Fs.symlink("$at/file", "$at/link")?
+        put_script(at, "agy", "mkfifo pipe; mkdir folder")?
+        let run = unit_folder(at, "mkfifo ../../pipe")?
+        assert unit_ran(at, run, 10) == .Ok(.Code(0))
+        assert read_left("$at/file", 4) == .Some("1234") && read_left("$at/file", 3) == .None
+        for name in ["link", "pipe", "runs", "none"] { assert "$name ${read_left("$at/$name", 100) is .None}" == "$name true" }
+    }
+}
+
+test "only what systemd could have left says how a unit ended" {
+    for (left, ended) in [("exited 3\n", Option.Some(Ended.Code(3))), ("killed TERM", .Some(.Signal("SIGTERM"))), ("dumped ABRT", .Some(.Signal("SIGABRT")))] {
+        assert read_ended(left) == ended
+    }
+    for left in ["", "exited", "exited x", "killed 投稿", "killed", "killed TERM now", "gone 0"] { assert "$left ${read_ended(left) is .None}" == "$left true" }
+}

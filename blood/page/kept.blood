@@ -1,0 +1,36 @@
+/// The pages made lately.
+namespace page
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// How many pages are kept, and for how long. A done article never changes, and anyone with a public link can ask for
+/// it again and again.
+priv const PAGES: u64 = 30
+
+priv struct KeptPage { id: str, title: str, made: i64, html: Vec<u8> }
+
+/// The pages made lately, the one asked for last at the end.
+pub struct Pages { priv kept: Vec<KeptPage> = [] }
+
+pub fn Pages.new() -> Pages { Pages {} }
+
+pub fn Pages.find(mut all: Pages, id: str, title: str, now: i64) -> Option<Vec<u8>> {
+    for i in 0..all.kept.len() {
+        if all.kept[i].id != id || all.kept[i].title != title { continue }
+        let page = all.kept.remove(i) ?? return .None
+        if now - page.made >= DAY_NS { return .None }
+        let html = page.html.clone()
+        all.kept.push(move page)
+        return .Some(html)
+    }
+    .None
+}
+
+pub fn Pages.keep(mut all: Pages, id: str, title: str, now: i64, html: Vec<u8>) {
+    // Two who ask at once each make it.
+    for i in 0..all.kept.len() {
+        if all.kept[i].id == id && all.kept[i].title == title { let _ = all.kept.remove(i) ?? return; break }
+    }
+    if all.kept.len() >= PAGES { let _ = all.kept.remove(0) ?? return }
+    all.kept.push(KeptPage { id: id.clone(), title: title.clone(), made: now, html: html.clone() })
+}

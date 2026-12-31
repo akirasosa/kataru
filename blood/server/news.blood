@@ -1,0 +1,272 @@
+/// The free sources of what to read. Hacker News, Techmeme and AI labs' blogs give what came out in the last day;
+/// AINews, a day behind X, tells what the user has likely seen there already. The sources are read one after another,
+/// so that no two pages are held at once.
+namespace server
+
+priv const TECHMEME: str = "https://www.techmeme.com/feed.xml"
+priv const LAB_BLOGS: [str; 6] = [
+    "https://openai.com/news/rss.xml",
+    "https://deepmind.google/blog/rss.xml",
+    "https://research.google/blog/rss/",
+    "https://blog.google/technology/ai/rss/",
+    "https://mistral.ai/news/rss",
+    "https://huggingface.co/blog/feed.xml",
+]
+/// Lists AINews's issues, whose text is on the Latent Space newsletter.
+priv const AINEWS: str = "https://news.smol.ai/"
+priv const LATENT_SPACE: str = "https://www.latent.space/p/"
+
+priv const HOUR_NS: i64 = 3_600_000_000_000
+
+/// How far back the sources are read, and how far back AINews tells what was talked about on X.
+priv const NEWS_AGE_NS: i64 = 24 * HOUR_NS
+priv const ON_X_AGE_NS: i64 = 48 * HOUR_NS
+
+/// The least a Hacker News story needs to count: about the front page's floor.
+priv const MIN_POINTS: i64 = 30
+
+/// How much of a candidate's text is compared and shown.
+priv const CANDIDATE_CHARS: u64 = 600
+priv const SUMMARY_CHARS: u64 = 300
+
+/// The most entries taken from one source, the most issues and posts of AINews read, and the longest link: far more than
+/// a day has, so that a page gone wrong cannot fill the memory or the day.
+priv const MOST_ENTRIES: u64 = 300
+priv const MOST_ISSUES: u64 = 10
+priv const MOST_POSTS: u64 = 1_000
+priv const LINK_CHARS: u64 = 2_000
+
+/// A page the picker may choose.
+@derive(Eq, Show)
+pub struct News {
+    pub page: store.Candidate
+    /// What it is scored among. Techmeme and the blogs are one: both are a title with a summary, and the few posts of a
+    /// day's blogs alone would make a scale of noise.
+    pub from_hn: bool
+    /// Its points on Hacker News; the feeds have no such measure.
+    pub popularity: i64
+    pub posted: std.time.Timestamp
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+/// Text without its markup, on one line.
+priv fn plain(marked_up: str) -> str {
+    let bare = std.text.with_capacity(marked_up.len())
+    let from: u64 = 0
+    let at: u64 = 0
+    while (try std.text.find_from(marked_up, "<", at)) is .Ok(open) {
+        let end = open + 1
+        while end < marked_up.len() && marked_up.byte(end) != '<' && marked_up.byte(end) != '>' { end += 1 }
+        at = end
+        // A lone `<` is text.
+        if end < marked_up.len() && marked_up.byte(end) == '>' {
+            bare.push(marked_up[from..open])
+            bare.push(" ")
+            from = end + 1
+            at = from
+        }
+    }
+    bare.push(marked_up[from..])
+    std.text.join(text.words_of(html.decode_entities(bare)), " ")
+}
+
+/// The host of a web page, without www. The link is kept as it was found and an agent reads it later, so one with a
+/// blank or a control character in it, which the parser would pass over, is taken for no page.
+priv fn host_of(link: str) -> Option<str> {
+    if link.len() > LINK_CHARS { return .None }
+    for c in link.chars() { if is_control(c) || text.is_blank_char(c) { return .None } }
+    let url: Option<std.url.Url> = try std.url.parse(link)
+    let .Some(there) = url else { return .None }
+    if (there.scheme != "https" && there.scheme != "http") || there.host.is_empty() { return .None }
+    .Some(if there.host.starts_with("www.") { there.host[4..].clone() } else { there.host.clone() })
+}
+
+/// A feed's entries of the last day, each with its time.
+priv fn entries(feed: str) -> Vec<(clients.RssEntry, std.time.Timestamp)> needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
+    let all = clients.rss(feed)?
+    let since = std.sys.Clock.wall().ns - NEWS_AGE_NS
+    let recent: Vec<(clients.RssEntry, std.time.Timestamp)> = []
+    let undated: u64 = 0
+    let cut: u64 = 0
+    for one in all {
+        match one.published {
+            .Some(at) => if at.ns >= since { if recent.len() < MOST_ENTRIES { recent.push((one.clone(), at)) } else { cut += 1 } },
+            .None => undated += 1,
+        }
+    }
+    // A feed that changed its shape would otherwise go quiet unnoticed.
+    if all.is_empty() { log(.Warn, "a feed has no entries", [("feed", feed.clone())]) }
+    if undated > 0 { log(.Warn, "a feed has entries without a date", [("feed", feed.clone()), ("undated", "$undated")]) }
+    if cut > 0 { log(.Warn, "a feed has more entries than are read", [("feed", feed.clone()), ("cut", "$cut")]) }
+    recent
+}
+
+/// An entry as a page to choose; none when its link leads to no web page.
+priv fn entry_news(entry: clients.RssEntry, posted: std.time.Timestamp, url: str, summary: str) -> Option<News> {
+    let host = host_of(url)?
+    let title = plain(entry.title)
+    let rest = if summary.is_empty() { "" } else { " — ${text.first_chars(summary, SUMMARY_CHARS)}" }
+    let words = text.first_chars("$title ($host)$rest", CANDIDATE_CHARS).clone()
+    .Some(News { page: store.Candidate { url: url.clone(), title: text.first_chars(title, CANDIDATE_CHARS).clone(), author: host, text: words }, from_hn: false, popularity: 0, posted })
+}
+
+priv fn past_blanks(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && (s.byte(at) == ' ' || (s.byte(at) >= 9 && s.byte(at) <= 13)) { at += 1 }
+    at
+}
+
+/// The headline in Techmeme's summary, as its link and what follows it: it is bold and links the story's own page.
+priv fn headline(summary: str) -> Option<(str, str)> {
+    let lower = std.text.ascii_lower_str(summary)
+    let from: u64 = 0
+    while (try std.text.find_from(lower, "<b>", from)) is .Ok(bold) {
+        from = bold + 3
+        let a = past_blanks(lower, from)
+        if !lower[a..].starts_with("<a") { continue }
+        let href = past_blanks(lower, a + 2)
+        if href == a + 2 || !lower[href..].starts_with("href=\"") { continue }
+        let start = href + 6
+        let quote = std.text.find_from(lower, "\"", start) catch { NotFound {} => return .None }
+        if !lower[start..quote].starts_with("http://") && !lower[start..quote].starts_with("https://") { continue }
+        // The link's words go on over no other bold.
+        let most = std.text.find_from(lower, "<b>", quote) ?? lower.len()
+        let at = quote
+        while (try std.text.find_from(lower[..most], "</a>", at)) is .Ok(close) {
+            at = close + 4
+            let end = past_blanks(lower, at)
+            if lower[end..].starts_with("</b>") { return .Some((summary[start..quote].clone(), summary[end + 4..].clone())) }
+        }
+    }
+    .None
+}
+
+/// A summary without the dash that parts it from its headline.
+priv fn after_dash(summary: str) -> str {
+    let at: u64 = 0
+    for c in summary.chars() {
+        if c != '—' && !text.is_blank_char(c) { break }
+        at += text.char_len(c)
+    }
+    summary[at..]
+}
+
+priv fn techmeme() -> Vec<News> needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
+    let found: Vec<News> = []
+    let headless: u64 = 0
+    for one in entries(TECHMEME)? {
+        // An entry without its headline would link Techmeme's own page.
+        let .Some((link, rest)) = headline(one.0.description) else { headless += 1; continue }
+        if entry_news(one.0, one.1, html.decode_entities(link), after_dash(plain(rest))) is .Some(n) { found.push(n) }
+    }
+    if headless > 0 { log(.Warn, "Techmeme has entries without a headline", [("headless", "$headless")]) }
+    found
+}
+
+priv fn blog(feed: str) -> Vec<News> needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
+    let found: Vec<News> = []
+    for one in entries(feed)? { if entry_news(one.0, one.1, one.0.link, plain(one.0.description)) is .Some(n) { found.push(n) } }
+    found
+}
+
+priv fn hacker_news() -> Vec<News> needs { clients.Web, std.sys.Clock } fails { clients.Error } {
+    let found: Vec<News> = []
+    for s in clients.stories(std.time.Timestamp { ns: std.sys.Clock.wall().ns - NEWS_AGE_NS }, MIN_POINTS)? {
+        if found.len() >= MOST_ENTRIES { break }
+        let url = s.url ?? continue
+        let host = host_of(url) ?? continue
+        let posted = std.time.Timestamp { ns: std.i64.saturating_mul(s.created_at_i, 1_000_000_000) }
+        let words = text.first_chars("${s.title} ($host)", CANDIDATE_CHARS).clone()
+        found.push(News { page: store.Candidate { url: url.clone(), title: text.first_chars(s.title, CANDIDATE_CHARS).clone(), author: host, text: words }, from_hn: true, popularity: s.points, posted })
+    }
+    found
+}
+
+priv fn add_found(mut all: Vec<News>, name: str, found: Result<Vec<News>, clients.Error>) needs { std.sys.Clock, std.sys.Stdio } {
+    match found {
+        .Ok(some) => {
+            log(.Info, "read a source", [("name", name.clone()), ("candidates", "${some.len()}")])
+            for n in some { if !all.any({ known => known.page.url == n.page.url }) { all.push(n.clone()) } }
+        },
+        .Err(e) => log(.Warn, "could not read a source", [("name", name.clone()), ("cause", e.words())]),
+    }
+}
+
+/// What came out in the last day, each page once. A source that fails is logged, and leaves the others'. Fails when it
+/// is past `until`.
+pub fn news_today(until: u64) -> Vec<News> needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { PickError } {
+    let all: Vec<News> = []
+    add_found(mut all, "Hacker News", try hacker_news())
+    add_found(mut all, "Techmeme", try techmeme())
+    for feed in LAB_BLOGS {
+        in_time(until)?
+        add_found(mut all, feed, try blog(feed))
+    }
+    all
+}
+
+/// The name of the AINews issue in what follows a `<time` of its home page, when it is from `since` on.
+priv fn issue_in(piece: str, since: i64) -> Option<str> {
+    let lead = " datetime=\""
+    if !piece.starts_with(lead) { return .None }
+    let quote = std.text.find_from(piece, "\"", lead.len()) ?? return .None
+    let published = clients.feed_time(piece[lead.len()..quote])?
+    if published.ns < since { return .None }
+    for link in piece.split("href=\"/p/") {
+        if !link.starts_with("ainews-") { continue }
+        let end = std.text.find(link, "\"") ?? return .None
+        let name = if link[..end].ends_with("/") { link[..end - 1] } else { link[..end] }
+        // With more of a path it names something else.
+        if name.len() > "ainews-".len() && !name.contains("/") { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The post in the words the picker compares; none when it says nothing.
+priv fn said_in_post(id: str) -> Option<str> needs { clients.Web } fails { clients.Error } {
+    let post = clients.post(id)?
+    let words = post.text ?? ""
+    if words.is_empty() { return .None }
+    let quoted = match post.quote {
+        .Some(q) => q.text ?? "",
+        .None => "",
+    }
+    let more = if quoted.is_empty() { "" } else { "\n[quoted] $quoted" }
+    .Some(text.first_chars("@${post.author.screen_name ?? ""}: $words$more", CANDIDATE_CHARS).clone())
+}
+
+/// What the posts say that AINews featured in the last two days; none, with a warning, when it cannot be read.
+/// Fails when it is past `until`.
+pub fn stories_on_x(until: u64) -> Vec<str> needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { PickError } {
+    let since = std.sys.Clock.wall().ns - ON_X_AGE_NS
+    let said: Vec<str> = []
+    let home = clients.page(AINEWS) catch { e => {
+        log(.Warn, "could not read AINews; stories already on X are not passed over", [("cause", e.words())])
+        return said
+    } }
+    let issues: Vec<str> = []
+    for piece in home.split("<time") {
+        if issues.len() >= MOST_ISSUES { break }
+        if issue_in(piece, since) is .Some(name) && !issues.contains(name) { issues.push(name) }
+    }
+    let ids: Vec<str> = []
+    for name in issues {
+        in_time(until)?
+        let issue = clients.page("$LATENT_SPACE$name") catch { e => {
+            log(.Warn, "could not read an AINews issue", [("cause", e.words())])
+            continue
+        } }
+        for id in text.post_ids(issue, MOST_POSTS) { if ids.len() < MOST_POSTS && !ids.contains(id) { ids.push(id.clone()) } }
+    }
+    if ids.len() >= MOST_POSTS { log(.Warn, "AINews features more posts than are read", [("read", "${ids.len()}")]) }
+    for id in ids {
+        in_time(until)?
+        match (try said_in_post(id)) {
+            .Ok(.Some(words)) => said.push(words.clone()),
+            .Ok(.None) => (),
+            .Err(e) => log(.Warn, "could not read a post", [("id", id.clone()), ("cause", e.words())]),
+        }
+    }
+    said
+}

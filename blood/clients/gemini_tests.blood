@@ -1,0 +1,66 @@
+namespace clients
+
+priv const EMBED_URL: str = "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents"
+
+/// What is asked for the vectors of `texts`.
+priv fn embedding(texts: [str], answer: str) -> Exchange {
+    let requests: Vec<str> = []
+    for t in texts { requests.push("{\"model\":\"models/gemini-embedding-2\",\"content\":{\"parts\":[{\"text\":\"$t\"}]},\"outputDimensionality\":768}") }
+    Exchange { url: EMBED_URL, headers: [("x-goog-api-key", "k")], body: "{\"requests\":[${std.text.join(requests, ",")}]}", answer: answer.clone() }
+}
+
+test "texts become vectors of length 1, in order" {
+    provide { Outside(embedding(["甲", "乙"], "{\"embeddings\":[{\"values\":[3,4]},{\"values\":[0,0]}],\"usage\":1}")) } {
+        assert embed("k", ["甲", "乙"])? == [[0.6, 0.8], [0.0, 0.0]]
+    }
+    provide { Silent(.NotReached) } { assert embed("k", [])? == [] }
+}
+
+test "vectors that are missing are a failure" {
+    provide { Outside(embedding(["甲", "乙"], "{\"embeddings\":[{\"values\":[3,4]}]}")) } {
+        assert (try embed("k", ["甲", "乙"])) == .Err(Error { asked: "embeddings", why: "asked for 2 embeddings, got 1" })
+    }
+    provide { Outside(embedding(["甲"], "{}")) } { assert (try embed("k", ["甲"])) is .Err(_) }
+}
+
+test "a search waits five seconds for its vector, and a refusal does not tell on it" {
+    let asked = embedding(["task: search result | query: 話"], "{\"embeddings\":[{\"values\":[3,4]}]}")
+    asked.limit_ms = 5_000
+    provide { Outside(asked.clone()) } { assert embed_search("k", "話")? == [0.6, 0.8] }
+    asked.status = 400
+    asked.answer = "Invalid value: 話"
+    provide { Outside(asked) } { assert (try embed_search("k", "話")) == .Err(Error { asked: "a search's embedding", why: "HTTP 400", status: .Some(400) }) }
+}
+
+/// Answers each request with as many vectors as it has texts, the first of which tells how many those are.
+priv layer Counting: Web {
+    fn ask(ask: Ask) -> Answer fails { Web.Error } {
+        let count = std.text.from_utf8_lossy(ask.body ?? []).split("\"parts\"").len() - 1
+        let made: Vec<str> = []
+        for i in 0..count { made.push(if i == 0 { "{\"values\":[1,$count]}" } else { "{\"values\":[1]}" }) }
+        Answer { status: 200, body: std.bytes.of_str("{\"embeddings\":[${std.text.join(made, ",")}]}") }
+    }
+}
+
+test "many texts are asked for a hundred at a time" {
+    provide { Counting } {
+        let texts: Vec<str> = Vec.filled(201, "a")
+        let made = embed("k", texts)?
+        let starts: Vec<u64> = []
+        for i in 0..made.len() { if made[i].len() == 2 { starts.push(i) } }
+        assert made.len() == 201 && starts == [0, 100, 200]
+    }
+}
+
+test "a yes-or-no question gives how likely the yes is" {
+    let asked = Exchange {
+        url: "https://generativelanguage.googleapis.com/v1beta/decisions", headers: [("x-goog-api-key", "k")],
+        body: "{\"model\":\"gemini-decision-2\",\"input\":\"\\\"本文\\\"\",\"questions\":{\"yes\":{\"type\":\"noul\",\"instructions\":\"新しい?\"}}}",
+        answer: "{\"answers\":{\"yes\":{\"noul\":0.25}}}",
+    }
+    provide { Outside(asked.clone()) } { assert probability("k", "\"本文\"", "新しい?")? == 0.25 }
+    for wrong in ["1.5", "-0.1", "\"yes\"", "null"] {
+        asked.answer = "{\"answers\":{\"yes\":{\"noul\":$wrong}}}"
+        provide { Outside(asked.clone()) } { assert (try probability("k", "\"本文\"", "新しい?")) is .Err(_) }
+    }
+}

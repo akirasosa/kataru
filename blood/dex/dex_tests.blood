@@ -1,0 +1,279 @@
+/// Reads back what `dex.write` wrote, in the way that Android does: by the tables that the header points at.
+namespace dex.tests
+
+/// Where the header says how many of each there are; where they stand is in the next word.
+priv const STRINGS: u64 = 56
+priv const KINDS: u64 = 64
+priv const SHAPES: u64 = 72
+priv const FIELDS: u64 = 80
+priv const CALLS: u64 = 88
+priv const CLASSES: u64 = 96
+
+priv fn u32_at(file: [u8], at: u64) -> u64 {
+    file[at].to_u64() | file[at + 1].to_u64() << 8 | file[at + 2].to_u64() << 16 | file[at + 3].to_u64() << 24
+}
+
+priv fn u16_at(file: [u8], at: u64) -> u64 {
+    file[at].to_u64() | file[at + 1].to_u64() << 8
+}
+
+/// Every string of these tests is shorter than 128 bytes, so its length is one byte.
+priv fn string_of(file: [u8], place: u64) -> str {
+    let at = u32_at(file, u32_at(file, STRINGS + 4) + place * 4)
+    let count = file[at].to_u64()
+    std.text.from_utf8_lossy(file[at + 1..at + 1 + count])
+}
+
+priv fn kind_of(file: [u8], place: u64) -> str {
+    string_of(file, u32_at(file, u32_at(file, KINDS + 4) + place * 4))
+}
+
+priv fn list_of(file: [u8], at: u64) -> Vec<str> {
+    if at == 0 { [] } else { [kind_of(file, u16_at(file, at + 4 + i * 2)) for i in 0..u32_at(file, at)] }
+}
+
+/// Each method the file names, as `class.name(takes)gives`.
+priv fn calls_of(file: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..u32_at(file, CALLS) {
+        let at = u32_at(file, CALLS + 4) + i * 8
+        let shape = u32_at(file, SHAPES + 4) + u16_at(file, at + 2) * 12
+        let takes = std.text.join(list_of(file, u32_at(file, shape + 8)), "")
+        let class = kind_of(file, u16_at(file, at))
+        out.push("$class.${string_of(file, u32_at(file, at + 4))}($takes)${kind_of(file, u32_at(file, shape + 4))}")
+    }
+    out
+}
+
+priv fn sample() -> std.bytes.Bytes {
+    dex.write([
+        dex.Class {
+            name: "Lkataru/Play;"
+            above: "Landroid/app/Service;"
+            interfaces: ["Ljava/lang/Runnable;"]
+            fields: [dex.Field { name: "room", kind: "J", is_static: true }]
+            methods: [
+                dex.Method { name: "run", gives: "V", takes: [], is_static: false }
+                dex.Method { name: "onStartCommand", gives: "I", takes: ["Landroid/content/Intent;", "I", "I"], is_static: false }
+                dex.Method { name: "size", gives: "J", takes: ["D"], is_static: false }
+                dex.Method { name: "names", gives: "[J", takes: ["[J"], is_static: false }
+                dex.Method { name: "code", gives: "I", takes: [], is_static: true }
+            ]
+        }
+        dex.Class { name: "Lkataru/Empty;", above: "Ljava/lang/Object;", interfaces: [], fields: [], methods: [] }
+    ], "app", dex.Guard { trap: "Lkataru/Trap;", report: "Lkataru/Failure;" })
+}
+
+test "every method is there with what it takes and gives" {
+    let out = sample()
+    let calls = calls_of(out.view_of())
+    assert calls.contains("Lkataru/Play;.run()V")
+    assert calls.contains("Lkataru/Play;.onStartCommand(Landroid/content/Intent;II)I")
+    assert calls.contains("Lkataru/Play;.<init>()V")
+    assert calls.contains("Lkataru/Play;.<clinit>()V")
+    assert calls.contains("Landroid/app/Service;.<init>()V")
+    assert calls.contains("Ljava/lang/System;.loadLibrary(Ljava/lang/String;)V")
+}
+
+test "a class with no methods loads no library" {
+    let out = sample()
+    assert !calls_of(out.view_of()).contains("Lkataru/Empty;.<clinit>()V")
+}
+
+test "a class names the one above it and its interfaces" {
+    let out = sample()
+    let file = out.view_of()
+    assert u32_at(file, CLASSES) == 2
+    let at = u32_at(file, CLASSES + 4)
+    assert kind_of(file, u32_at(file, at)) == "Lkataru/Play;"
+    assert kind_of(file, u32_at(file, at + 8)) == "Landroid/app/Service;"
+    assert list_of(file, u32_at(file, at + 12)) == ["Ljava/lang/Runnable;"]
+}
+
+test "a field is there with its kind" {
+    let out = sample()
+    let file = out.view_of()
+    assert u32_at(file, FIELDS) == 1
+    let at = u32_at(file, FIELDS + 4)
+    assert kind_of(file, u16_at(file, at)) == "Lkataru/Play;"
+    assert kind_of(file, u16_at(file, at + 2)) == "J"
+    assert string_of(file, u32_at(file, at + 4)) == "room"
+}
+
+test "names stand in the order that Android requires, each once" {
+    let out = sample()
+    let file = out.view_of()
+    for i in 1..u32_at(file, STRINGS) {
+        assert std.bytes.cmp(string_of(file, i - 1), string_of(file, i)) == .Less
+    }
+    for i in 1..u32_at(file, KINDS) {
+        assert std.bytes.cmp(kind_of(file, i - 1), kind_of(file, i)) == .Less
+    }
+}
+
+test "the header holds the size and the sum of what follows it" {
+    let out = sample()
+    let file = out.view_of()
+    assert file[0..8] == b"dex\n035\0"
+    assert u32_at(file, 32) == file.len()
+    let sum = std.crypto.sha1(file[32..file.len()])
+    assert file[12..32] == sum[0..20]
+}
+
+test "the first sum covers the second and all that follows" {
+    let out = sample()
+    let file = out.view_of()
+    let a = 1u64
+    let b = 0u64
+    for x in file[12..file.len()] {
+        a = (a + x.to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    assert u32_at(file, 8) == b * 65536 + a
+}
+
+test "methods stand by class, then name, then shape" {
+    let out = sample()
+    let file = out.view_of()
+    let last = 0u64
+    for i in 0..u32_at(file, CALLS) {
+        let at = u32_at(file, CALLS + 4) + i * 8
+        let key = u16_at(file, at) << 32 | u32_at(file, at + 4) << 16 | u16_at(file, at + 2)
+        assert i == 0 || key > last
+        last = key
+    }
+}
+
+/// A number of seven bits a byte, and where the next one begins.
+priv fn small_at(file: [u8], at: u64) -> (u64, u64) {
+    let n = 0u64
+    let shift = 0u64
+    let i = at
+    while file[i] > 127 {
+        n = n | (file[i].to_u64() & 127) << shift
+        shift += 7
+        i += 1
+    }
+    (n | file[i].to_u64() << shift, i + 1)
+}
+
+/// What the first class says of a method: how it may be used, and where its steps stand.
+priv struct Entry {
+    call: str
+    how: u64
+    code: u64
+}
+
+priv fn methods_of(file: [u8]) -> Vec<Entry> {
+    let calls = calls_of(file)
+    let at = u32_at(file, u32_at(file, CLASSES + 4) + 24)
+    let counts: Vec<u64> = []
+    for _ in 0..4 {
+        let one = small_at(file, at)
+        counts.push(one.0)
+        at = one.1
+    }
+    for _ in 0..(counts[0] + counts[1]) * 2 {
+        at = small_at(file, at).1
+    }
+    let out: Vec<Entry> = []
+    for count in [counts[2], counts[3]] {
+        // A place is given from the one before.
+        let place = 0u64
+        for _ in 0..count {
+            let step = small_at(file, at)
+            let how = small_at(file, step.1)
+            let code = small_at(file, how.1)
+            place += step.0
+            out.push(Entry { call: calls[place].clone(), how: how.0, code: code.0 })
+            at = code.1
+        }
+    }
+    out
+}
+
+priv fn entry(file: [u8], call: str) -> Entry {
+    for one in methods_of(file) {
+        if one.call == call {
+            return one.clone()
+        }
+    }
+    Entry { call: "", how: 0, code: 0 }
+}
+
+/// The registers, what it is given and gives on at most, and the steps.
+priv fn code_at(file: [u8], at: u64) -> (Vec<u64>, Vec<u64>) {
+    assert at % 4 == 0
+    ([u16_at(file, at + i * 2) for i in 0..3], [u16_at(file, at + 16 + i * 2) for i in 0..u32_at(file, at + 12)])
+}
+
+test "a class loads the library at its start" {
+    let out = sample()
+    let file = out.view_of()
+    let start = entry(file, "Lkataru/Play;.<clinit>()V")
+    assert start.how == 0x1_0008
+    let steps = code_at(file, start.code).1
+    assert steps[0] == 0x1A && string_of(file, steps[1]) == "app"
+    assert steps[2] == 0x1071 && calls_of(file)[steps[3]] == "Ljava/lang/System;.loadLibrary(Ljava/lang/String;)V"
+}
+
+test "a constructor calls the one above" {
+    let out = sample()
+    let file = out.view_of()
+    let made = entry(file, "Lkataru/Play;.<init>()V")
+    assert made.how == 0x1_0001
+    assert calls_of(file)[code_at(file, made.code).1[1]] == "Landroid/app/Service;.<init>()V"
+}
+
+test "a method calls the native one, then asks whether it failed" {
+    let out = sample()
+    let file = out.view_of()
+    let calls = calls_of(file)
+    let intent = "Landroid/content/Intent;"
+    let native = entry(file, "Lkataru/Play;.onStartCommand0(${intent}II)I")
+    assert native.how == 0x102 && native.code == 0
+    let method = entry(file, "Lkataru/Play;.onStartCommand(${intent}II)I")
+    assert method.how == 1
+    let (sizes, steps) = code_at(file, method.code)
+    // Four for itself, then this, the intent and two ints.
+    assert sizes == [8u64, 4, 4]
+    assert steps[0] == 0x0476 && calls[steps[1]] == native.call && steps[2] == 4
+    assert steps[3] == 0x000A
+    assert calls[steps[5]] == "Lkataru/Trap;.code()I"
+    // If all is well it goes on at the return.
+    assert steps[8] == 0x0238 && 8 + steps[9] == steps.len() - 1
+    assert calls[steps[11]] == "Lkataru/Trap;.msg()J"
+    assert calls[steps[15]] == "Lkataru/Failure;.failed(J)V"
+    assert steps[17] == 0x000F
+}
+
+test "a long or a double takes two registers" {
+    let out = sample()
+    let file = out.view_of()
+    let (sizes, steps) = code_at(file, entry(file, "Lkataru/Play;.size(D)J").code)
+    assert sizes == [7u64, 3, 3]
+    assert steps[0] == 0x0376 && steps[3] == 0x000B && steps[17] == 0x0010
+}
+
+test "an array is an object, of one register" {
+    let out = sample()
+    let file = out.view_of()
+    let (sizes, steps) = code_at(file, entry(file, "Lkataru/Play;.names([J)[J").code)
+    assert sizes == [6u64, 2, 2]
+    assert steps[3] == 0x000C && steps[17] == 0x0011
+}
+
+test "a method that gives nothing keeps no answer" {
+    let out = sample()
+    let file = out.view_of()
+    let steps = code_at(file, entry(file, "Lkataru/Play;.run()V").code).1
+    assert steps[3] == 0x0071 && steps[16] == 0x000E && steps.len() == 17
+}
+
+test "a static method is native itself" {
+    let out = sample()
+    let file = out.view_of()
+    let code = entry(file, "Lkataru/Play;.code()I")
+    assert code.how == 0x109 && code.code == 0
+    assert !calls_of(file).contains("Lkataru/Play;.code0()I")
+}

@@ -1,0 +1,71 @@
+/// `run` as a program has it, up to where it cannot go on.
+namespace front
+
+priv layer NoWeb: clients.Web {
+    fn ask(_ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } { fail .NotReached }
+}
+
+priv fn front_in(folder: str) -> Front { Front { host: "wiki.test", server_port: 1, folder: "$folder/front", https_port: 0, http_port: 0 } }
+
+/// Stops the front once it has begun.
+priv fn stop_soon(stop: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(200))
+    stop.cancel()
+}
+
+test "it ends when it is told to, and what it kept is there" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks, NoWeb, Notes } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let front = front_in(folder.path())
+        let ended = scope {
+            let stopping = fork { stop_soon(stop.token()) }
+            let ended = try run(front, stop.token())
+            stopping.join_ok()
+            ended
+        }
+        assert ended is .Ok(_)
+        assert std.sys.Fs.exists("${front.folder}/account.pem")?
+    }
+}
+
+/// A poller that is of no use from its first wait on.
+priv layer Broken: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
+test "it ends when the doors fail, though nobody told it to" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks, NoWeb, Notes } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        provide { Broken } {
+            assert (try run(front_in(folder.path()), stop.token())) is .Err(_)
+        }
+    }
+}
+
+test "it says why it cannot stand there" {
+    provide { std.sys.Host, openssl.Keys, openssl.Guests, std.tasks.PoolTasks, NoWeb, Notes } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        for name in ["", "wiki", "Wiki.test", "a,DNS:b.test", "-a.test", "a..test"] {
+            assert (try run(Front { host: name.clone(), ..front_in(folder.path()) }, stop.token())) is .Err(_)
+        }
+        let taken = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move taken) ?? ()
+        let port = std.sys.Net.local_port(taken)?
+        match (try run(Front { http_port: port, ..front_in(folder.path()) }, stop.token())) {
+            .Err(e) => { assert e.why.starts_with("could not listen on $port: ") },
+            .Ok(_) => { assert false },
+        }
+    }
+}

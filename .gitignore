@@ -1,0 +1,8 @@
+node_modules/
+.env
+*.ogg
+# Thirty seconds of a tone, which the app's tests play; no article's audio.
+!blood/android/test/assets/tone.ogg
+.terraform/
+# What scripts/build and scripts/build-blood-app make.
+build/

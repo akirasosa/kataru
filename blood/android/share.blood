@@ -1,0 +1,97 @@
+/// Where the share menu comes in, and the jobs that send what it brought.
+namespace android
+
+priv const INTENT: std.ffi.CStr = c"android/content/Intent"
+priv const JOB: std.ffi.CStr = c"android/app/job/JobParameters"
+
+@export("Java_kataru_Share_onCreate0")
+pub fn share_on_create(env: u64, me: u64, saved: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            j.above(me, jni.method(ACTIVITY, c"onCreate", c"(Landroid/os/Bundle;)V"), [saved])
+            // The app itself, and not this screen, which is gone before the words are shown.
+            let context = app_of(j, me)
+            provide { std.sys.SystemFs, std.sys.Random.Live, Phone(j, context) } {
+                keep_shared(j, me, context)
+                resume_waiting(j, context)
+            }
+            j.do(me, jni.method(ACTIVITY, c"finish", c"()V"), [])
+        }
+    }
+}
+
+priv fn keep_shared(j: jni.Jni, me: u64, context: u64) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs, std.sys.Random } {
+    let intent = j.object(me, jni.method(ACTIVITY, c"getIntent", c"()Landroid/content/Intent;"), [])
+    let text = words_of(j, intent, "android.intent.extra.TEXT")
+    let subject = words_of(j, intent, "android.intent.extra.SUBJECT")
+    try {
+        app.receive(files_of(j, context), text, subject)?
+        app.Phone.saw("shared", [])
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            jni.note("a shared post was not kept: $kind")
+            app.Phone.tell("送れませんでした")
+        }
+        std.os.Errno => app.Phone.tell("送れませんでした")
+    }
+}
+
+/// Whenever the app starts for the user, by its screen or by the share menu.
+priv fn resume_waiting(j: jni.Jni, context: u64) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    try {
+        app.resume(files_of(j, context))?
+    } catch {
+        std.sys.IoError { kind, .. } => jni.note("waiting posts could not be listed: $kind")
+    }
+}
+
+priv fn words_of(j: jni.Jni, intent: u64, name: str) -> str needs { jni.Vm, std.Unsafe } {
+    let words = j.object(intent, jni.method(INTENT, c"getCharSequenceExtra", c"(Ljava/lang/String;)Ljava/lang/CharSequence;"), [j.text(name)])
+    j.read(j.object(words, jni.method(c"java/lang/Object", c"toString", c"()Ljava/lang/String;"), []))
+}
+
+/// Android calls it on the main thread, so the work goes to another. The answer says that it is not done yet.
+@export("Java_kataru_Jobs_onStartJob0")
+pub fn jobs_on_start(env: u64, me: u64, params: u64) -> u8 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            on_thread(jni.Jni { env }, .DoJob, me, params)
+        }
+    }
+    1
+}
+
+/// Android takes the network or the time away. The answer asks for another run.
+@export("Java_kataru_Jobs_onStopJob0")
+pub fn jobs_on_stop(_env: u64, _me: u64, _params: u64) -> u8 {
+    1
+}
+
+priv fn do_job(j: jni.Jni, service: u64, params: u64) needs { app.Api, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+    let number = j.int(params, jni.method(JOB, c"getJobId", c"()I"), [])
+    let ending = if app.job_of(number) is .Some(job) { send_shared(files_of(j, service), job) } else { app.Ending.Over }
+    let again = match ending {
+        .Over => 0u64
+        .Again => 1u64
+    }
+    jni.note("job $number ends: $ending")
+    j.do(service, jni.method(c"android/app/job/JobService", c"jobFinished", c"(Landroid/app/job/JobParameters;Z)V"), [params, again])
+    // Android need not wait for this, and what it cuts short stays for the next time.
+    send_seen(files_of(j, service))
+}
+
+priv fn send_shared(files: str, job: app.Job) -> app.Ending needs { app.Api, app.Phone, jni.Vm, std.sys.Fs } {
+    try {
+        app.send(files, job)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            jni.note("a waiting post could not be read or removed: $kind")
+            .Again
+        }
+        std.Malformed => {
+            jni.note("a waiting post is not text")
+            .Over
+        }
+    }
+}

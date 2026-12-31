@@ -1,0 +1,169 @@
+namespace server
+
+/// What the outside was asked: each text embedded, and each article's title judged.
+priv shareable service Asked {
+    fn note(what: str);
+    /// All since the last look, a line each.
+    fn seen() -> str;
+}
+
+/// Gemini, which places a text by the topics it mentions, so that a test can steer the meaning; `rest` is what a text
+/// of no topic is about. And the judge, for which an article is about a search when its title holds the word 当, and less so with 良.
+priv layer Topics(topics: Vec<str>, rest: f64): clients.Web, Asked {
+    let told: Shared<Mutex<str>> = Shared.new_mutex("")
+    fn note(what: str) { told.with_mutex { mut all => all.push("$what\n") } }
+    fn seen() -> str { told.with_mutex { mut all => std.mem.replace(mut all, "") } }
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        let body = std.json.decode_bytes<std.json.Value>(ask.body ?? []) catch { _ => fail .Unreadable }
+        if ask.url.contains("clairic") {
+            let title = (text_member(body, "state") ?? "").split("\n\n")[1].clone()
+            if title.contains("壊") { return clients.Answer { status: 401, body: [] } }
+            let mean = if title.contains("当") { "9" } else if title.contains("良") { "7" } else { "1" }
+            return clients.Answer { status: 200, body: std.bytes.of_str("{\"success\":true,\"result\":{\"answers\":{\"relevance\":{\"mean\":$mean}}}}") }
+        }
+        if rest < 0.0 { return clients.Answer { status: 429, body: [] } }
+        let .Some(.List { items }) = member(body, "requests") else { fail .Unreadable }
+        let made: Vec<str> = []
+        for i in 0..items.len() {
+            let .Some(.List { items: parts }) = member(member(items[i], "content") ?? .Null, "parts") else { fail .Unreadable }
+            let words = text_member(parts[0], "text") ?? ""
+            told.with_mutex { mut all => all.push("$words\n") }
+            let values: Vec<str> = []
+            for topic in topics { values.push(if std.text.lower(words).contains(topic) { "1" } else { "0" }) }
+            values.push("$rest")
+            // The store keeps vectors of one size.
+            while values.len() < store.EMBEDDING_DIMS { values.push("0") }
+            made.push("{\"values\":[${std.text.join(values, ",")}]}")
+        }
+        clients.Answer { status: 200, body: std.bytes.of_str("{\"embeddings\":[${std.text.join(made, ",")}]}") }
+    }
+}
+
+/// An app whose search has a judge.
+priv fn judged_app() -> App needs { std.sys.Fs } fails { Error } {
+    open_app(Config { port: 1, data: "/data" }, Keys { judge: .Some(clients.Cloudflare { account: "a", token: "t" }), ..test_keys() })?
+}
+
+priv fn write(app: App, status_id: str, title: str, article: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error, std.sys.IoError } {
+    let id = queued(app, status_id)?
+    std.sys.Fs.make_dir_all("${app.items_dir}/$id")?
+    std.sys.Fs.write("${app.items_dir}/$id/article.md", std.bytes.of_str(article))?
+    let _ = app.stored() { mut db => try store.complete(mut db, id, title, .None) }?
+    id
+}
+
+priv fn two_articles(app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error, std.sys.IoError } {
+    let _ = write(app, "1", "ターミナルで数式", "# ターミナルで数式\n数式を端末に出す話。Typst を使う。")?
+    let _ = write(app, "2", "git のハッシュ", "git の SHA-1 の話。")?
+}
+
+/// The titles found, best first, and what was missing.
+priv fn told(s: Search) -> str {
+    let titles: Vec<str> = []
+    for one in s.found { titles.push(one.item.title.clone() ?? "") }
+    "${std.text.join(titles, ", ")} | ${std.text.join(s.missing, ", ")}"
+}
+
+test "an article is found by meaning, embedded once and apart from the search" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics(["数式", "料理", "git"], 0.1) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        assert told(search(app, "数式", 10)?) == " | "
+        two_articles(app)?
+        index(app)?
+        let _ = Asked.seen()
+        let found = search(app, "数式", 10)?
+        assert told(found) == "ターミナルで数式 | " && found.found[0].snippet == "数式を端末に出す話。Typst を使う。…"
+        let _ = Asked.seen()
+        assert told(search(app, "料理", 10)?) == " | "
+        index(app)?
+        assert Asked.seen() == "task: search result | query: 料理\n"
+    }
+}
+
+test "an article with no vector yet is found by its words, and there are said to be such" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics(["数式", "料理", "git"], 0.1) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        two_articles(app)?
+        assert told(search(app, "GIT", 10)?) == "git のハッシュ | 意味をまだ比べられない記事がある"
+        assert told(search(app, "料理", 10)?) == " | 意味をまだ比べられない記事がある"
+        assert told(search(app, "git 何か", 10)?) == "git のハッシュ | 意味をまだ比べられない記事がある"
+    }
+}
+
+test "the words alone are gone by without Gemini" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], -1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        two_articles(app)?
+        assert told(search(app, "typst 何か", 10)?) == "ターミナルで数式 | Gemini で意味を比べられなかった"
+        assert told(search(app, "料理", 10)?) == " | Gemini で意味を比べられなかった"
+    }
+}
+
+test "what the judge finds about the query comes first, then what has all its words, the titles before the texts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics(["料理"], 1.0) } {
+        let app = judged_app()?
+        defer app_closed(move app)
+        let _ = write(app, "1", "新言語 Blood とは？", "型のある言語。")?
+        let _ = write(app, "2", "献血 当", "血液の話。")?
+        let _ = write(app, "3", "ブラウザーの話", "Blood で書かれている。")?
+        for id in ["4", "5", "6", "7", "8"] { let _ = write(app, id, "料理 $id", "blood orange の料理。")? }
+        index(app)?
+        let all = search(app, "blood", 10)?
+        assert all.found.len() == 8 && all.found[0].score == 0.9
+        assert told(search(app, "blood", 3)?) == "献血 当, 新言語 Blood とは？, ブラウザーの話 | "
+        assert told(search(app, "blood 言語", 10)?) == "献血 当, 新言語 Blood とは？ | "
+        let logged = std.sys.Stdio.Capture.stderr_text()?
+        assert logged.contains("message=\"judged a search\" scores=") && !std.text.lower(logged).contains("blood")
+    }
+}
+
+test "the judge reads the first stage's best five, and orders them anew" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = judged_app()?
+        defer app_closed(move app)
+        let _ = write(app, "1", "良", "甲と乙。")?
+        let _ = write(app, "2", "当", "甲。")?
+        for id in ["3", "4", "5"] { let _ = write(app, id, "外 $id", "甲。")? }
+        let _ = write(app, "6", "当 六", "丙。")?
+        index(app)?
+        assert told(search(app, "甲 乙", 10)?) == "当, 良 | "
+        assert told(search(app, "甲 乙", 1)?) == "当 | "
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("kept=\"2\" returned=\"1\"")
+    }
+}
+
+test "only the start of a long query is searched for" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        two_articles(app)?
+        let _ = search(app, " ${std.text.repeat("あ", 201)}", 10)?
+        assert Asked.seen() == "task: search result | query: ${std.text.repeat("あ", 200)}\n"
+    }
+}
+
+test "the first stage's cut stands in for a judge that fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics(["数式"], 0.1) } {
+        let app = judged_app()?
+        defer app_closed(move app)
+        let _ = write(app, "1", "Blood の数式", "数式の話。")?
+        let _ = write(app, "2", "壊れた数式", "数式の話。")?
+        let _ = write(app, "3", "git", "SHA-1 の話。")?
+        index(app)?
+        let found = search(app, "blood", 10)?
+        // The query is of no topic, as git is: that one is alike, and the other has the word.
+        assert told(found) == "git, Blood の数式 | Workers AI で判定できなかった"
+        assert found.found[1].score < MIN_SCORE
+    }
+}
+
+test "the part of a long article around the query's word is shown" {
+    let article = "# 見出し\n\n${std.text.repeat("あ", 100)}\nGit の話${std.text.repeat("い", 300)}"
+    assert snippet_of(article, ["話", "git"]) == "…${std.text.repeat("あ", 59)} Git の話${std.text.repeat("い", 134)}…"
+    assert snippet_of("短い", ["無い"]) == "短い…" && snippet_of("", []) == "…"
+    // İ is longer than its small form.
+    assert snippet_of("${std.text.repeat("İ", 80)}x", ["x"]) == "…${std.text.repeat("İ", 60)}x…"
+}

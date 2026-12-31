@@ -1,0 +1,36 @@
+# main, when it changes the app: checks it, builds it and hands it to the phone through App Distribution. Blood links with
+# the machine's clang.
+steps:
+  - id: check
+    # The same image as cloudbuild/server.yaml, which makes the build cache.
+    name: buildpack-deps:26.04
+    automapSubstitutions: true
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      apt-get update -qq
+      apt-get install -y -qq clang >/dev/null
+      . scripts/build-tools http:blood
+      scripts/build-cache restore --project "$PROJECT_ID"
+      (cd blood && blood pkg fetch)
+      # What the app is made of. A change of the rest has its tests in the server's build.
+      scripts/check android android/classes app contract dex jni text
+  - id: release
+    name: gcr.io/google.com/cloudsdktool/google-cloud-cli:stable
+    automapSubstitutions: true
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      apt-get update -qq
+      apt-get install -y -qq clang curl git jq lld unzip zip >/dev/null
+      . scripts/build-tools java android-sdk http:blood
+      # Steps share a home. What gets signed is compiled here alone, not taken from the build cache.
+      rm -rf ~/.cache/blood
+      (cd blood && blood pkg fetch)
+      # This accepts the SDK's terms.
+      android --no-metrics sdk install build-tools/37.0.0 platforms/android-37.0 ndk/27.1.12297006
+      deploy/release-blood-app --project "$PROJECT_ID"
+timeout: 3600s
+options:
+  machineType: E2_STANDARD_2
+  logging: CLOUD_LOGGING_ONLY

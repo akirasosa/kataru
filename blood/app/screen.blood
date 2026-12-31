@@ -1,0 +1,944 @@
+/// The screens: what each press leads to, what is asked of the server for it, and what they show.
+///
+/// A screen is a value that goes through `pressed` and `arrived`, and `page` draws it. Android may end the app under it
+/// at any time, and gives the value back when the user returns.
+namespace app
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Tab {
+    Listen
+    Candidates
+    Library
+}
+
+/// What lies over the tabs.
+@derive(std.Json, Eq, Show)
+pub enum Over {
+    Nothing
+    /// The article of a post.
+    Article { id: str }
+    Settings
+    /// The fields for the server and its key.
+    Connect
+}
+
+/// How far the phone has what the screen reads from the server: the article, the settings or the candidates.
+@derive(std.Json, Eq, Show)
+pub enum Reading {
+    Loading
+    Here
+    Failed { reason: str }
+}
+
+/// What a search came to. No `ids` when the server gave no answer to use.
+@derive(std.Json, Eq, Show)
+pub struct Found {
+    pub query: str
+    pub ids: Option<Vec<str>>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Screen {
+    pub tab: Tab = .Listen
+    pub over: Over = .Nothing
+    pub reading: Reading = .Loading
+    pub scope: Scope = .All
+    /// Whether the posts being made are shown one by one.
+    pub is_making_open: bool = false
+    /// The server did not answer the last time.
+    pub is_offline: bool = false
+    /// The user had the list read again, and what is read for this tab is not here yet.
+    pub is_refreshing: bool = false
+    /// The last that the server gave, also while it is asked again.
+    pub candidates: Option<Vec<contract.Candidate>> = .None
+    pub settings: Option<contract.Settings> = .None
+    /// The agent whose models are looked at. None is the chosen model's.
+    pub looked_at: Option<str> = .None
+    pub form: Form = Form {}
+    /// What is typed in the library to search for.
+    pub query: str = ""
+    pub found: Option<Found> = .None
+    /// The post last pushed away as heard, for as long as that can be taken back.
+    pub heard: Option<str> = .None
+    /// How many were pushed away so far.
+    pub pushes: u64 = 0
+    /// What was asked of the server and has no answer yet. What was pressed for it takes no other press.
+    pub waiting: Vec<Errand> = []
+    /// What the server did, and the lists on the phone do not show yet.
+    pub settling: Vec<Errand> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub enum Press {
+    Show { tab: Tab }
+    Within { scope: Scope }
+    Making
+    Read { id: str }
+    /// The article once more, after it could not be had.
+    Again
+    Back
+    Refresh
+    /// The page that the post is.
+    Source
+    Settings
+    /// Opens the fields for the connection.
+    Reconnect
+    /// What is in one of those fields has changed.
+    Enter { entry: Entry, text: str }
+    /// Tries what is typed in them.
+    Connect
+    /// Has the candidate's article made.
+    Ask { url: str }
+    /// Shares the article's public link.
+    Share
+    Retry { id: str }
+    Remove { id: str }
+    LookAt { agent: str }
+    /// What is in the field for searching has changed.
+    Type { query: str }
+    /// The user has stopped typing.
+    Find { query: str }
+    /// Marks a post as heard, which `Unhear` takes back until `Settle`.
+    Hear { id: str }
+    Unhear
+    /// `push` says for which of the posts pushed away this is meant.
+    Settle { push: u64 }
+    Choose { model: str }
+    Play { id: str }
+    Toggle
+    Next
+    Rewind
+    Speed
+}
+
+/// A post to play once the list has it.
+@derive(std.Json, Eq, Show)
+pub struct Wanted {
+    pub id: str
+    /// What the player was at. When that changes meanwhile, the user has most likely chosen something else. It may also
+    /// be that the post just ended: then the tap is lost, which takes an end within the few seconds of a refresh.
+    pub instead_of: Option<str>
+}
+
+/// What the phone does after a press, beside drawing the screen.
+@derive(Eq, Show)
+pub enum Then {
+    Nothing
+    /// Reads the list again.
+    Refresh
+    /// The same, because the user pulled for it: `List` says so when it has come.
+    RefreshShown
+    RefreshAndSay { words: str }
+    /// Reads the list again, and then does what `after_refresh` says, whichever screen is seen by then.
+    RefreshAndPlay { wanted: Wanted }
+    /// Has `run` do the errand in the background, and brings what it gives to `arrived`.
+    Run { errand: Errand }
+    /// Presses this after a while.
+    Later { press: Press, ms: u64 }
+    RefreshAndLater { press: Press, ms: u64 }
+    Play { id: str, scope: Scope }
+    Tell { what: Happening }
+    /// Opens the article in a screen of its own.
+    Read { id: str }
+    Settings
+    /// Opens the fields for the connection in a screen of their own.
+    Connect
+    /// Keeps the connection, which works, and starts the app's screens anew with it.
+    Connected { to: Connection }
+    /// Gives the link to an app that the user chooses.
+    Share { url: str, title: str }
+    /// Opens a page in the browser.
+    Browse { url: str }
+    Leave
+    Say { words: str }
+}
+
+/// What a screen is told.
+@derive(std.Json, Eq, Show)
+pub enum Arrival {
+    Answer { errand: Errand, got: Got }
+    List { is_offline: bool, is_shown: bool }
+}
+
+/// What the player is at, for a screen.
+@derive(Eq, Show)
+pub struct Now {
+    pub item: contract.Item
+    pub is_playing: bool
+    pub percent: u64
+    pub has_next: bool
+}
+
+/// None when nothing plays or rests.
+pub fn now(files: str, playing: Playing) -> Option<Now> needs { std.sys.Fs } {
+    if playing.loaded == .Nothing {
+        return .None
+    }
+    let .Some(item) = current_item(files) else { return .None }
+    let next = queue(files).with_unheard(items(files)).next()
+    .Some(Now { item: move item, is_playing: playing.wish == .Play, percent: speed(files), has_next: next is .Some(_) })
+}
+
+/// The screen of an article, opened by itself.
+pub fn reading(id: str) -> Screen {
+    Screen { over: .Article { id: id.clone() } }
+}
+
+pub fn settings_screen() -> Screen {
+    Screen { over: .Settings }
+}
+
+/// A screen that Android ended, as it opens again: what it waited for does not come any more. An article that is lost
+/// with it is asked for again.
+pub fn reopened(was: Screen, has_article: bool) -> Screen {
+    let screen = was.clone()
+    screen.waiting = []
+    screen.settling = []
+    screen.heard = .None
+    screen.reading = if has_article { .Here } else { .Loading }
+    screen.form.began = was.form.typed.clone()
+    screen
+}
+
+/// The phone could not go on showing the article.
+pub fn lost_article(was: Screen) -> Screen {
+    let screen = was.clone()
+    screen.reading = .Failed { reason: "表示できませんでした" }
+    screen
+}
+
+/// What a screen does when it opens.
+pub fn opened(screen: Screen) -> Then {
+    if screen.reading is .Loading { read(screen) } else { .Nothing }
+}
+
+/// Asks the server for what the screen shows beside the list.
+priv fn read(screen: Screen) -> Then {
+    match screen.over {
+        .Article { id } => .Run { errand: .Article { id: id.clone() } }
+        .Settings => .Run { errand: .Settings }
+        .Connect => .Nothing
+        .Nothing => match screen.tab {
+            .Listen => .Nothing
+            .Candidates => .Run { errand: .Candidates }
+            .Library => if is_searching(screen) { .Run { errand: .Find { query: wanted(screen) } } } else { .Nothing }
+        }
+    }
+}
+
+/// What to search for. A space typed at the end starts no new search.
+priv fn wanted(screen: Screen) -> str {
+    // A Japanese keyboard types a wide space.
+    std.text.trim(screen.query.replace("\u{3000}", " ")).clone()
+}
+
+/// Whether what was found is not for what is typed.
+priv fn is_searching(screen: Screen) -> bool {
+    let query = wanted(screen)
+    query != "" && !(screen.found is .Some(found) && found.query == query)
+}
+
+/// How long the user pauses before what is typed is searched for.
+priv const PAUSE_MS: u64 = 400
+/// How long a post pushed away can be taken back.
+priv const UNDO_MS: u64 = 4000
+
+/// Has the errand done, unless it is under way.
+priv fn start(mut screen: Screen, move errand: Errand) -> Then {
+    // Of two choices of a model, the later answer would win.
+    if is_busy(screen, errand) || (errand is .Choose && is_choosing(screen)) {
+        return .Nothing
+    }
+    screen.waiting.push(errand.clone())
+    .Run { errand: move errand }
+}
+
+priv fn is_busy(screen: Screen, errand: Errand) -> bool {
+    screen.waiting.contains(errand) || screen.settling.contains(errand)
+}
+
+priv fn is_choosing(screen: Screen) -> bool {
+    for one in screen.waiting {
+        if one is .Choose {
+            return true
+        }
+    }
+    false
+}
+
+pub fn pressed(files: str, was: Screen, press: Press) -> (Screen, Then) needs { std.sys.Fs } {
+    let screen = was.clone()
+    let then: Then = match press {
+        .Show { tab } => {
+            screen.tab = tab
+            screen.reading = .Loading
+            screen.is_refreshing = false
+            read(screen)
+        }
+        .Within { scope } => {
+            screen.scope = scope
+            .Nothing
+        }
+        .Making => {
+            screen.is_making_open = !was.is_making_open
+            .Nothing
+        }
+        .Read { id } => .Read { id: id.clone() }
+        .Again => {
+            screen.reading = .Loading
+            read(screen)
+        }
+        .Back => .Leave
+        .Refresh => {
+            screen.is_refreshing = true
+            .RefreshShown
+        }
+        .Source => browse(item_of(items(files), article_of(was)))
+        .Settings => .Settings
+        .Reconnect => .Connect
+        .Enter { entry, text } => {
+            match entry {
+                .Address => { screen.form.typed.address = text.clone() }
+                .Key => { screen.form.typed.key = text.clone() }
+            }
+            .Nothing
+        }
+        .Connect => match read_form(was.form.typed) {
+            .Ok(to) => {
+                screen.reading = .Here
+                start(mut screen, .Connect { to: to.clone() })
+            }
+            .Err(reason) => {
+                screen.reading = .Failed { reason: reason.clone() }
+                .Nothing
+            }
+        }
+        .Ask { url } => start(mut screen, .Ask { url: url.clone() })
+        .Share => start(mut screen, .Share { id: article_of(was) })
+        .Retry { id } => start(mut screen, .Retry { id: id.clone() })
+        .Remove { id } => start(mut screen, .Remove { id: id.clone() })
+        .Type { query } => {
+            screen.query = query.clone()
+            if is_searching(screen) { .Later { press: .Find { query: wanted(screen) }, ms: PAUSE_MS } } else { .Nothing }
+        }
+        .Find { query } => if is_searching(was) && wanted(was) == query { .Run { errand: .Find { query: query.clone() } } } else { .Nothing }
+        .Hear { id } => {
+            if marked(files, id, true) {
+                screen.heard = .Some(id.clone())
+                screen.pushes += 1
+                .RefreshAndLater { press: .Settle { push: screen.pushes }, ms: UNDO_MS }
+            } else {
+                .Say { words: "保存できませんでした" }
+            }
+        }
+        .Unhear => {
+            screen.heard = .None
+            if was.heard is .Some(id) && !marked(files, id, false) { .Say { words: "保存できませんでした" } } else { .Refresh }
+        }
+        .Settle { push } => {
+            if push == was.pushes {
+                screen.heard = .None
+            }
+            .Nothing
+        }
+        .LookAt { agent } => {
+            screen.looked_at = .Some(agent.clone())
+            .Nothing
+        }
+        .Choose { model } => {
+            let is_chosen = was.settings is .Some(settings) && settings.model == model
+            if is_chosen { .Nothing } else { start(mut screen, .Choose { model: model.clone() }) }
+        }
+        .Play { id } => {
+            // A notification may be quicker than the list.
+            if can_play(files, id) {
+                .Play { id: id.clone(), scope: scope_after(files, was, id) }
+            } else {
+                .RefreshAndPlay { wanted: Wanted { id: id.clone(), instead_of: queue(files).current() } }
+            }
+        }
+        .Toggle => .Tell { what: .Toggle }
+        .Next => .Tell { what: .Next }
+        .Rewind => .Tell { what: .Back }
+        .Speed => .Tell { what: .Speed }
+    }
+    (move screen, move then)
+}
+
+priv fn can_play(files: str, id: str) -> bool needs { std.sys.Fs } {
+    item_of(items(files), id) is .Some(item) && has_audio(item)
+}
+
+/// What becomes of a post that the user wanted to hear before the phone knew it, now that the list was read for it.
+pub fn after_refresh(files: str, wanted: Wanted, got: Refreshed) -> Then needs { std.sys.Fs } {
+    if queue(files).current() != wanted.instead_of {
+        .Nothing
+    } else if can_play(files, wanted.id) {
+        .Play { id: wanted.id.clone(), scope: .All }
+    } else if got == .Kept {
+        .Say { words: "サーバーにつながりません" }
+    } else {
+        .Say { words: "再生できませんでした" }
+    }
+}
+
+/// The post whose article the screen shows, or "".
+priv fn article_of(screen: Screen) -> str {
+    if screen.over is .Article { id } { id.clone() } else { "" }
+}
+
+/// False if the phone could not write it down.
+priv fn marked(files: str, id: str, listened: bool) -> bool needs { std.sys.Fs } {
+    (try mark(files, id, listened)) is .Ok(_)
+}
+
+/// Whether the list begins anew after a press, rather than staying where the user had moved it.
+pub fn starts_over(press: Press) -> bool {
+    press is .Show || press is .Within || press is .Type
+}
+
+/// Whether a link leads to another place of the same article, as a footnote does.
+pub fn is_inside(url: str) -> bool {
+    url.starts_with("about:")
+}
+
+/// An address may come from a page that the agent read, so nothing but a web page opens.
+pub fn browse_url(url: str) -> Then {
+    let start = url.lower()
+    if start.starts_with("https://") || start.starts_with("http://") {
+        .Browse { url: url.clone() }
+    } else {
+        .Say { words: "開けるアプリがありません" }
+    }
+}
+
+priv fn browse(item: Option<contract.Item>) -> Then {
+    let .Some(found) = item else { return .Nothing }
+    browse_url(found.url)
+}
+
+/// What plays on after a post: nothing when it is started from its article, and otherwise the chosen scope, unless the
+/// post is outside it.
+priv fn scope_after(files: str, screen: Screen, id: str) -> Scope needs { std.sys.Fs } {
+    if screen.over is .Article {
+        return .Alone
+    }
+    let .Some(item) = item_of(items(files), id) else { return .All }
+    if in_scope(item, screen.scope) { screen.scope } else { .All }
+}
+
+pub fn arrived(was: Screen, arrival: Arrival) -> (Screen, Then) {
+    let screen = was.clone()
+    let then: Then = match arrival {
+        .List { is_offline, is_shown } => {
+            screen.is_offline = is_offline
+            if !is_offline {
+                screen.settling.retain { one => one is .Ask }
+            }
+            // A candidate leaves once it is a post, and new ones come each morning.
+            let reads_more = was.over == .Nothing && was.tab == .Candidates
+            // Without the server, what comes after the list may take long to fail.
+            if is_shown {
+                screen.is_refreshing = was.is_refreshing && reads_more && !is_offline
+            }
+            if reads_more { read(was) } else { .Nothing }
+        }
+        .Answer { errand, got } => answered(mut screen, errand, got)
+    }
+    (move screen, move then)
+}
+
+priv fn answered(mut screen: Screen, errand: Errand, got: Got) -> Then {
+    screen.waiting.retain { one => one != errand }
+    if got is .Body && (errand is .Ask || errand is .Retry || errand is .Remove) {
+        screen.settling.push(errand.clone())
+    }
+    match errand {
+        .Article { id } => {
+            if article_of(screen) == id {
+                screen.reading = reading_of(got)
+            }
+            .Nothing
+        }
+        .Candidates => {
+            if value<contract.Candidates>(got) is .Some(value) {
+                screen.candidates = .Some(value.candidates.clone())
+                screen.settling.retain { one => !(one is .Ask { url }) || lists(value.candidates, url) }
+            }
+            // The answer may come after the user went to another tab, which reads nothing.
+            screen.reading = read_as<contract.Candidates>(got)
+            screen.is_refreshing = false
+            .Nothing
+        }
+        .Settings => {
+            if value<contract.Settings>(got) is .Some(value) {
+                screen.settings = .Some(value.clone())
+            }
+            screen.reading = read_as<contract.Settings>(got)
+            .Nothing
+        }
+        .Find { query } => {
+            if query == wanted(screen) {
+                let hits = value<contract.Hits>(got)
+                let ids: Option<Vec<str>> = if hits is .Some(all) { .Some([hit.id.clone() for hit in all.results]) } else { .None }
+                screen.found = .Some(Found { query: query.clone(), ids: move ids })
+            }
+            .Nothing
+        }
+        .Connect { to } => {
+            if got is .Body && value<contract.Items>(got) is .None {
+                screen.reading = .Failed { reason: "kataru のサーバーではないようです" }
+                return .Nothing
+            }
+            screen.reading = reading_of(got)
+            if got is .Body { .Connected { to: to.clone() } } else { .Nothing }
+        }
+        .Choose { model } => match got {
+            .Failed { reason } => .Say { words: reason.clone() }
+            .Body => {
+                // Reading the settings again would ask the agents for their models.
+                if screen.settings is .Some(settings) {
+                    screen.settings = .Some(contract.Settings { model: model.clone(), ..settings.clone() })
+                }
+                .Nothing
+            }
+        }
+        .Share => match got {
+            .Failed { reason } => .Say { words: reason.clone() }
+            .Body => {
+                let item = value<contract.Item>(got)
+                if item is .Some(shared) && shared.page_url is .Some(url) {
+                    .Share { url: url.clone(), title: title_of(shared) }
+                } else {
+                    .Say { words: "共有のリンクを作れませんでした" }
+                }
+            }
+        }
+        .Ask => match got {
+            .Failed { reason } => .RefreshAndSay { words: reason.clone() }
+            .Body => .RefreshAndSay { words: "作ります。できたら通知します" }
+        }
+        .Retry | .Remove => match got {
+            .Failed { reason } => .RefreshAndSay { words: reason.clone() }
+            .Body => .Refresh
+        }
+    }
+}
+
+priv fn lists(candidates: Vec<contract.Candidate>, url: str) -> bool {
+    for one in candidates {
+        if one.url == url {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reading_of(got: Got) -> Reading {
+    match got {
+        .Body => .Here
+        .Failed { reason } => .Failed { reason: reason.clone() }
+    }
+}
+
+/// The answer's value, if there is one that this app can read.
+priv fn value<T: std.Json>(got: Got) -> Option<T> {
+    let .Body { text } = got else { return .None }
+    if (try std.json.decode<T>(text)) is .Ok(value) { .Some(value) } else { .None }
+}
+
+priv fn read_as<T: std.Json>(got: Got) -> Reading {
+    if got is .Body && value<T>(got) is .None {
+        return .Failed { reason: "サーバーの返事を読めませんでした" }
+    }
+    reading_of(got)
+}
+
+/// How long the list stays fresh: not long while something is being made.
+pub fn fresh_ms(files: str) -> u64 needs { std.sys.Fs } {
+    for item in items(files) {
+        if is_in_making(item) {
+            return 4_000
+        }
+    }
+    60_000
+}
+
+priv fn is_in_making(item: contract.Item) -> bool {
+    item.status == .Queued || item.status == .Processing
+}
+
+/// `zone_sec` is how far the phone's clock is ahead of UTC.
+pub fn page(files: str, screen: Screen, now: Option<Now>, zone_sec: i64) -> Page needs { std.sys.Fs } {
+    let all = items(files)
+    match screen.over {
+        .Article { id } => return article_page(screen, item_of(all, id), now)
+        .Settings => return settings_page(screen, zone_sec)
+        .Connect => return connect_page(screen)
+        .Nothing => {}
+    }
+    let title = match screen.tab {
+        .Listen => "聴く"
+        .Candidates => "候補"
+        .Library => "書庫"
+    }
+    let note: Vec<Node> = []
+    if screen.is_offline {
+        note.push(.Row { of: [.Sign { icon: .CloudOff, tone: .Muted }, words("サーバーにつながりません", .Small, .Muted, 0)] })
+    }
+    let footer: Vec<Node> = []
+    if screen.heard is .Some(_) {
+        footer.push(.Notice { of: [
+            .Inset { of: [words("書庫へ移しました", .Body, .Normal, 1)] }
+            .Action { words: "元に戻す", label: "元に戻す", on: true, press: .Unhear }
+        ] })
+    }
+    if now is .Some(playing) {
+        footer.push(.Progress)
+        footer.push(player_bar(playing))
+    }
+    footer.push(tabs(screen.tab))
+    Page {
+        header: .Row { of: [.Inset { of: [words(title, .Heading, .Normal, 1)] }, button(.Settings, "設定", .Settings)] }
+        search: if screen.tab == .Library { .Some(screen.query.clone()) } else { .None }
+        note: move note
+        rows: match screen.tab {
+            .Listen => listen_rows(screen, all, now)
+            .Candidates => candidate_rows(screen)
+            .Library => library_rows(screen, all, now, zone_sec)
+        }
+        article: .None
+        footer: move footer
+        is_refreshing: screen.is_refreshing
+    }
+}
+
+/// The screen as it comes to the front. What was read for it meanwhile went to the screen that was there.
+pub fn seen_again(was: Screen) -> Screen {
+    let screen = was.clone()
+    screen.is_refreshing = false
+    screen
+}
+
+/// Whether pulling the list down has it read again.
+pub fn can_pull(screen: Screen) -> bool {
+    screen.over == .Nothing && !screen.is_refreshing
+}
+
+/// Beside the field for searching, once something is in it.
+pub fn clear_button() -> Node {
+    button(.Close, "検索をやめる", .Type { query: "" })
+}
+
+priv fn column(move of: Vec<Node>) -> Node {
+    .Column { of: move of, press: .None }
+}
+
+priv fn tabs(chosen: Tab) -> Node {
+    let of: Vec<Node> = []
+    for (tab, icon, name) in [(Tab.Listen, Icon.Headphones, "聴く"), (.Candidates, .Candidates, "候補"), (.Library, .Book, "書庫")] {
+        of.push(.Tab { icon, name: name.clone(), chosen: tab == chosen, press: .Show { tab } })
+    }
+    .Row { of: move of }
+}
+
+/// What is not heard yet, in the order it plays, after what is being made and what could not be.
+priv fn listen_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>) -> Vec<Node> {
+    let scopes = [(Scope.All, "すべて"), (.Sent, "送ったもの"), (.Picked, "おすすめ")]
+    let chips = [Chip { name: name.clone(), chosen: scope == screen.scope, press: .Within { scope } } for (scope, name) in scopes]
+    let rows: Vec<Node> = [.Choice { of: move chips, on: true }]
+    let here = [item.clone() for item in all if in_scope(item, screen.scope)]
+    let making = [item.clone() for item in here if is_in_making(item)]
+    if !making.is_empty() {
+        let icon: Icon = if screen.is_making_open { .Less } else { .More }
+        rows.push(.Row { of: [
+            .Column { of: [words("${making.len()} 件を作っています", .Body, .Primary, 1)], press: .Some(.Making) }
+            .Sign { icon, tone: .Muted }
+        ] })
+        rows.push(.Working)
+    }
+    if screen.is_making_open {
+        for item in making {
+            let state = if item.status == .Queued { "順番待ち" } else { "記事を作っています" }
+            rows.push(unfinished(item, [words(state, .Small, .Primary, 0)]))
+        }
+    }
+    let failed = [item.clone() for item in here if item.status == .Failed]
+    for item in failed {
+        rows.push(failed_row(screen, item))
+    }
+    let unheard = unheard_in(all, screen.scope)
+    for id in unheard {
+        if item_of(all, id) is .Some(item) {
+            rows.push(.Swipe { card: [item_row(item, now, .None)], icon: .Check, behind: "聴いた", away: .Hear { id: id.clone() } })
+        }
+    }
+    if unheard.is_empty() && making.is_empty() && failed.is_empty() {
+        rows.push(words(nothing_here(screen.scope, here.is_empty()), .Body, .Muted, 0))
+    }
+    rows
+}
+
+priv fn nothing_here(scope: Scope, none: bool) -> str {
+    if !none {
+        "まだ聴いていないものはありません。"
+    } else if scope == .Picked {
+        "毎朝、読みそうな投稿やページを選んで、ここに並べます。"
+    } else {
+        "X の投稿を共有メニューから「kataru に送る」で送ると、ここに並びます。"
+    }
+}
+
+/// Every finished post, newest first, or what the search found, best first. Without an answer, as without a signal, it
+/// is the posts the phone has that hold every word.
+priv fn library_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>, zone_sec: i64) -> Vec<Node> {
+    if is_searching(screen) {
+        return [.Spinner]
+    }
+    let done = [item.clone() for item in all if item.status == .Done]
+    let query = wanted(screen)
+    let shown = if query == "" {
+        done
+    } else if screen.found is .Some(found) && found.ids is .Some(ids) {
+        let hits: Vec<contract.Item> = []
+        for id in ids {
+            if item_of(done, id) is .Some(item) {
+                hits.push(item.clone())
+            }
+        }
+        hits
+    } else {
+        [item.clone() for item in done if holds(item, query)]
+    }
+    let rows = [item_row(item, now, .Some(zone_sec)) for item in shown]
+    if rows.is_empty() && query != "" {
+        return [words("見つかりませんでした。", .Body, .Muted, 0)]
+    }
+    if rows.is_empty() {
+        return [words("できた記事がここに並びます。", .Body, .Muted, 0)]
+    }
+    rows
+}
+
+/// A post that could not be made, to try again or to remove.
+priv fn failed_row(screen: Screen, item: contract.Item) -> Node {
+    let retry = Errand.Retry { id: item.id.clone() }
+    let remove = Errand.Remove { id: item.id.clone() }
+    let on = !is_busy(screen, retry) && !is_busy(screen, remove)
+    let name = if item.source is .Some(source) { source.author.clone() } else { item.url.clone() }
+    unfinished(item, [
+        words(item.error ?? "うまく作れませんでした", .Small, .Error, 0)
+        .Row { of: [
+            .Action { words: "もう一度", label: "もう一度作る: $name", on, press: .Retry { id: item.id.clone() } }
+            .Action { words: "消す", label: "消す: $name", on, press: .Remove { id: item.id.clone() } }
+        ] }
+    ])
+}
+
+/// What this morning's pick left out, to have made after all.
+priv fn candidate_rows(screen: Screen) -> Vec<Node> {
+    let .Some(candidates) = screen.candidates else { return not_here(screen.reading) }
+    if candidates.is_empty() {
+        return [words("今は候補がありません。", .Body, .Muted, 0)]
+    }
+    let rows: Vec<Node> = [words("今朝選ばなかったものです。押すと作ります。", .Body, .Muted, 0)]
+    for one in candidates {
+        let is_asked = is_busy(screen, .Ask { url: one.url.clone() })
+        let state: Node = if is_asked { .Spinner } else { .Sign { icon: .Add, tone: .Primary } }
+        rows.push(.Card {
+            of: [column([words(one.title, .Title, .Normal, 3), words(one.author, .Small, .Muted, 1)]), move state]
+            faded: false
+            press: if is_asked { .None } else { .Some(.Ask { url: one.url.clone() }) }
+        })
+    }
+    rows
+}
+
+/// In place of what the server has not given.
+priv fn not_here(reading: Reading) -> Vec<Node> {
+    match reading {
+        .Failed { reason } => [
+            words(reason, .Body, .Error, 0)
+            .Row { of: [.Action { words: "もう一度", label: "もう一度", on: true, press: .Again }] }
+        ]
+        _ => [.Spinner]
+    }
+}
+
+priv fn settings_page(screen: Screen, zone_sec: i64) -> Page {
+    let rows = if screen.settings is .Some(settings) { settings_rows(settings, screen.looked_at, !is_choosing(screen), zone_sec) } else { not_here(screen.reading) }
+    // Also without an answer: the server may be the wrong one.
+    rows.push(.Row { of: [.Action { words: "接続先を変える", label: "接続先を変える", on: true, press: .Reconnect }] })
+    let header: Node = .Row { of: [button(.Back, "戻る", .Back), column([words("設定", .Title, .Normal, 1)])] }
+    Page { header: move header, search: .None, note: [], rows: move rows, article: .None, footer: [] }
+}
+
+/// Whether a post has every word of the query in it.
+priv fn holds(item: contract.Item, query: str) -> bool {
+    let (author, text) = if item.source is .Some(source) { (source.author.clone(), source.text.clone()) } else { ("", "") }
+    let all = "${item.title ?? ""}\n$author\n$text\n${item.note}\n${item.url}".lower()
+    for word in std.text.split(query.lower(), " ") {
+        if !all.contains(word) {
+            return false
+        }
+    }
+    true
+}
+
+/// What the user sent, before it has a title.
+priv fn unfinished(item: contract.Item, state: Vec<Node>) -> Node {
+    let of: Vec<Node> = []
+    if item.source is .Some(source) {
+        of.push(words(source.author, .Small, .Muted, 1))
+        of.push(words(source.text, .Body, .Normal, 2))
+    } else {
+        of.push(words(item.url, .Small, .Muted, 1))
+    }
+    if !std.text.trim(item.note).is_empty() {
+        of.push(words("「${item.note}」", .Small, .Normal, 0))
+    }
+    for node in state {
+        of.push(node.clone())
+    }
+    .Card { of: [column(move of)], faded: false, press: .None }
+}
+
+/// A finished post: a tap opens its article, and the button plays it. With `zone_sec` it has its day, and is faded once
+/// heard.
+priv fn item_row(item: contract.Item, now: Option<Now>, zone_sec: Option<i64>) -> Node {
+    let is_current = now is .Some(playing) && playing.item.id == item.id
+    let sounds = now is .Some(playing) && is_current && playing.is_playing
+    let facts: Vec<str> = []
+    if zone_sec is .Some(sec) && day(item.created_at, sec) is .Some(text) {
+        facts.push(move text)
+    }
+    if item.duration_sec is .Some(sec) && sec > 0 {
+        facts.push(clock(sec))
+    }
+    if item.source is .Some(source) {
+        facts.push(source.author.clone())
+    }
+    let icon: Icon = if sounds { .Sounding } else { .Play }
+    let tone: Tone = if is_current { .Primary } else { .Normal }
+    let of: Vec<Node> = []
+    if has_audio(item) {
+        of.push(.Button { icon, label: "再生", tone: .Primary, large: false, on: true, press: .Play { id: item.id.clone() } })
+    }
+    of.push(column([words(title_of(item), .Title, tone, 2), words(std.text.join(facts, " · "), .Small, .Muted, 1)]))
+    .Card {
+        of: move of
+        faded: item.listened && zone_sec is .Some(_)
+        press: .Some(.Read { id: item.id.clone() })
+    }
+}
+
+/// What to call a post. One that is not finished has no title yet.
+pub fn title_of(item: contract.Item) -> str {
+    if item.title is .Some(title) { title.clone() } else { item.url.clone() }
+}
+
+priv fn article_page(screen: Screen, item: Option<contract.Item>, now: Option<Now>) -> Page {
+    let back = button(.Back, "戻る", .Back)
+    let post = match item {
+        .Some(one) if one.status == .Done => one.clone()
+        _ =>
+        return Page { header: .Row { of: [move back] }, search: .None, note: [], rows: [words("記事が見つかりません", .Body, .Muted, 0)], article: .None, footer: [] }
+    }
+    let footer = if now is .Some(playing) { large_player(playing) } else { [] }
+    let rows: Vec<Node> = if screen.reading is .Here { [] } else { not_here(screen.reading) }
+    let is_sharing = is_busy(screen, .Share { id: post.id.clone() })
+    let header: Vec<Node> = [move back, column([words(title_of(post), .Title, .Normal, 1)])]
+    if has_audio(post) {
+        header.push(button(.Headphones, "聴く", .Play { id: post.id.clone() }))
+    }
+    header.push(button(.Browser, "元の投稿", .Source))
+    header.push(.Button { icon: .Share, label: "共有", tone: .Muted, large: false, on: !is_sharing, press: .Share })
+    Page {
+        header: .Row { of: move header }
+        search: .None
+        note: []
+        rows: move rows
+        article: if screen.reading is .Here { .Some(post.id.clone()) } else { .None }
+        footer: move footer
+    }
+}
+
+priv fn controls(now: Now, large: bool) -> Vec<Node> {
+    let icon: Icon = if now.is_playing { .Pause } else { .Play }
+    let label = if now.is_playing { "止める" } else { "再生" }
+    let speed = speed_name(now.percent)
+    [
+        .Action { words: "${speed}x", label: "速さ ${speed}倍", on: true, press: .Speed }
+        button(.Replay, "15 秒戻る", .Rewind)
+        .Button { icon, label, tone: .Normal, large, on: true, press: .Toggle }
+        .Button { icon: .Next, label: "次へ", tone: .Muted, large: false, on: now.has_next, press: .Next }
+    ]
+}
+
+/// The player under a list.
+priv fn player_bar(now: Now) -> Node {
+    let of: Vec<Node> = [
+        .Inset { of: [.Column { of: [words(title_of(now.item), .Title, .Normal, 1), .Times], press: .Some(.Read { id: now.item.id.clone() }) }] }
+    ]
+    for node in controls(now, false) {
+        of.push(node.clone())
+    }
+    .Row { of: move of }
+}
+
+/// The player under an article.
+priv fn large_player(now: Now) -> Vec<Node> {
+    let of: Vec<Node> = [.Inset { of: [.Times] }]
+    for node in controls(now, true) {
+        of.push(node.clone())
+    }
+    [.Inset { of: [words(title_of(now.item), .Title, .Normal, 1)] }, .Slider, .Row { of: move of }]
+}
+
+/// Like 1.25, and 2 for 200 percent.
+priv fn speed_name(percent: u64) -> str {
+    let part = percent % 100
+    if part == 0 {
+        "${percent / 100}"
+    } else if part % 10 == 0 {
+        "${percent / 100}.${part / 10}"
+    } else {
+        "${percent / 100}.${two_digits(part.to_i64())}"
+    }
+}
+
+priv fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Where the player is, of how much.
+pub fn times(at_sec: i64, whole_sec: i64) -> str {
+    "${clock(at_sec)} / ${clock(whole_sec)}"
+}
+
+/// Seconds as 12:05.
+pub fn clock(sec: i64) -> str {
+    "${sec / 60}:${two_digits(sec % 60)}"
+}
+
+/// The phone's date, as 12/26. None for what is no time.
+priv fn day(stamp: str, zone_sec: i64) -> Option<str> {
+    let .Some(local) = local_time(stamp, zone_sec) else { return .None }
+    .Some("${number(local[5..7])}/${number(local[8..10])}")
+}
+
+/// The phone's date and time, as 12/26 9:05. None for what is no time.
+priv fn moment(stamp: str, zone_sec: i64) -> Option<str> {
+    let .Some(local) = local_time(stamp, zone_sec) else { return .None }
+    .Some("${number(local[5..7])}/${number(local[8..10])} ${number(local[11..13])}:${local[14..16]}")
+}
+
+priv fn local_time(stamp: str, zone_sec: i64) -> Option<str> {
+    let time = try { std.time.parse_rfc3339(stamp)? } catch { std.Malformed => return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: time.ns + zone_sec * 1_000_000_000 }))
+}
+
+/// Without the 0 in front.
+priv fn number(digits: str) -> u64 {
+    std.text.parse_u64(digits) ?? 0
+}

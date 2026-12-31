@@ -1,0 +1,88 @@
+/// What a screen asks of the server, and what comes back for it.
+namespace app
+
+@derive(std.Json, Eq, Show)
+pub enum Errand {
+    Article { id: str }
+    Candidates
+    Settings
+    /// Has the article of a candidate made.
+    Ask { url: str }
+    /// Gives an article its public link.
+    Share { id: str }
+    /// Puts a failed post back in line.
+    Retry { id: str }
+    Remove { id: str }
+    Choose { model: str }
+    /// Searches the articles by meaning and by words.
+    Find { query: str }
+    /// Tries a connection. It goes to that server, not to the one the app talks to.
+    Connect { to: Connection }
+}
+
+@derive(std.Json, Eq, Show)
+pub enum Got {
+    /// The server did it, and this is its answer.
+    Body { text: str }
+    /// Why not, in words to show.
+    Failed { reason: str }
+}
+
+/// A call to the server. `missing` is what a 404 means.
+priv struct Request {
+    method: str
+    path: str
+    body: str
+    missing: str
+}
+
+/// None for an id that is none: any app may name an article to open, and the name goes into an address.
+priv fn request(errand: Errand) -> Option<Request> {
+    let id: Option<str> = match errand {
+        .Article { id } | .Share { id } | .Retry { id } | .Remove { id } => .Some(id.clone())
+        _ => .None
+    }
+    if id is .Some(one) && !contract.is_item_id(one) {
+        return .None
+    }
+    let (method, path, body, missing): (str, str, str, str) = match errand {
+        .Article { id } => ("GET", "/items/$id/article", "", "記事が見つかりません")
+        .Candidates => ("GET", "/candidates", "", "候補が見つかりません")
+        .Settings => ("GET", "/settings", "", "設定が見つかりません")
+        .Ask { url } => ("POST", "/candidates", std.json.encode(contract.Ask { url: url.clone() }), "この候補はもうありません")
+        .Share { id } => ("POST", "/items/$id/share", "", "記事が見つかりません")
+        .Retry { id } => ("POST", "/items/$id/retry", "", "もうありません")
+        .Remove { id } => ("DELETE", "/items/$id", "", "もうありません")
+        .Find { query } => ("GET", "/search?q=${percent(query)}", "", "見つかりません")
+        .Connect => ("GET", "/items", "", "kataru のサーバーではないようです")
+        .Choose { model } => ("POST", "/settings", std.json.encode(contract.Choice { model: model.clone() }), "変えられませんでした")
+    }
+    .Some(Request { method: move method, path: move path, body: move body, missing: move missing })
+}
+
+priv fn percent(text: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+/// Runs in the background, where waiting for the network is allowed.
+pub fn run(errand: Errand) -> Got needs { Api } {
+    let .Some(call) = request(errand) else { return .Failed { reason: "記事が見つかりません" } }
+    let answer = try { Api.ask(call.method, call.path, call.body)? } catch {
+        Offline => return .Failed { reason: "サーバーにつながりません" }
+    }
+    if answer.status >= 200 && answer.status < 300 {
+        return .Body { text: answer.body.clone() }
+    }
+    match answer.status {
+        401 => .Failed { reason: "サーバーの鍵が合いません" }
+        404 => .Failed { reason: call.missing.clone() }
+        500 => .Failed { reason: "サーバーで問題が起きました" }
+        // An answer from in front of the server, as while it restarts, is not one of its own.
+        _ => match (try std.json.decode<contract.Failure>(answer.body)) {
+            .Ok(failure) => .Failed { reason: failure.error.clone() }
+            .Err(_) => .Failed { reason: "サーバーの返事を読めませんでした（HTTP ${answer.status}）" }
+        }
+    }
+}

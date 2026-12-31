@@ -1,0 +1,138 @@
+namespace server
+
+/// Google Cloud, which refuses the first texts with the statuses given and then gives audio that carries the text.
+/// `asked` notes each voice and text.
+priv layer Speaking(statuses: Vec<u16>): clients.Web, Asked {
+    let told: Shared<Mutex<str>> = Shared.new_mutex("")
+    let count: Atomic<u64> = Atomic.new<u64>(0)
+    fn note(what: str) { told.with_mutex { mut all => all.push("$what\n") } }
+    fn seen() -> str { told.with_mutex { mut all => std.mem.replace(mut all, "") } }
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        if ask.url.starts_with("http://metadata.") { return clients.Answer { status: 200, body: std.bytes.of_str("{\"access_token\":\"t\"}") } }
+        let body = std.json.decode_bytes<std.json.Value>(ask.body ?? []) catch { _ => fail .Unreadable }
+        let words = text_member(member(body, "input") ?? .Null, "text") ?? ""
+        let voice = text_member(member(body, "voice") ?? .Null, "name") ?? ""
+        told.with_mutex { mut all => all.push("$voice [$words]\n") }
+        let n = count.fetch_add(1, .AcqRel)
+        if n < statuses.len() && statuses[n] != 200 { return clients.Answer { status: statuses[n], body: [] } }
+        let audio = ""
+        let ogg = if words == "RIFF" { std.bytes.of_str(words).clone() } else { ogg_of(words) }
+        std.enc.push_base64(mut audio, ogg, ogg.len(), .Standard)
+        clients.Answer { status: 200, body: std.bytes.of_str("{\"audioContent\":\"$audio\"}") }
+    }
+}
+
+priv fn a_voice() -> clients.Speaker { .Google(clients.Voice { name: "V", language: "ja-JP", rate: 1.0 }) }
+
+/// What the audio of a script carries, a request in each bracket.
+priv fn heard(script: str) -> str needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
+    let out = ""
+    for words in words_in(make_speech(script, a_voice())?.bytes) { out.push("[$words]") }
+    out
+}
+
+priv fn a(count: u64) -> str { std.text.repeat("あ", count) }
+
+test "sentences are kept short enough for the API, divided where it sounds best" {
+    let cases = [
+        ("${a(50)}、${a(48)}。\n\nはい。", "${a(50)}、${a(48)}。\n\nはい。"),
+        // At the pause nearest the middle.
+        ("${a(5)}、${a(50)}、${a(50)}。", "${a(5)}、${a(50)}。${a(50)}。"),
+        // At the end of a clause before a pause nearer the middle, unless that leaves little.
+        ("${a(34)}して、${a(20)}と、${a(50)}。", "${a(34)}して。${a(20)}と、${a(50)}。"),
+        ("${a(5)}して、${a(50)}と、${a(50)}。", "${a(5)}して、${a(50)}と。${a(50)}。"),
+        ("${a(80)}、${a(80)}、${a(80)}。", "${a(80)}。${a(80)}。${a(80)}。"),
+        // A line break is a pause; a comma in a number is none.
+        ("${a(60)}\n\n${a(60)}", "${a(60)}。${a(60)}"),
+        ("${a(60)} ${a(20)}1,000${a(20)}", "${a(60)}。${a(20)}1,000${a(20)}"),
+        ("${a(90)}？${a(90)}! ${a(90)}", "${a(90)}？${a(90)}! ${a(90)}"),
+        // Without a pause at a space, and without one in the middle.
+        ("${a(40)} ${a(70)}", "${a(40)}。${a(70)}"),
+        (a(120), "${a(60)}。${a(60)}"),
+    ]
+    for (script, want) in cases {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking([]) } { assert heard(script)? == "[$want]" }
+    }
+}
+
+test "words that stand apart are divided with a stop of their own" {
+    let half = std.text.repeat("word ", 30)
+    assert sentences_of("One. Two, three.", 250) == ["One. ", "Two, three."]
+    assert sentences_of("${half}end, $half", 250) == ["${half}end. ", std.text.trim(half).clone()]
+}
+
+/// A speech server of one's own, which answers each time with the status and the sound of the text.
+priv layer Own(status: u16): clients.Web, Asked {
+    let told: Shared<Mutex<str>> = Shared.new_mutex("")
+    fn note(what: str) { told.with_mutex { mut all => all.push("$what\n") } }
+    fn seen() -> str { told.with_mutex { mut all => std.mem.replace(mut all, "") } }
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        let body = std.json.decode_bytes<std.json.Value>(ask.body ?? []) catch { _ => fail .Unreadable }
+        let words = text_member(body, "input") ?? ""
+        told.with_mutex { mut all => all.push("${ask.url} ${words.len()}\n") }
+        clients.Answer { status, body: ogg_of(words) }
+    }
+}
+
+test "a speech server gets the script in smaller parts, whole sentences among them, and is not asked again with shorter ones" {
+    let speaker = clients.Speaker.Server(clients.SpeechServer { url: "http://own/v1", key: .None, model: "m", voice: "v", rate: 1.0 })
+    let script = std.text.repeat("${a(199)}。", 7)
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Own(200) } {
+        assert words_in(make_speech(script, speaker)?.bytes) == [std.text.repeat("${a(199)}。", 5), std.text.repeat("${a(199)}。", 2)]
+        assert Asked.seen() == "http://own/v1/audio/speech 3000\nhttp://own/v1/audio/speech 1200\n"
+    }
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Own(400) } {
+        assert (try make_speech(script, speaker)) is .Err(_)
+        assert Asked.seen().split("\n").len() - 1 == 1
+    }
+}
+
+test "a very long run of blanks does not hold the server up" {
+    // Looked at from each blank, it took minutes.
+    assert sentences_of("a${std.text.repeat("\t", 250_000)}b", OF_GOOGLE.sentence).len() > 2_500
+    assert sentences_of("${a(60)}\t \t${a(60)}", OF_GOOGLE.sentence) == ["${a(60)}\t。", "\t${a(60)}"]
+}
+
+test "a script that is refused is tried with shorter sentences, once" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking([400]) } {
+        assert heard("${a(45)}、${a(45)}。")? == "[${a(45)}。${a(45)}。]"
+        assert Asked.seen() == "V [${a(45)}、${a(45)}。]\nV [${a(45)}。${a(45)}。]\n"
+    }
+    for (statuses, requests) in [([400u16, 400], 2u64), ([500u16, 200], 1u64)] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking(statuses.to_vec()) } {
+            assert (try heard("原稿。")) is .Err(_)
+            assert Asked.seen().split("\n").len() - 1 == requests
+        }
+    }
+}
+
+test "a script over 5,000 bytes is asked for in parts, cut between sentences, and joined" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking([]) } {
+        // 150 bytes each, so 33 fit.
+        let sentence = "${a(49)}。"
+        let script = std.text.repeat(sentence, 40)
+        assert heard(script)? == "[${std.text.repeat(sentence, 33)}][${std.text.repeat(sentence, 7)}]"
+        // 20 ms of the first part, and 15 of the second.
+        let seconds = make_speech(script, a_voice())?.seconds
+        assert seconds > 0.0349 && seconds < 0.0351
+    }
+}
+
+/// Google Cloud where each answer takes so long.
+priv layer Slow(seconds: i64): clients.Web needs { clients.Web, std.sys.Clock } {
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        std.sys.Clock.sleep(std.time.seconds(seconds))
+        clients.Web.ask(ask)?
+    }
+}
+
+test "what is no Ogg Opus is a failure, and so are parts that take too long together" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking([]) } {
+        assert (try heard("RIFF")) == .Err(clients.Error { asked: "speech", why: "not Ogg Opus" })
+        provide { Slow(301) } {
+            // Two answers for each part: the one before it is asked for is the machine's own token.
+            assert heard("原稿。")? == "[原稿。]"
+            assert (try heard(std.text.repeat("${a(49)}。", 40))) == .Err(clients.Error { asked: "speech", why: "took too long" })
+        }
+    }
+}

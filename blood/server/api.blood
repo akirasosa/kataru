@@ -1,0 +1,426 @@
+/// The API the app talks to, and the public pages of the articles shared. What the database alone answers is answered
+/// on the thread that reads the network; what reads long files or asks others goes to the worker.
+namespace server
+
+priv const LIST: u32 = 1
+priv const SUBMIT: u32 = 2
+priv const UPDATE: u32 = 3
+priv const REMOVE: u32 = 4
+priv const RETRY: u32 = 5
+priv const SHARE: u32 = 6
+priv const ARTICLE: u32 = 7
+priv const AUDIO: u32 = 8
+priv const CANDIDATES: u32 = 9
+priv const ASK: u32 = 10
+priv const DEVICES: u32 = 11
+priv const EVENTS: u32 = 12
+priv const PUBLIC: u32 = 13
+priv const ROBOTS: u32 = 14
+priv const SEARCH_ITEMS: u32 = 15
+priv const SETTINGS: u32 = 16
+priv const CHOOSE: u32 = 17
+priv const MCP: u32 = 18
+/// The first of the routes for what else than POST is sent to the MCP server, one for each method.
+priv const MCP_OTHER: u32 = 19
+
+priv const OTHER_METHODS: [http.Method; 4] = [.Get, .Delete, .Put, .Patch]
+
+/// The most of a request's body that is read.
+pub const BODY_BYTES: u64 = 65_536
+
+/// The largest audio file given: an hour of an older item's MP3 is less.
+priv const AUDIO_BYTES: u64 = 33_554_432
+
+/// The longest FCM token taken; real ones are about 160 characters.
+priv const TOKEN_BYTES: u64 = 4_096
+
+/// The most events in one request: the app sends what piled up while offline.
+priv const MOST_EVENTS: u64 = 100
+
+/// The most logged of one value. The app cuts at 4,000 characters itself.
+priv const EVENT_CHARS: u64 = 4_100
+
+/// How many articles the app is told of for one search.
+priv const MOST_RESULTS: u64 = 20
+
+/// The randomness in a public link: it is all that keeps the page from whoever was not given it.
+priv const LINK_BYTES: u64 = 16
+
+/// Lets an assistant given a public link read it. Search engines may fetch the page too, and its noindex keeps it out
+/// of their results: they see that only on a page they may fetch.
+priv const ROBOTS_TXT: str = "User-agent: *\nAllow: /p/\nDisallow: /\n"
+
+/// An answer that is not what was asked for: its status and, in words, why. Without words it has no body.
+priv struct Refusal { status: u16, why: str }
+
+priv fn json(status: u16, body: str) -> http.Response {
+    http.Response.bytes(status, std.bytes.of_str(body).clone()).with_content_type("application/json")
+}
+
+priv fn refusal(no: Refusal) -> http.Response {
+    if no.why.is_empty() { return http.Response.empty(no.status) }
+    json(no.status, std.json.encode(contract.Failure { error: no.why.clone() }))
+}
+
+priv fn done() -> http.Response { json(200, std.json.encode(contract.Done {})) }
+
+/// 201 for an item the request made, 200 for one that was there.
+priv fn added(a: store.Added) -> http.Response { json(if a.created { 201 } else { 200 }, std.json.encode(a.item)) }
+
+priv fn not_found() -> Refusal { Refusal { status: 404, why: "not found" } }
+
+priv fn malformed() -> Refusal { Refusal { status: 400, why: "bad request" } }
+
+/// Why the database did not do what was asked.
+priv fn refused(f: store.Error) -> Refusal needs { std.sys.Stdio, std.sys.Clock } {
+    match f {
+        .NotFound => not_found(),
+        .Processing => Refusal { status: 409, why: "作っている間は消せません" },
+        .NotDone => Refusal { status: 409, why: "まだできていません" },
+        _ => {
+            log(.Error, "the store failed", [("cause", "$f")])
+            Refusal { status: 500, why: "internal error" }
+        },
+    }
+}
+
+priv fn stored<T>(app: App, work: (mut bsqlite.Database) -> Result<T, store.Error>) -> T
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal }
+{
+    app.stored(work) catch { f => fail refused(f) }
+}
+
+priv fn sent<T: std.Json>(req: http.Request) -> T fails { Refusal } {
+    std.json.decode_bytes<T>(req.body_bytes()) catch { _ => fail malformed() }
+}
+
+/// Compared as hashes, so that the time taken tells nothing of the key, its length included.
+priv fn same_secret(given: str, key: str) -> bool {
+    let a = std.crypto.sha256(std.bytes.of_str(given))
+    let b = std.crypto.sha256(std.bytes.of_str(key))
+    std.crypto.ct_eq_fixed(a, b)
+}
+
+/// A path as it is logged. A public link opens its article without the key, and the router takes other spellings of
+/// /p/ too, so only the paths known to be harmless are logged as they are.
+priv fn shown(path: str) -> str {
+    if path.starts_with("/p/") { return "/p/…" }
+    if path == "/robots.txt" || path == "/mcp" { return path.clone() }
+    if !path.starts_with("/api/") { return "…" }
+    for b in std.bytes.of_str(path) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '_'
+        if !plain { return "…" }
+    }
+    path.clone()
+}
+
+/// Letters, digits, dots and hyphens, and maybe a port: the site name Caddy answered for.
+priv fn is_host(host: str) -> bool {
+    let name: u64 = 0
+    let digits: u64 = 0
+    let in_port = false
+    for b in std.bytes.of_str(host) {
+        let digit = b >= '0' && b <= '9'
+        if in_port {
+            if !digit { return false }
+            digits += 1
+        } else if b == ':' && name > 0 {
+            in_port = true
+        } else if digit || b == '.' || b == '-' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            name += 1
+        } else {
+            return false
+        }
+    }
+    name > 0 && (!in_port || digits > 0)
+}
+
+/// What a request is refused with whatever its body says.
+priv fn turned_away(app: App, route: u32, req: http.Request) -> Option<Refusal> {
+    match route {
+        PUBLIC | ROBOTS => .None,
+        _ if route == http.NO_ROUTE => .Some(not_found()),
+        _ if route >= MCP => if same_secret(req.bearer() ?? "", app.keys.search) { .None } else { .Some(Refusal { status: 401, why: "" }) },
+        _ => if same_secret(req.bearer() ?? "", app.keys.api) { .None } else { .Some(Refusal { status: 401, why: "unauthorized" }) },
+    }
+}
+
+/// Whether the worker's threads answer it.
+priv fn is_slow(route: u32) -> bool {
+    match route {
+        ARTICLE | AUDIO | PUBLIC | SEARCH_ITEMS | MCP => true,
+        _ => false,
+    }
+}
+
+/// What a request is refused with before its body is read, so that someone without the key cannot hold a connection open
+/// by sending one slowly, and before it waits in line for a worker, so that such requests cannot fill the line. Any other is
+/// left to `answer`, which can keep its connection for the next.
+priv fn turned_away_early(app: App, route: u32, req: http.Request) -> Option<Refusal> {
+    let has_body = req.head.chunked || req.head.content_length != 0
+    if !has_body && !is_slow(route) { return .None }
+    if turned_away(app, route, req) is .Some(no) { return .Some(no) }
+    if !has_body { return .None }
+    if route == PUBLIC || route == ROBOTS { .Some(Refusal { status: 413, why: "no body is read here" }) } else { .None }
+}
+
+/// Logs a request with what it was answered.
+priv fn answered(req: http.Request, move reply: http.Response) -> http.Response needs { std.sys.Clock, std.sys.Stdio } {
+    log(.Info, "request", [("method", http.method_name(req.method())), ("path", shown(std.text.from_utf8_lossy(req.path()))), ("status", "${reply.status}")])
+    reply
+}
+
+/// The answer to any request, on whichever thread.
+priv fn answer(app: App, route: u32, req: http.Request) -> http.Outcome needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let reply = match turned_away(app, route, req) {
+        .Some(no) => refusal(no),
+        .None => routed(app, route, req) catch { no => refusal(no) },
+    }
+    .Reply(answered(req, reply))
+}
+
+priv fn routed(app: App, route: u32, req: http.Request) -> http.Response needs { clients.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal } {
+    match route {
+        LIST => list(app)?,
+        SUBMIT => submit(app, sent<contract.Submission>(req)?.text)?,
+        UPDATE => {
+            let id = item_id(req)?
+            let update = sent<contract.Update>(req)?
+            let item = stored(app) { mut db => try { match update.listened { .Some(yes) => store.set_listened(mut db, id, yes)?, .None => store.get_item(mut db, id)? } } }?
+            json(200, std.json.encode(item))
+        },
+        REMOVE => {
+            let id = item_id(req)?
+            stored(app) { mut db => try store.remove_item(mut db, app.items_dir, id) }?
+            done()
+        },
+        RETRY => {
+            let id = item_id(req)?
+            let item = stored(app) { mut db => try store.retry(mut db, id) }?
+            let _ = app.queued.try_send(())
+            json(200, std.json.encode(item))
+        },
+        SHARE => share(app, item_id(req)?, req.header("host") ?? "")?,
+        ARTICLE => {
+            let id = item_id(req)?
+            let item = stored(app) { mut db => try store.get_item(mut db, id) }?
+            article(app, item)? ?? fail Refusal { status: 404, why: "no article" }
+        },
+        AUDIO => audio(app, item_id(req)?, req)?,
+        CANDIDATES => candidates(app)?,
+        ASK => ask(app, sent<contract.Ask>(req)?.url)?,
+        DEVICES => {
+            let token = sent<contract.Device>(req)?.token
+            if token.is_empty() || token.len() > TOKEN_BYTES { fail Refusal { status: 400, why: "bad token" } }
+            stored(app) { mut db => try store.add_device(mut db, token) }?
+            done()
+        },
+        EVENTS => {
+            record(sent<contract.Events>(req)?)?
+            done()
+        },
+        PUBLIC => {
+            let share_id = req.param(0) ?? ""
+            let item = stored(app) { mut db => try store.shared_item(mut db, share_id) }?
+            let page = article(app, item)? ?? fail not_found()
+            page.with_header("x-robots-tag", "noindex").with_header("referrer-policy", "no-referrer")
+        },
+        ROBOTS => http.Response.text(200, ROBOTS_TXT.clone()),
+        SEARCH_ITEMS => results(app, req)?,
+        SETTINGS => json(200, std.json.encode(settings(app)?)),
+        CHOOSE => {
+            let model = sent<contract.Choice>(req)?.model
+            if !models_offered(app)?.any({ m => m.id == model }) { fail Refusal { status: 400, why: "使えないモデルです" } }
+            stored(app) { mut db => try store.choose_model(mut db, model) }?
+            json(200, std.json.encode(contract.Choice { model }))
+        },
+        _ if route != http.NO_ROUTE => answer_mcp(app, req),
+        _ => fail not_found(),
+    }
+}
+
+/// The models the worker keeps. Without any, it is woken to ask the agents again, and the app is told why the last try
+/// gave none: a request does not wait for an agent, which may take minutes to answer.
+priv fn models_offered(app: App) -> Vec<store.Model> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal } {
+    let kept = stored(app) { mut db => try store.kept_models(mut db) }?
+    if !kept.is_empty() { return kept }
+    let _ = app.queued.try_send(())
+    let why = app.seen.with_mutex { mut seen => seen.no_models.clone() } ?? fail Refusal { status: 502, why: "モデルの一覧をまだ調べています" }
+    fail Refusal { status: 502, why: "モデルの一覧を取れませんでした: $why" }
+}
+
+/// What the app shows of the agents.
+priv fn settings(app: App) -> contract.Settings needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal } {
+    let offered = models_offered(app)?
+    let model = model_used(app) catch { f => fail refused(f) }
+    let last = stored(app) { mut db => try store.last_run(mut db, UPDATE_JOB) }?
+    contract.Settings {
+        model,
+        models: offered.map { m => contract.Model { id: m.id.clone(), agent: agents.agent_of(m.id), name: m.name.clone(), effort: m.effort.clone() } },
+        agy_version: app.seen.with_mutex { mut seen => seen.agy_version.clone() },
+        agy_checked_at: last.at,
+        agy_update_error: last.error,
+    }
+}
+
+/// The item a path names. What is no item's id is refused here, for ids name folders.
+priv fn item_id(req: http.Request) -> str fails { Refusal } {
+    let id = req.param(0) ?? ""
+    if !contract.is_item_id(id) { fail not_found() }
+    id.clone()
+}
+
+priv fn results(app: App, req: http.Request) -> http.Response needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Refusal } {
+    let asked: Option<str> = { .Some(std.url.query_param(std.text.from_utf8_lossy(req.query()), "q")?) } catch {
+        NotFound {} => .None,
+        std.Malformed => fail malformed(),
+    }
+    let query = text.trimmed(asked ?? "")
+    let results: Vec<contract.Hit> = []
+    if !query.is_empty() {
+        let made = search(app, query, MOST_RESULTS) catch { f => fail refused(f) }
+        for one in made.found { results.push(contract.Hit { id: one.item.id.clone(), score: (one.score * 10_000.0).round() / 10_000.0 }) }
+    }
+    json(200, std.json.encode(contract.Hits { results }))
+}
+
+/// Written one item at a time, not to hold the whole list twice.
+priv fn list(app: App) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal } {
+    let out = stored(app) { mut db => try {
+        let out = "{\"items\":["
+        store.each_item(mut db) { item =>
+            if !out.ends_with("[") { out.push(",") }
+            out.push(std.json.encode(item))
+        }?
+        out.push("]}")
+        out
+    } }?
+    json(200, out)
+}
+
+priv fn submit(app: App, words: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal } {
+    let post = text.sent_post(words) ?? fail Refusal { status: 400, why: "X の投稿の URL が見つかりません" }
+    let new = store.NewItem { url: post.url.clone(), status_id: .Some(post.id.clone()), note: post.note.clone() }
+    let made = stored(app) { mut db => try store.submit(mut db, new) }?
+    if made.created {
+        // Full means that so many wait that one more preview does not matter.
+        let _ = app.sent.try_send(Sent { id: made.item.id.clone(), status_id: post.id.clone() })
+        let _ = app.queued.try_send(())
+    }
+    added(made)
+}
+
+priv fn share(app: App, id: str, host: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal } {
+    if !is_host(host) { fail Refusal { status: 400, why: "bad host" } }
+    let secret = std.sys.Random.bytes(LINK_BYTES) catch { _ => fail refused(.NoDigits) }
+    let share_id = ""
+    std.enc.push_base64(mut share_id, secret, secret.len(), .UrlNoPad)
+    json(200, std.json.encode(stored(app) { mut db => try store.share_item(mut db, id, "https://$host", share_id) }?))
+}
+
+/// The article as a page, from those kept or made now; none when there is no article.
+priv fn article(app: App, item: contract.Item) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal } {
+    let title = item.title ?? ""
+    let now = std.sys.Clock.wall().ns
+    let kept = app.pages.with_mutex { mut all => all.find(item.id, title, now) }
+    let html = match move kept {
+        .Some(html) => html,
+        .None => {
+            let markdown = store.read_article(app.items_dir, item.id) catch { f => fail refused(f) }
+            let .Some(words) = markdown else { return .None }
+            let made = page.article_page(title, words, app.reader.language)
+            app.pages.with_mutex { mut all => all.keep(item.id, title, now, made) }
+            made
+        },
+    }
+    .Some(http.Response.bytes(200, html).with_content_type("text/html; charset=utf-8")
+        .with_header("content-security-policy", page.ARTICLE_POLICY).with_header("x-content-type-options", "nosniff"))
+}
+
+/// Answers a Range as the player asks for one.
+priv fn audio(app: App, id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal } {
+    let item = stored(app) { mut db => try store.get_item(mut db, id) }?
+    let name = store.audio_name(app.items_dir, item.id) ?? fail Refusal { status: 404, why: "no audio" }
+    let folder = std.path.OsPath.from_str("${app.items_dir}/${item.id}")
+    let reply = http.serve_file(folder, "/$name", req, http.FileOptions { index: .None, max_buffered_bytes: AUDIO_BYTES })
+    if reply.status == 404 { fail Refusal { status: 404, why: "no audio" } }
+    reply
+}
+
+/// What names an item whichever way it was linked: a post's id, or a page's URL.
+priv fn known_by(url: str) -> str { text.post_id(url) ?? url.clone() }
+
+priv fn candidates(app: App) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal } {
+    let left = stored(app) { mut db => try {
+        let known: std.SecureMap<str, ()> = std.SecureMap.new() catch { _ => fail store.Error.NoDigits }
+        store.each_item(mut db) { item => known.insert(item.status_id.clone() ?? item.url.clone(), ()) }?
+        let all = store.candidates(mut db)?
+        [contract.Candidate { url: c.url.clone(), title: c.title.clone(), author: c.author.clone() } for c in all if !known.contains(known_by(c.url))]
+    } }?
+    json(200, std.json.encode(contract.Candidates { candidates: left }))
+}
+
+/// Only one the pick found is taken, so an agent never reads a page no source gave.
+priv fn ask(app: App, url: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal } {
+    let made: Option<store.Added> = stored(app) { mut db => try {
+        let asked: Option<store.Added> = .None
+        for c in store.candidates(mut db)? {
+            if c.url != url { continue }
+            asked = .Some(store.add_asked(mut db, item_for(c, .None))?)
+            break
+        }
+        asked
+    } }?
+    let added_now = made ?? fail Refusal { status: 404, why: "この候補はもうありません" }
+    let _ = app.queued.try_send(())
+    added(added_now)
+}
+
+/// Logs what the app saw, each field under a prefix so that none can pass for one of the log's own.
+priv fn record(seen: contract.Events) needs { std.sys.Stdio, std.sys.Clock } fails { Refusal } {
+    if seen.events.len() > MOST_EVENTS { fail Refusal { status: 400, why: "bad events" } }
+    for event in seen.events {
+        let .Object { keys, values } = event else { continue }
+        let told: Vec<(str, str)> = []
+        for i in 0..keys.len() {
+            let value = if values[i] is .Str { value } { value.clone() } else { std.json.encode(values[i]) }
+            told.push(("app.${keys[i]}", text.both_ends(value, EVENT_CHARS)))
+        }
+        log(.Info, "app event", told)
+    }
+}
+
+pub layer Routes(app: App): http.Exchange needs { clients.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/api/items", LIST, .Discard)?
+        b.add_with_plan(.Post, "/api/items", SUBMIT, .Buffer {})?
+        b.add_with_plan(.Post, "/api/items/{id}", UPDATE, .Buffer {})?
+        b.add_with_plan(.Delete, "/api/items/{id}", REMOVE, .Buffer {})?
+        b.add_with_plan(.Post, "/api/items/{id}/retry", RETRY, .Buffer {})?
+        b.add_with_plan(.Post, "/api/items/{id}/share", SHARE, .Buffer {})?
+        b.add_with_plan(.Get, "/api/items/{id}/article", ARTICLE, .Worker {})?
+        b.add_with_plan(.Get, "/api/items/{id}/audio", AUDIO, .Worker {})?
+        b.add_with_plan(.Get, "/api/candidates", CANDIDATES, .Discard)?
+        b.add_with_plan(.Post, "/api/candidates", ASK, .Buffer {})?
+        b.add_with_plan(.Post, "/api/devices", DEVICES, .Buffer {})?
+        b.add_with_plan(.Post, "/api/events", EVENTS, .Buffer {})?
+        b.add_with_plan(.Get, "/p/{share_id}", PUBLIC, .Worker {})?
+        b.add_with_plan(.Get, "/robots.txt", ROBOTS, .Buffer {})?
+        b.add_with_plan(.Get, "/api/search", SEARCH_ITEMS, .Worker {})?
+        b.add_with_plan(.Get, "/api/settings", SETTINGS, .Discard)?
+        b.add_with_plan(.Post, "/api/settings", CHOOSE, .Buffer {})?
+        b.add_with_plan(.Post, "/mcp", MCP, .Worker {})?
+        for i in 0..OTHER_METHODS.len() { b.add_with_plan(OTHER_METHODS[i], "/mcp", MCP_OTHER + i.to_u32(), .Buffer {})? }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match turned_away_early(app, meta.route_id, req) { .Some(no) => .Reply(answered(req, refusal(no))), .None => .Proceed }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { answer(app, meta.route_id, req) }
+}
+
+/// The routes that read long files or ask others, on the worker's threads.
+pub layer SlowRoutes(app: App): http.WorkerHandler needs { clients.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { answer(app, meta.route_id, req) }
+}

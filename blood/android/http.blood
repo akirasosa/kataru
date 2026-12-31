@@ -1,0 +1,138 @@
+/// The server's API by Android's own HTTP client, which knows the phone's certificates and networks.
+namespace android
+
+priv const HTTP: std.ffi.CStr = c"java/net/HttpURLConnection"
+priv const INPUT: std.ffi.CStr = c"java/io/InputStream"
+priv const FILE: std.ffi.CStr = c"java/io/File"
+priv const OUTPUT: std.ffi.CStr = c"java/io/OutputStream"
+
+priv const CONNECT_MS: u64 = 5000
+/// How long to wait for an answer. The user waits for the words that a shared post ends in, and a slow network leaves
+/// it to a later try.
+priv const SHORT_MS: u64 = 8000
+/// The server may ask others first: the settings come from the agents.
+priv const LONG_MS: u64 = 30_000
+priv const PART: u64 = 65536
+
+/// `wait_ms` is for an answer.
+pub layer Api(j: jni.Jni, to: app.Connection, wait_ms: u64): app.Api needs { jni.Vm, std.Unsafe } {
+    fn ask(method: str, path: str, body: str) -> app.Answer fails { app.Offline } {
+        let c = open(j, to, path, wait_ms)
+        j.do(c, jni.method(HTTP, c"setRequestMethod", c"(Ljava/lang/String;)V"), [j.text(method)])
+        if !body.is_empty() {
+            j.do(c, jni.method(HTTP, c"setDoOutput", c"(Z)V"), [1])
+            put_header(j, c, "Content-Type", "application/json")
+            let out = j.object(c, jni.method(HTTP, c"getOutputStream", c"()Ljava/io/OutputStream;"), [])
+            let b = std.bytes.of_str(body)
+            let bytes = j.bytes(b[0..b.len()])
+            if out == 0 || bytes == 0 {
+                // Without its body the server would refuse for good what it would have taken.
+                fail app.Offline {}
+            }
+            j.do(out, jni.method(OUTPUT, c"write", c"([B)V"), [bytes])
+            j.do(out, jni.method(OUTPUT, c"close", c"()V"), [])
+        }
+        let status = j.int(c, jni.method(HTTP, c"getResponseCode", c"()I"), []).to_i64()
+        let from = if status < 400 { c"getInputStream" } else { c"getErrorStream" }
+        let text = if status > 0 { read_all(j, j.object(c, jni.method(HTTP, from, c"()Ljava/io/InputStream;"), [])) } else { "" }
+        j.do(c, jni.method(HTTP, c"disconnect", c"()V"), [])
+        if status <= 0 {
+            fail app.Offline {}
+        }
+        app.Answer { status, body: move text }
+    }
+    fn download(path: str, file: str) -> bool fails { app.Offline } {
+        let c = open(j, to, path, wait_ms)
+        let status = j.int(c, jni.method(HTTP, c"getResponseCode", c"()I"), [])
+        let got = status == 200 && save(j, c, "$file.part")
+        j.do(c, jni.method(HTTP, c"disconnect", c"()V"), [])
+        if status > 0 && status != 200 {
+            jni.note("$path was not given: HTTP $status")
+            return false
+        }
+        let part = java_file(j, "$file.part")
+        if !got || !j.yes(part, jni.method(FILE, c"renameTo", c"(Ljava/io/File;)Z"), [java_file(j, file)]) {
+            fail app.Offline {}
+        }
+        true
+    }
+}
+
+priv fn java_file(j: jni.Jni, path: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    j.make(FILE, c"(Ljava/lang/String;)V", [j.text(path)])
+}
+
+/// Writes the answer down as it comes. False if it broke off.
+priv fn save(j: jni.Jni, c: u64, file: str) -> bool needs { jni.Vm, std.Unsafe } {
+    let from = j.object(c, jni.method(HTTP, c"getInputStream", c"()Ljava/io/InputStream;"), [])
+    let to = j.make(c"java/io/FileOutputStream", c"(Ljava/lang/String;)V", [j.text(file)])
+    let part = j.bytes(Vec.filled(PART, 0u8).view_of())
+    let whole = 0i64
+    let n = 0i32
+    loop {
+        // -1 at the end, and 0 when it fails.
+        n = j.int(from, jni.method(INPUT, c"read", c"([B)I"), [part])
+        if n <= 0 {
+            break
+        }
+        j.do(to, jni.method(OUTPUT, c"write", c"([BII)V"), [part, 0, n.to_u64()])
+        whole += n.to_i64()
+    }
+    j.do(from, jni.method(INPUT, c"close", c"()V"), [])
+    j.do(to, jni.method(OUTPUT, c"close", c"()V"), [])
+    // A full disk shows only here.
+    n == -1 && j.long(java_file(j, file), jni.method(FILE, c"length", c"()J"), []) == whole
+}
+
+/// A connection to what the server has at `path`, with the key.
+priv fn open(j: jni.Jni, to: app.Connection, path: str, wait_ms: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let url = j.make(c"java/net/URL", c"(Ljava/lang/String;)V", [j.text(address_of(to, path))])
+    let c = j.object(url, jni.method(c"java/net/URL", c"openConnection", c"()Ljava/net/URLConnection;"), [])
+    j.do(c, jni.method(HTTP, c"setConnectTimeout", c"(I)V"), [CONNECT_MS])
+    j.do(c, jni.method(HTTP, c"setReadTimeout", c"(I)V"), [wait_ms])
+    put_header(j, c, "Authorization", pass_of(to))
+    c
+}
+
+/// The server the app talks to: the one typed on this phone, or the one in the APK, where `scripts/build-blood-app` puts it.
+priv fn connection_of(j: jni.Jni, context: u64) -> app.Connection needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    app.connection(files_of(j, context), app.Connection { address: asset(j, context, "url"), key: asset(j, context, "token") })
+}
+
+/// `path` is what follows /api.
+priv fn address_of(to: app.Connection, path: str) -> str {
+    "${to.address}/api$path"
+}
+
+/// What the server asks for in the header Authorization.
+priv fn pass_of(to: app.Connection) -> str {
+    "Bearer ${to.key}"
+}
+
+priv fn put_header(j: jni.Jni, c: u64, name: str, value: str) needs { jni.Vm, std.Unsafe } {
+    j.do(c, jni.method(HTTP, c"setRequestProperty", c"(Ljava/lang/String;Ljava/lang/String;)V"), [j.text(name), j.text(value)])
+}
+
+/// A file that the build put in the APK, less the line's end.
+priv fn asset(j: jni.Jni, context: u64, name: str) -> str needs { jni.Vm, std.Unsafe } {
+    let assets = j.object(context, jni.method(CONTEXT, c"getAssets", c"()Landroid/content/res/AssetManager;"), [])
+    let sig = c"(Ljava/lang/String;)Ljava/io/InputStream;"
+    let stream = j.object(assets, jni.method(c"android/content/res/AssetManager", c"open", sig), [j.text(name)])
+    std.text.trim(read_all(j, stream))
+}
+
+/// What is left in a Java stream, which it closes.
+priv fn read_all(j: jni.Jni, stream: u64) -> str needs { jni.Vm, std.Unsafe } {
+    let all = std.bytes.Bytes.with_capacity(PART)
+    let part = j.bytes(Vec.filled(PART, 0u8).view_of())
+    while stream != 0 {
+        // -1 at the end, and 0 when it fails.
+        let n = j.int(stream, jni.method(INPUT, c"read", c"([B)I"), [part])
+        if n <= 0 {
+            break
+        }
+        all.push_bytes(j.read_bytes(part, n.to_u64()).view_of())
+    }
+    j.do(stream, jni.method(INPUT, c"close", c"()V"), [])
+    std.text.from_utf8_lossy(all.view_of())
+}

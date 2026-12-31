@@ -1,0 +1,206 @@
+/// Finds the articles about a query, for the app and for the user's agents alike. docs/research/reranking.md has the
+/// measurements behind each number here.
+///
+/// The first stage ranks every article by meaning plus the share of the query's words it has. A judge then reads the
+/// best few and keeps those about the query. Without the judge a fixed cut on the first stage's score stands in, and
+/// without the meaning the words alone rank. After those come the other articles that have every word of the query,
+/// whatever the judge thinks: a lone word such as a product's name may mean another subject to it.
+namespace server
+
+/// Whose vectors these are among those kept.
+priv const SEARCH: str = "search"
+
+/// The share of the score that comes from the query's words found in the article.
+priv const WORD_WEIGHT: f64 = 0.2
+
+/// The first stage's cut when there is no judge. Queries about nothing in the articles topped out at 0.55 to 0.62, and
+/// real hits scored 0.69 and up.
+priv const MIN_SCORE: f64 = 0.65
+
+/// Taken for the cosine of an article that has no vector yet: what one about something else has at most.
+priv const UNKNOWN_MEANING: f64 = 0.6
+
+/// How many of the first stage's best the judge reads: every right article was among the top 5.
+priv const JUDGED: u64 = 5
+
+/// The judge's cut: right articles scored 0.52 or more, unanswerable queries at most 0.27.
+priv const JUDGE_MIN: f64 = 0.5
+
+/// How much of an article is embedded; the model reads at most 8,192 tokens.
+priv const EMBEDDED_CHARS: u64 = 6_000
+
+/// How much of a query is searched for. Every word is looked for in every article, and all of it is sent outside.
+priv const QUERY_CHARS: u64 = 200
+
+priv const SNIPPET_CHARS: u64 = 200
+priv const SNIPPET_LEAD: u64 = 60
+
+/// An article found.
+pub struct Found {
+    pub item: contract.Item
+    /// The judge's, or else the first stage's: the two do not compare.
+    pub score: f64
+    /// The part of the article around the query's words.
+    pub snippet: str
+}
+
+pub struct Search {
+    /// Best first.
+    pub found: Vec<Found>
+    /// The stages that could not be used, or not for every article, in words for the agent.
+    pub missing: Vec<str>
+}
+
+/// An article as the first stage sees it. Its text is let go once it is scored, for all of them at once are large.
+@derive(Copy)
+priv struct Ranked {
+    /// Its place among the items.
+    place: u64
+    score: f64
+    has_all_words: bool
+    is_named: bool
+}
+
+priv fn share_in(lower: str, words: [str]) -> f64 {
+    if words.is_empty() { return 0.0 }
+    let n: u64 = 0
+    for w in words { if lower.contains(w) { n += 1 } }
+    n.to_f64() / words.len().to_f64()
+}
+
+/// gemini-embedding-2 takes the task as a prefix.
+priv fn embedded_of(title: str, article: str) -> str {
+    "title: ${if title.is_empty() { "none" } else { title }} | text: ${text.first_chars(article, EMBEDDED_CHARS)}"
+}
+
+priv fn hash_of(words: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(words))) }
+
+/// About 200 characters of the article around the first of the query's words it has.
+priv fn snippet_of(article: str, words: [str]) -> str {
+    let flat = std.text.with_capacity(article.len())
+    for line in article.split("\n") {
+        if text.trimmed(line).is_empty() || line.starts_with("#") { continue }
+        if !flat.is_empty() { flat.push(" ") }
+        flat.push(line)
+    }
+    let lower = std.text.lower(flat)
+    let first: Option<u64> = .None
+    for w in words {
+        if (try std.text.find(lower, w)) is .Ok(at) { first = .Some(std.num.min<u64>(first ?? at, at)) }
+    }
+    // Counted in characters, for a letter's small form can take more or fewer bytes.
+    let before = match first { .Some(at) => text.count_chars(lower[0..at]), .None => 0 }
+    let start = std.u64.saturating_sub(before, SNIPPET_LEAD)
+    let rest = flat[text.chars_end(flat, start)..]
+    "${if start > 0 { "…" } else { "" }}${text.first_chars(rest, SNIPPET_CHARS)}…"
+}
+
+/// Orders scores from the highest.
+priv fn highest_first(a: f64, b: f64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+/// The cosine of the query with each text that has a vector, by the text's hash.
+priv fn cosines(mut db: bsqlite.Database, asked: [f64]) -> Map<str, f64> needs { std.sys.Fs } fails { store.Error } {
+    let out: Map<str, f64> = Map.new()
+    store.each_vector(mut db, SEARCH) { hash, vector =>
+        let sum: f64 = 0.0
+        for i in 0..std.num.min<u64>(asked.len(), vector.len()) { sum += asked[i] * vector[i] }
+        out.insert(hash.clone(), sum)
+    }?
+    out
+}
+
+priv fn score_of(app: App, keys: clients.Cloudflare, query: str, item: contract.Item) -> f64 from {} needs { clients.Web, std.sys.Fs } fails { clients.Error } {
+    let article = store.read_article(app.items_dir, item.id) catch { f => fail clients.Error { asked: "an article", why: "$f" } }
+    clients.relevance(keys, query, item.title ?? "", article ?? "")?
+}
+
+/// What the judge gives each of the first stage's best, in their order. One failure fails it all: a partial judging
+/// would drop articles unread.
+priv fn judged(app: App, keys: clients.Cloudflare, query: str, items: [contract.Item], best: [Ranked]) -> Vec<f64>
+    needs { clients.Web, std.sys.Fs, std.tasks.Tasks } fails { clients.Error }
+{
+    let scores = std.tasks.for_n_bounded(best.len(), JUDGED) { i => try score_of(app, keys, query, items[best[i].place]) }
+    let out: Vec<f64> = []
+    for s in move scores { out.push((move s)?) }
+    out
+}
+
+pub fn search(app: App, asked: str, limit: u64) -> Search
+    needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { store.Error }
+{
+    let query = text.first_chars(text.trimmed(asked), QUERY_CHARS).clone()
+    let items = app.stored() { mut db => try store.done_items(mut db) }?
+    let words = text.words_of(std.text.lower(query))
+    let missing: Vec<str> = []
+    let ranked: Vec<Ranked> = []
+    let hashes: Vec<str> = []
+    for place in 0..items.len() {
+        let item = items[place].clone()
+        let .Some(article) = store.read_article(app.items_dir, item.id)? else { continue }
+        let title = item.title ?? ""
+        let share = share_in(std.text.lower("$title\n${item.note}\n$article"), words)
+        hashes.push(hash_of(embedded_of(title, article)))
+        ranked.push(Ranked { place, score: WORD_WEIGHT * share, has_all_words: share == 1.0, is_named: share_in(std.text.lower(title), words) == 1.0 })
+    }
+    if ranked.is_empty() { return Search { found: [], missing } }
+
+    let by_meaning = match (try clients.embed_search(app.keys.gemini, query)) {
+        .Ok(vector) => {
+            let known = app.stored() { mut db => try cosines(mut db, vector) }?
+            let lacks_some = false
+            for i in 0..ranked.len() {
+                let cosine = known.lookup(hashes[i])
+                if cosine is .None { lacks_some = true }
+                ranked[i].score += cosine ?? UNKNOWN_MEANING
+            }
+            if lacks_some { missing.push("意味をまだ比べられない記事がある") }
+            true
+        },
+        .Err(e) => {
+            log(.Warn, "search ranks by words alone", [("cause", e.words())])
+            missing.push("Gemini で意味を比べられなかった")
+            // The words are all there is, so an article with none of them does not match.
+            ranked = ranked.filter { r => r.score > 0.0 }
+            false
+        },
+    }
+    ranked.sort_by { a, b => highest_first(a.score, b.score) }
+
+    let chosen: Vec<(u64, f64)> = []
+    let judging: Option<Vec<f64>> = .None
+    if app.keys.judge is .Some(keys) && !ranked.is_empty() {
+        let best = ranked[0..std.num.min<u64>(JUDGED, ranked.len())]
+        match (try judged(app, keys, query, items, best)) {
+            .Ok(scores) => {
+                for i in 0..best.len() { if scores[i] >= JUDGE_MIN { chosen.push((best[i].place, scores[i])) } }
+                chosen.sort_by { a, b => highest_first(a.1, b.1) }
+                judging = .Some(scores)
+            },
+            .Err(e) => {
+                log(.Warn, "search goes on without its judge", [("cause", e.words())])
+                missing.push("Workers AI で判定できなかった")
+            },
+        }
+    }
+    let kept = chosen.len()
+    if judging is .None {
+        for r in ranked { if !by_meaning || r.score >= MIN_SCORE { chosen.push((r.place, r.score)) } }
+    }
+    let taken: Set<u64> = Set.new()
+    for c in chosen { let _ = taken.insert(c.0) }
+    for is_named in [true, false] {
+        for r in ranked { if r.has_all_words && r.is_named == is_named && !taken.contains(r.place) { chosen.push((r.place, r.score)) } }
+    }
+
+    let found: Vec<Found> = []
+    for i in 0..std.num.min<u64>(limit, chosen.len()) {
+        let item = items[chosen[i].0].clone()
+        let article = store.read_article(app.items_dir, item.id)? ?? ""
+        found.push(Found { item, score: chosen[i].1, snippet: snippet_of(article, words) })
+    }
+    // The scores tell why an article is missing. What was searched for stays out of the log.
+    if judging is .Some(scores) { log(.Info, "judged a search", [("scores", "$scores"), ("kept", "$kept"), ("returned", "${found.len()}")]) }
+    Search { found, missing }
+}

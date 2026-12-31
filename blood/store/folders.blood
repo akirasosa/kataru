@@ -1,0 +1,27 @@
+/// Each item's folder, holding its article.md and audio.ogg once it is done. The audio of older items is an audio.mp3.
+namespace store
+
+/// The article's Markdown; none before there is one.
+pub fn read_article(items_dir: str, id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read("$items_dir/$id/article.md") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail .Disk,
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// The name of the audio's file; none before there is one.
+pub fn audio_name(items_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    for name in ["audio.ogg", "audio.mp3"] {
+        if (try std.sys.Fs.stat("$items_dir/$id/$name")) is .Ok(_) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// Puts a finished item's files in its folder. Each takes its place whole, and the article last: where there is one,
+/// there is its audio, if it has any.
+pub fn keep_article(items_dir: str, id: str, article: str, audio: Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$items_dir/$id")?
+    if audio is .Some(sound) { std.sys.Fs.write("$items_dir/$id/audio.ogg", sound)? }
+    std.sys.Fs.write("$items_dir/$id/article.md", std.bytes.of_str(article).clone())?
+}

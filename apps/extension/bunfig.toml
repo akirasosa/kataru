@@ -1,0 +1,15 @@
+[install]
+exact = true
+
+[fmt]
+printWidth = 120
+
+[lint.categories]
+correctness = "error"
+suspicious = "error"
+perf = "error"
+
+[[lint.overrides]]
+# What a browser gives its extensions.
+files = ["src/**"]
+globals = { chrome = "readonly" }

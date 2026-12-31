@@ -1,0 +1,151 @@
+namespace app.tests
+
+priv const A: str = "20261226-000001-aaaa"
+priv const B: str = "20261226-000002-bbbb"
+priv const C: str = "20261226-000003-cccc"
+priv const D: str = "20261226-000004-dddd"
+
+/// A post as the list has it. `more` is more of its fields, each with a comma before it.
+priv fn post(id: str, listened: bool, more: str) -> str {
+    "{\"id\":\"$id\",\"url\":\"u\",\"status_id\":null,\"note\":\"\",\"created_at\":\"t\",\"status\":\"done\",\"listened\":$listened,\"error\":null$more}"
+}
+
+priv fn list_of(posts: Vec<str>) -> str {
+    "{\"items\":[${std.text.join(posts, ",")}]}"
+}
+
+/// What the phone has kept before the test begins.
+priv fn keep_list(posts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/files")?
+    std.sys.Fs.write("/files/items.json", std.bytes.of_str(list_of(posts)))?
+}
+
+/// A server that has audio, and says `list` when asked for one.
+priv layer Server(status: i64, move list: str): app.Api needs { std.sys.Fs } {
+    fn ask(method: str, path: str, sent: str) -> app.Answer fails { app.Offline } {
+        add("$method $path $sent")
+        if status == 0 {
+            fail app.Offline {}
+        }
+        if method == "GET" { app.Answer { status: 200, body: list.clone() } } else { app.Answer { status, body: "{}" } }
+    }
+    fn download(path: str, file: str) -> bool fails { app.Offline } {
+        add("GET $path")
+        if status != 200 {
+            return false
+        }
+        try { std.sys.Fs.write(file, std.bytes.of_str("sound"))? } catch { _ => fail app.Offline {} }
+        true
+    }
+}
+
+priv fn heard() -> Vec<bool> needs { std.sys.Fs } {
+    [item.listened for item in app.items("/files")]
+}
+
+test "a refresh keeps the server's list" {
+    provide { std.sys.MemFs(), Server(200, list_of([post(A, false, "")])) } {
+        std.sys.Fs.make_dir_all("/files")?
+        assert app.refresh("/files")? == .FromServer
+        assert app.items("/files")[0].id == A
+    }
+}
+
+test "an answer this app cannot read leaves the list as it was" {
+    provide { std.sys.MemFs(), Server(200, "<html>") } {
+        keep_list([post(A, false, "")])?
+        assert app.refresh("/files")? == .Kept
+        assert app.items("/files").len() == 1
+    }
+}
+
+test "a post heard with no network stays heard, and the server learns of it later" {
+    provide { std.sys.MemFs() } {
+        keep_list([post(A, false, ""), post(B, true, "")])?
+        app.mark("/files", A, true)?
+        app.mark("/files", B, true)?
+        app.mark("/files", B, false)?
+        provide { Server(0, "") } {
+            assert app.refresh("/files")? == .Kept
+        }
+        assert heard() == [true, false]
+        provide { Server(200, list_of([post(A, true, ""), post(B, false, "")])) } {
+            assert app.refresh("/files")? == .FromServer
+        }
+        assert heard() == [true, false]
+        assert lines() == [
+            "POST /items/$A {\"listened\":true}"
+            "POST /items/$A {\"listened\":true}"
+            "POST /items/$B {\"listened\":false}"
+            "GET /items "
+        ]
+    }
+}
+
+test "a mark for a post that is gone does not hold up the rest, and one the server cannot take now waits" {
+    provide { std.sys.MemFs() } {
+        keep_list([post(A, false, "")])?
+        app.mark("/files", A, true)?
+        provide { Server(503, list_of([])) } {
+            assert app.refresh("/files")? == .Kept
+        }
+        assert heard() == [true]
+        provide { Server(404, list_of([post(A, false, "")])) } {
+            assert app.refresh("/files")? == .FromServer
+        }
+        assert heard() == [false]
+    }
+}
+
+test "the audio of the posts not yet heard is on the phone, and no other" {
+    provide { std.sys.MemFs(), Server(200, "") } {
+        let queued = post(C, false, "").replace("done", "queued")
+        keep_list([post(A, false, ""), post(B, true, ""), queued, post("../a", false, "")])?
+        std.sys.Fs.make_dir_all("/files/audio")?
+        for name in [B, "$A.part"] {
+            std.sys.Fs.write("/files/audio/$name", std.bytes.of_str("old"))?
+        }
+        app.sync_audio("/files")?
+        app.sync_audio("/files")?
+        let names = [entry.name.clone() for entry in std.sys.Fs.list("/files/audio")?]
+        assert names == [A]
+        assert lines() == ["GET /items/$A/audio"]
+    }
+}
+
+/// A server that takes marks, after which the network goes.
+priv layer Leaving: app.Api {
+    fn ask(method: str, _path: str, _sent: str) -> app.Answer fails { app.Offline } {
+        if method == "GET" {
+            fail app.Offline {}
+        }
+        app.Answer { status: 200, body: "{}" }
+    }
+    fn download(_path: str, _file: str) -> bool fails { app.Offline } {
+        fail app.Offline {}
+    }
+}
+
+test "a post stays heard when the server took its mark and the list did not come" {
+    provide { std.sys.MemFs(), Leaving } {
+        keep_list([post(A, false, "")])?
+        app.mark("/files", A, true)?
+        assert app.refresh("/files")? == .Kept
+        assert std.sys.Fs.read_text("/files/marks.json")? == "[]"
+        assert heard() == [true]
+    }
+}
+
+test "audio the server does not give is passed over, and with no network the rest waits" {
+    provide { std.sys.MemFs() } {
+        keep_list([post(A, false, ""), post(B, false, "")])?
+        provide { Server(404, "") } {
+            app.sync_audio("/files")?
+        }
+        assert lines() == ["GET /items/$A/audio", "GET /items/$B/audio"]
+        provide { Leaving } {
+            app.sync_audio("/files")?
+        }
+        assert std.sys.Fs.list("/files/audio")?.len() == 0
+    }
+}

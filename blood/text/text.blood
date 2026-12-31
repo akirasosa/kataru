@@ -1,0 +1,78 @@
+/// Text the way JavaScript's `trim`, `Array.from` and `split(/\s+/)` see it.
+namespace text
+
+pub fn is_blank_char(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+/// `s` without white space at either end, the full-width space included.
+pub fn trimmed(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let size = char_len(c)
+        if !is_blank_char(c) {
+            if from == s.len() { from = at }
+            to = at + size
+        }
+        at += size
+    }
+    if from >= to { return "" }
+    s[from..to]
+}
+
+pub fn char_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// The byte length of the first `count` characters of `s`.
+pub fn chars_end(s: str, count: u64) -> u64 {
+    let left = count
+    let at: u64 = 0
+    for c in s.chars() {
+        if left == 0 { break }
+        left -= 1
+        at += char_len(c)
+    }
+    at
+}
+
+/// The start of a text, at most `count` characters, never half of one.
+pub fn first_chars(s: str, count: u64) -> str {
+    s[0..chars_end(s, count)]
+}
+
+/// How many characters `s` has.
+pub fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// The text itself, or if it has more than `most` characters its two ends: what caused an error is at the end of its
+/// trace.
+pub fn both_ends(s: str, most: u64) -> str {
+    let n = count_chars(s)
+    if n <= most { return s.clone() }
+    let half = most / 2
+    "${first_chars(s, half)}\n…\n${s[chars_end(s, n - half)..]}"
+}
+
+/// The words of a text, split at any white space.
+pub fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let size = char_len(c)
+        if is_blank_char(c) {
+            if at > start { out.push(s[start..at].clone()) }
+            start = at + size
+        }
+        at += size
+    }
+    if at > start { out.push(s[start..at].clone()) }
+    out
+}

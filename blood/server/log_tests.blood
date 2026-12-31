@@ -1,0 +1,6 @@
+namespace server
+
+test "nothing told can pass for a line or a field of its own" {
+    assert line_of(.Warn, "a \"b\"", [("cause", "x\nlevel=ERROR")]) == "level=WARN message=\"a \\\"b\\\"\" cause=\"x\\nlevel=ERROR\""
+    assert line_of(.Info, "m", [("app.a b=\n\"c-1_", "v"), ("日", "w")]) == "level=INFO message=\"m\" app.a_b___c-1_=\"v\" ___=\"w\""
+}

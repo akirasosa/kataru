@@ -1,0 +1,25 @@
+namespace server
+
+test "the items a database lost come back from their copies, and the others are told of" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let config = Config { port: 1, data: "/data" }
+        let db = open_data(config)?
+        defer bsqlite.Database.close(move db)
+        let ids = ["20261216-093000-0001", "20261216-093000-0002", "20261216-093000-0003", "20261216-093000-0004"]
+        let copy = "{\"id\":\"${ids[0]}\",\"url\":\"https://a.example/\",\"status_id\":null,\"note\":\"\",\"created_at\":\"2026-12-16T09:30:00+00:00\",\"status\":\"done\",\"listened\":true,\"title\":\"題\",\"error\":null}"
+        for id in ids { std.sys.Fs.make_dir_all("/data/items/$id")? }
+        std.sys.Fs.write("/data/items/${ids[0]}/item.json", std.bytes.of_str(copy))?
+        std.sys.Fs.write("/data/items/${ids[1]}/item.json", std.bytes.of_str(copy))?
+        std.sys.Fs.write("/data/items/${ids[2]}/item.json", std.bytes.of_str("{}"))?
+        let made = restore_items(mut db, config.items_dir())?
+        assert made.restored == 1 && made.problems.len() == 3
+        for why in ["${ids[1]}: the id is ${ids[0]}", "${ids[2]}: item.json holds no item", "${ids[3]}: item.json could not be read: "] {
+            let told = false
+            for p in made.problems { if p.starts_with(why) { told = true } }
+            assert "$why $told" == "$why true"
+        }
+        let item = store.get_item(mut db, ids[0])?
+        assert item.title == .Some("題") && item.listened && item.archived == .Some(true)
+        assert restore_items(mut db, config.items_dir())?.restored == 0
+    }
+}

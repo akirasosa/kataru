@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Usage: admin install | start | rollback | front-try | front-on | front-off   (on the VM, as root)
+# install: prepares the users and deletes old releases. The running server stays as it is.
+# start: makes this release the current one and runs it. If it does not run, the one before comes back.
+# rollback: goes back to the release that ran before, and to Caddy if that one cannot take HTTPS.
+# front-try: stops Caddy, sees whether the server gets a test certificate, and starts Caddy again. Offline meanwhile.
+# front-on: gives HTTPS to the server and stops Caddy. If HTTPS does not answer, Caddy comes back.
+# front-off: goes back to Caddy, even while an article is being made.
+set -euo pipefail
+# A lost connection does not stop it halfway.
+trap '' HUP PIPE
+
+root=/opt/kataru
+# Who takes HTTPS: the server while this file is there, and otherwise Caddy (caddy.conf).
+front_conf=/etc/systemd/system/kataru.service.d/front.conf
+# The same until the server is known to have its certificate. It is gone when the machine starts again, and Caddy is back.
+try_conf=/run/systemd/system/kataru.service.d/front.conf
+staging=https://acme-staging-v02.api.letsencrypt.org/directory
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+release=$(dirname "$(dirname "$here")")
+
+say() { printf '%s\n' "$*" >&2 || true; }
+fail() { say "$*"; exit 1; }
+link() { ln -sfn "$1" "$root/$2.new" && mv -T "$root/$2.new" "$root/$2"; }
+
+need_idle() {
+  [ -z "$(systemctl list-units --plain --no-legend --state=activating,active 'kataru-agent@*')" ] && return
+  say "An article is being made or an agent updated. Try again when that is done."
+  # deploy/push tells this from a failure, and waits.
+  exit 75
+}
+
+prepare() {
+  local missing=()
+  # codex shuts its commands in with bubblewrap: Ubuntu lets only its own package do that.
+  # The server's TLS is the system's OpenSSL.
+  for package in nftables polkitd bubblewrap libssl3t64; do
+    dpkg -s $package >/dev/null 2>&1 || missing+=("$package")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+  fi
+
+  # Both are apart from the people who log in, and without sudo: a person's dotfiles and agent instructions never
+  # reach an agent that reads untrusted pages.
+  for user in kataru kataru-agent; do
+    id $user >/dev/null 2>&1 || useradd --create-home --shell /bin/bash $user
+    chmod 700 /home/$user
+  done
+  usermod -aG kataru-agent kataru
+  loginctl enable-linger kataru-agent
+  if [ ! -x /home/kataru-agent/.local/bin/agy ]; then
+    sudo -u kataru-agent -H bash -o pipefail -c 'cd && curl -fsSL https://antigravity.google/cli/install.sh | bash' ||
+      say "agy could not be installed. Install it as kataru-agent."
+  fi
+  install -d -o kataru -g kataru-agent -m 2750 /var/lib/kataru /var/lib/kataru/kataru
+}
+
+# The name in the Caddyfile, which infra/startup.sh writes.
+host() {
+  local name
+  name=$(awk '{ print $1; exit }' /etc/caddy/Caddyfile)
+  [[ $name =~ ^[a-z0-9.-]+$ ]] || fail "The Caddyfile names no host."
+  printf '%s' "$name"
+}
+
+# What HTTPS answers on this machine without the key: 401 when all is well.
+over_https() {
+  local name
+  name=$(host) || return 1
+  curl -s -m 5 -o /dev/null -w '%{http_code}' --resolve "$name:443:127.0.0.1" "$@" "https://$name/api/items"
+}
+
+# Until HTTPS answers, for at most so many seconds.
+https_within() {
+  local until=$((SECONDS + $1))
+  shift
+  while [ $SECONDS -lt $until ]; do
+    [ "$(over_https "$@")" = 401 ] && return
+    sleep 1
+  done
+  return 1
+}
+
+server_fronts() { [ -e $front_conf ] || [ -e $try_conf ]; }
+
+# Gives HTTPS to the server until the next start of the machine, with the authority named or the usual one, and waits
+# until it has a certificate.
+to_server() {
+  mkdir -p "$(dirname $try_conf)" /etc/systemd/system/caddy.service.d
+  install -m 644 "$here/caddy.conf" /etc/systemd/system/caddy.service.d/front.conf
+  sed "s/@HOST@/$(host)/" "$here/front.conf" >$try_conf.new
+  [ -z "${1:-}" ] || echo "Environment=KATARU_ACME=$1" >>$try_conf.new
+  mv $try_conf.new $try_conf
+  systemctl daemon-reload
+  # Left running, it would answer in the server's place.
+  systemctl stop caddy || return 1
+  systemctl restart kataru
+  # The authority for tests is trusted by nobody, and that is as it should be.
+  if [ -n "${1:-}" ]; then https_within 60 --insecure; else https_within 60; fi
+}
+
+# Goes on whatever fails: Caddy is the way back.
+to_caddy() {
+  rm -f $front_conf $try_conf
+  systemctl daemon-reload || true
+  # Lets go of the ports.
+  systemctl restart kataru || true
+  systemctl start caddy || true
+  https_within 60
+}
+
+no_caddy() {
+  # Any user can take the port Caddy is told its settings on, and then it does not start.
+  ss -ltnp 'sport = :80 or sport = :443 or sport = :2019' >&2 || true
+  fail "$1 See systemctl status caddy, and what has ports 80, 443 and 2019 above."
+}
+
+can_front() {
+  [ "$(readlink $root/current)" = "$release" ] || fail "Run the admin of the current release: $root/current/deploy/vm/admin"
+  host >/dev/null
+  need_idle
+}
+
+# Makes a release the current one, with its settings of systemd, polkit and the firewall.
+use() {
+  # Left by a try that was cut off.
+  rm -f $try_conf
+  if server_fronts && [ ! -e "$1/deploy/vm/front.conf" ]; then
+    say "This release cannot take HTTPS, so Caddy comes back: $1"
+    rm -f $front_conf
+  fi
+  link "$1" current &&
+    install -m 644 "$1"/deploy/vm/*.service /etc/systemd/system/ &&
+    install -D -m 644 "$1/deploy/vm/50-kataru.rules" /etc/polkit-1/rules.d/50-kataru.rules &&
+    systemctl daemon-reload &&
+    systemctl enable --quiet kataru-agent-firewall &&
+    systemctl restart kataru-agent-firewall
+}
+
+run() {
+  systemctl restart kataru || return 1
+  # Before the server is seen to work: it may yet come up later, and has to be reached then.
+  server_fronts || systemctl start caddy || say "Caddy does not run. See systemctl status caddy."
+  local until=$((SECONDS + 30))
+  while [ $SECONDS -lt $until ]; do
+    sleep 1
+    # Without the key the API answers 401, which says that it is up.
+    if [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/items)" = 401 ]; then
+      if server_fronts; then [ "$(over_https --insecure)" = 401 ] || continue; fi
+      systemctl is-active --quiet kataru
+      return
+    fi
+  done
+  return 1
+}
+
+# Only a release that ran becomes the previous one.
+change_to() {
+  local before
+  before=$(readlink $root/current)
+  local fronted=0
+  ! server_fronts || fronted=1
+  if use "$1" && run; then
+    systemctl enable --quiet kataru
+    [ "$before" = "$1" ] || link "$before" previous
+    say "Running: $1"
+    [ $fronted = 0 ] || server_fronts || https_within 30 || no_caddy "Caddy is back, but does not answer."
+    return
+  fi
+  journalctl -u kataru -n 30 --no-pager >&2 || true
+  [ "$before" != "$1" ] || fail "It did not run: $1"
+  say "It did not run. Going back to: $before"
+  use "$before" || say "Some settings of the previous release could not be put back."
+  run || fail "The previous release does not run either. See journalctl -u kataru."
+  fail "The previous release is running: $before"
+}
+
+drop_old_releases() {
+  # The three latest stay, and those in use.
+  find $root/releases -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -r | tail -n +4 | while read -r name; do
+    case "$root/releases/$name" in
+    "$(readlink $root/current)" | "$(readlink $root/previous || true)") ;;
+    *) rm -rf "${root:?}/releases/$name" ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+install)
+  prepare
+  # The first has none before it to go back to.
+  [ -L $root/current ] || use "$release"
+  drop_old_releases
+  say "Installed, but not started. To start it: sudo $here/admin start"
+  ;;
+start)
+  # Two merges close together are built at once, and the older may come last.
+  if [ "$(cat $root/current/committed 2>/dev/null || echo 0)" -gt "$(cat "$release/committed")" ]; then
+    say "A release of a newer commit is running, so this one is not started."
+    exit
+  fi
+  need_idle
+  change_to "$release"
+  ;;
+rollback)
+  need_idle
+  [ -L $root/previous ] || fail "There is no previous release."
+  change_to "$(readlink $root/previous)"
+  ;;
+front-try)
+  can_front
+  [ ! -e $front_conf ] || fail "The server takes HTTPS already."
+  # One from an earlier try would be shown without asking the authority.
+  authority=${staging#https://}
+  sudo -u kataru -H bash -c "rm -f ~/.local/share/kataru/front/*@${authority%%[:/]*}.pem"
+  tried=0
+  to_server $staging || tried=1
+  [ $tried = 0 ] || journalctl -u kataru -n 30 --no-pager >&2 || true
+  to_caddy || no_caddy "Caddy is back, but does not answer."
+  [ $tried = 0 ] || fail "The server got no test certificate. Caddy is back."
+  say "The server got a test certificate. Caddy is back."
+  ;;
+front-on)
+  can_front
+  # It would be read in place of the new one.
+  rm -f $front_conf
+  if to_server; then
+    mkdir -p "$(dirname $front_conf)"
+    install -m 644 $try_conf $front_conf.new
+    mv $front_conf.new $front_conf
+    rm $try_conf
+    systemctl daemon-reload
+    say "The server takes HTTPS. Caddy is stopped."
+    exit
+  fi
+  journalctl -u kataru -n 30 --no-pager >&2 || true
+  to_caddy || no_caddy "The switch failed, and Caddy does not answer either."
+  fail "The switch failed. Caddy is back."
+  ;;
+front-off)
+  to_caddy || no_caddy "Caddy is back, but does not answer."
+  say "Caddy is back."
+  ;;
+*)
+  sed -n '2,8p' "$0" >&2
+  exit 2
+  ;;
+esac

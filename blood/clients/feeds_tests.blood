@@ -1,0 +1,55 @@
+namespace clients
+
+priv const FEED: str = "https://example.com/rss"
+
+priv fn read_rss(source: str) -> Vec<RssEntry> fails { Error } {
+    provide { Outside(Exchange { url: FEED, answer: source.clone() }) } { rss(FEED)? }
+}
+
+test "Hacker News is asked for the stories after a time with enough points" {
+    let asked = Exchange {
+        url: "https://hn.algolia.com/api/v1/search_by_date?tags=story&numericFilters=created_at_i%3E1797379200%2Cpoints%3E%3D30&hitsPerPage=300",
+        answer: "{\"hits\":[{\"title\":\"T\",\"url\":\"https://example.com/\",\"points\":50,\"created_at_i\":1797000000,\"author\":\"a\"},{\"title\":null,\"points\":1,\"created_at_i\":1},{\"title\":\"Ask HN\",\"points\":40,\"created_at_i\":1797000001}]}",
+    }
+    provide { Outside(asked) } {
+        assert stories(std.time.parse_rfc3339("2026-12-16T00:00:00.5Z")?, 30)? == [
+            Story { title: "T", url: .Some("https://example.com/"), points: 50, created_at_i: 1_797_000_000 },
+            Story { title: "Ask HN", url: .None, points: 40, created_at_i: 1_797_000_001 },
+        ]
+    }
+}
+
+test "the entries of a feed are read, whatever attributes and repeats they have" {
+    let published = Option.Some(std.time.parse_rfc3339("2026-12-16T09:00:00Z")?)
+    let entries = read_rss("""
+        <?xml version="1.0"?>
+        <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>
+          <title>Feed</title><atom:link href="https://example.com/rss" />
+          <item>
+            <title>A &amp; B</title><link> https://example.com/a </link>
+            <description><![CDATA[<b>要約</b>]]></description><pubDate>Wed, 16 Dec 2026 09:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title type="html">C</title><link/><link>https://example.com/c</link>
+            <pubDate>Wed, 16 Dec 2026 04:00:00 -0500</pubDate>
+          </item>
+          <item><title>D</title><link>https://example.com/d</link><link/><pubDate>yesterday</pubDate></item>
+        </channel></rss>
+    """)?
+    assert entries == [
+        RssEntry { title: "A & B", link: "https://example.com/a", description: "<b>要約</b>", published },
+        RssEntry { title: "C", link: "https://example.com/c", description: "", published },
+        RssEntry { title: "D", link: "", description: "", published: .None },
+    ]
+}
+
+test "a feed may have one entry, empty ones or none" {
+    assert read_rss("\n<?xml version='1.0'?><rss><channel><item><title>A</title></item></channel></rss>")?.len() == 1
+    let some = read_rss("<rss><channel><item/><item>\n</item><item><title>B</title></item></channel></rss>")?
+    assert some.len() == 1 && some[0].title == "B"
+    assert read_rss("<rss><channel><title>Feed</title></channel></rss>")? == []
+}
+
+test "what is no feed is a failure" {
+    for source in ["<html><br></html>", "<feed><entry/></feed>", "", "{}", "<rss><channel><item>", "<rss><channel><item><title>A</titl></item></channel></rss>", "<rss><channel></rss></channel>", "<rss><channel></channel></rss>junk", "<rss><channel></channel></rss><rss/>", "<rss><channel></channel></rss></rss>"] { assert "$source ${(try read_rss(source)) is .Err(_)}" == "$source true" }
+}

@@ -1,0 +1,56 @@
+/// A service that did not do what was asked of it.
+namespace clients
+
+@derive(Eq, Show)
+pub struct Error {
+    /// Such as "a notification".
+    pub asked: str
+    pub why: str
+    /// That of a refusal; none when there was no answer, or one that could not be used.
+    pub status: Option<u16> = .None
+}
+
+pub fn Error.words(f: Error) -> str { "${f.asked}: ${f.why}" }
+
+/// How much of a refusal's body is kept: it says which quota ran out, or which permission is missing.
+priv const REFUSAL_CHARS: u64 = 300
+
+/// Whether `answer` is what was asked for: its status is a 2xx or `also`.
+priv fn is_wanted(answer: Answer, also: u16) -> bool { is_success(answer.status) || answer.status == also }
+
+priv fn asked_of(asked: str, ask: Ask) -> Answer from {} needs { Web } fails { Error } {
+    Web.ask(ask) catch { e => fail Error { asked: asked.clone(), why: e.words() } }
+}
+
+/// The answer to `ask`. A refusal tells no more than its status: what the page says is anyone's, and Workers AI's own
+/// error text may quote the search.
+priv fn answered(asked: str, ask: Ask) -> Answer from {} needs { Web } fails { Error } {
+    let answer = asked_of(asked, ask)?
+    if !is_wanted(answer, 200) { fail Error { asked: asked.clone(), why: "HTTP ${answer.status}", status: .Some(answer.status) } }
+    answer
+}
+
+/// The answer to `ask` of an API that is trusted, with a 2xx or `also`. A refusal tells the start of what it says of it,
+/// without the key it may name.
+priv fn answered_in_full(asked: str, ask: Ask, also: u16) -> Answer from {} needs { Web } fails { Error } {
+    let answer = asked_of(asked, ask)?
+    if !is_wanted(answer, also) {
+        let says = std.text.from_utf8_lossy(answer.body)
+        for h in ask.headers { says = says.replace(if h.1.starts_with("Bearer ") { h.1[7..] } else { h.1[..] }, "…") }
+        fail Error { asked: asked.clone(), why: "HTTP ${answer.status}: ${text.first_chars(says, REFUSAL_CHARS)}", status: .Some(answer.status) }
+    }
+    answer
+}
+
+priv fn read<T: std.Json>(asked: str, answer: Answer) -> T fails { Error } {
+    std.json.decode_bytes<T>(answer.body) catch { _ => fail unread(asked) }
+}
+
+priv fn unread(asked: str) -> Error { Error { asked: asked.clone(), why: "the answer is not what was asked for" } }
+
+/// `s` as one part of a URL.
+priv fn in_url(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}

@@ -1,0 +1,26 @@
+namespace store
+
+test "the vectors of a purpose are given back as they were, and forgotten when not in use" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_db("/kataru.db")?
+        defer bsqlite.Database.close(move db)
+        let vector: Vec<f64> = Vec.filled(EMBEDDING_DIMS, 0.1)
+        vector[0] = -0.8
+        for purpose in ["search", "picks"] { add_vectors(mut db, purpose, [("one", vector.clone()), ("two", vector.clone())])? }
+        // What another model made is passed over, and goes with the rest.
+        run_sql(mut db, "INSERT INTO embeddings (purpose, hash, model, dims, vector) VALUES ('search', 'old', 'm', 2, x'00')", [])?
+        let seen: Vec<str> = []
+        each_vector(mut db, "search") { hash, kept =>
+            assert kept == vector
+            seen.push(hash.clone())
+        }?
+        seen.sort()
+        assert seen == ["one", "two"]
+        let used: Set<str> = Set.new()
+        let _ = used.insert("two")
+        forget_vectors(mut db, "search", used)?
+        let left: Vec<str> = []
+        each_row(mut db, "SELECT purpose || ' ' || hash FROM embeddings ORDER BY 1", []) { st => left.push(text_at(st, 0) ?? ""); true }?
+        assert left == ["picks one", "picks two", "search two"]
+    }
+}

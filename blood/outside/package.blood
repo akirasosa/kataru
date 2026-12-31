@@ -1,0 +1,12 @@
+/// The services of others over the network, with the system's OpenSSL for TLS. Apart from `server`, for what provides a
+/// layer of C functions anywhere but in `main` has to say so.
+Package {
+    name: "outside"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "clients", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "openssl", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,38 @@
+/// Makes the day's pick each morning.
+namespace server
+
+/// Looked at this often rather than slept until, so that a server that was down at the hour makes up for it.
+priv const CHECK_EVERY_S: i64 = 600
+
+/// The wait before the day's pick is tried again.
+priv const PICK_AGAIN_S: i64 = 3_600
+
+/// How much is kept of why a pick failed.
+priv const CAUSE_CHARS: u64 = 300
+
+/// Makes the day's pick when it is time for it, and gives the seconds until the next look.
+priv fn look(app: App, picking: Picking) -> i64 needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { store.Error } {
+    let here = text.stamp_of(std.sys.Clock.wall().ns + app.reader.ahead_ns)
+    let today = here[..10].clone()
+    let hour = std.num.parse_u64(here[11..13]) ?? 0
+    let last = app.stored() { mut db => try store.last_run(mut db, PICKS) }?
+    if last.ran_on == .Some(today.clone()) || hour < picking.hour { return CHECK_EVERY_S }
+    pick(app, picking) catch { PickError { why } => {
+        log(.Error, "the day's pick failed", [("cause", why.clone())])
+        app.stored() { mut db => try store.job_failed(mut db, PICKS, text.first_chars(why, CAUSE_CHARS)) }?
+        return PICK_AGAIN_S
+    } }
+    app.stored() { mut db => try store.job_done(mut db, PICKS, today) }?
+    CHECK_EVERY_S
+}
+
+/// Makes the picks until the server stops.
+pub fn keep_picking(app: App, picking: Picking) needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    while !app.stopping.token().is_cancelled() {
+        let wait = look(app, picking) catch { f => {
+            log(.Error, "the schedule failed", [("cause", "$f")])
+            PICK_AGAIN_S
+        } }
+        std.sys.Clock.sleep(std.time.seconds(wait))
+    }
+}

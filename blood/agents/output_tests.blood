@@ -1,0 +1,100 @@
+namespace agents
+
+/// What `ask` gets on a machine whose agents and systemctl are scripts, each run as a child.
+@inline
+priv fn with_scripts<T>(scripts: [(str, str)], ask: (str, std.tasks.CancelToken) -> T) -> T needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move folder) ?? ()
+    let at = folder.path()
+    for (name, script) in scripts { put_script(at, name, script)? }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    ask(at, never.token())
+}
+
+priv fn children_of(at: str) -> AgentEnv { AgentEnv { path: path_of(at), others: [] } }
+
+priv fn why_not<T>(made: Result<T, Error>) -> str { match made { .Ok(_) => "", .Err(e) => e.words() } }
+
+test "a command gives what it prints, apart from what it complains of, and leaves no folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "echo noise >&2; echo \" 1.2.3 \"")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } {
+                assert (try agy_version("$at/runs", stop)) == .Ok("1.2.3")
+                let left = std.sys.Fs.list("$at/runs") ?? []
+                assert left.is_empty() && (std.sys.Fs.exists("$at/runs") ?? false)
+            }
+        }?
+    }
+}
+
+test "a command that fails says how it ended and the last it printed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "echo out; printf 'あ%.0s' {1..400} >&2; echo 終 >&2; exit 3"), ("codex", "kill -9 $$$$")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } {
+                assert why_not(try update_agy("$at/runs", stop)) == "agy update: exit 3: ${std.text.repeat("あ", 295)}終\nout"
+                assert why_not(try update_codex("$at/runs", stop)) == "codex update: SIGKILL: "
+                let runs = std.sys.Fs.list("$at/runs") ?? []
+                assert runs.is_empty()
+            }
+        }?
+        with_scripts([]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } { assert (try update_agy("$at/runs", stop)) == .Err(.Missing { command: "agy" }) }
+        }?
+    }
+}
+
+test "what a command that ended well left running stays, and what a failed one left does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "sleep 30 & echo $$! >$$BIN/daemon"), ("codex", "sleep 30 & echo $$! >$$BIN/left; exit 1")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } {
+                assert (try update_agy("$at/runs", stop)) is .Ok(_)
+                assert (try update_codex("$at/runs", stop)) is .Err(_)
+                let daemon = said_in("$at/bin/daemon").trim().clone()
+                assert !daemon.is_empty() && !is_gone(daemon) && is_gone(said_in("$at/bin/left"))
+                let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/kill", daemon]))
+            }
+        }?
+    }
+}
+
+/// Agents that all end the same way.
+priv layer Ending(how: Ended): Commands {
+    fn run(_command: [str], _folder: str, _limit_s: u64, _stop: std.tasks.CancelToken) -> Ended fails { Error } { how.clone() }
+    fn print(_command: [str], _folder: str, _limit_s: u64, _stop: std.tasks.CancelToken) -> Ended fails { Error } { how.clone() }
+    fn restart(_service: str, _folder: str, _stop: std.tasks.CancelToken) -> Ended fails { Error } { how.clone() }
+}
+
+test "a command stopped at its limit or by the server's stop has not done its work" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        provide { Ending(.TimedOut) } { assert why_not(try update_agy("/runs", never.token())) == "agy update: stopped at the time limit: " }
+        provide { Ending(.CalledOff) } { assert (try update_agy("/runs", never.token())) == .Err(.CalledOff) }
+    }
+}
+
+test "a command run for what it prints is stopped at its limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "exec sleep 30")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } { assert (try Commands.print(["agy"], at, 1, stop)) == .Ok(.TimedOut) }
+        }?
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let run = unit_folder(folder.path(), "exec sleep 30")?
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        provide { Commands.Units(path_of(folder.path())) } { assert (try Commands.print(["agy"], run, 1, never.token())) == .Ok(.TimedOut) }
+    }
+}
+
+test "of an answer without end nothing is taken, and of a failure its end is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "head -c 70000 /dev/zero | tr '\\0' '\\n'; echo 1.2.3; [ $$1 = --version ]")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } {
+                assert (try agy_version("$at/runs", stop)) == .Ok("")
+                assert why_not(try update_agy("$at/runs", stop)) == "agy update: exit 1: 1.2.3"
+            }
+        }?
+    }
+}

@@ -1,0 +1,187 @@
+/// Joins Ogg Opus files. As they are, end to end, they would be several streams in one file, of which players may play
+/// the first alone.
+namespace server
+
+/// Opus counts time in samples at this rate, whatever the voice was recorded at.
+priv const SAMPLE_RATE: f64 = 48_000.0
+
+/// The fields of a page's header (RFC 3533) by where they are, up to the table of its segments' lengths.
+priv const FLAGS: u64 = 5
+priv const GRANULE: u64 = 6
+priv const SERIAL: u64 = 14
+priv const SEQUENCE: u64 = 18
+priv const CHECKSUM: u64 = 22
+priv const SEGMENTS: u64 = 26
+priv const HEADER_BYTES: u64 = 27
+
+/// Flags: the page goes on with the packet that the last one left, and the page is the stream's last.
+priv const CONTINUED: u8 = 1
+priv const LAST: u8 = 4
+
+/// The length of a segment after which its packet goes on.
+priv const FULL: u8 = 255
+
+/// The time of a page on which no packet ends.
+priv const NO_TIME: u64 = 0xffff_ffff_ffff_ffff
+
+/// The length of what an Opus stream's first page says before the voice's channels are told apart.
+priv const HEAD_BYTES: u64 = 19
+
+/// More than a day of samples. A file that tells of a later time is broken, and would overflow what is added to it.
+priv const MOST_SAMPLES: u64 = 10_000_000_000
+
+/// A page, by where it is in its file.
+@derive(Copy)
+priv struct OggPage {
+    start: u64
+    /// Where its table of lengths ends and what it carries begins.
+    body: u64
+    end: u64
+}
+
+/// A whole stream, by where its pages are among the file's.
+priv struct OggStream {
+    pages: Vec<OggPage>
+    /// The first page of the sound. Those before it tell what the sound is.
+    sound: u64
+    /// How many samples at the start are not to be heard.
+    skipped: u64
+}
+
+/// An Ogg Opus file, and how long it plays.
+pub struct Audio { pub bytes: Vec<u8>, pub seconds: f64 }
+
+/// The number in `count` bytes, the low byte first.
+priv fn number_at(bytes: [u8], at: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count { n |= bytes[at + i].to_u64() << (8 * i) }
+    n
+}
+
+priv fn put_number(mut bytes: Vec<u8>, at: u64, count: u64, value: u64) {
+    for i in 0..count { bytes[at + i] = ((value >> (8 * i)) & 255).to_u8() }
+}
+
+priv fn begins_with(bytes: [u8], words: str) -> bool { bytes.len() >= words.len() && bytes[0..words.len()] == std.bytes.of_str(words) }
+
+/// The page that begins at `start`; none when there is no whole one.
+priv fn page_at(file: [u8], start: u64) -> Option<OggPage> {
+    if !begins_with(file[start..], "OggS") || file.len() - start < HEADER_BYTES { return .None }
+    let body = start + HEADER_BYTES + file[start + SEGMENTS].to_u64()
+    if body > file.len() { return .None }
+    let end = body
+    for i in start + HEADER_BYTES..body { end += file[i].to_u64() }
+    if end > file.len() { .None } else { .Some(OggPage { start, body, end }) }
+}
+
+priv fn pages_of(file: [u8]) -> Option<Vec<OggPage>> {
+    let pages: Vec<OggPage> = []
+    let at: u64 = 0
+    while at < file.len() {
+        let page = page_at(file, at)?
+        pages.push(page)
+        at = page.end
+    }
+    .Some(pages)
+}
+
+/// How many samples a packet holds, from its first two bytes (RFC 6716, section 3.1).
+priv fn samples_in(packet: [u8]) -> u64 {
+    if packet.is_empty() { return 0 }
+    let kind = packet[0] >> 3
+    let size = (kind & 3).to_u64()
+    let samples: u64 = if kind < 12 { [480u64, 960, 1_920, 2_880][size] } else if kind < 16 { [480u64, 960][size & 1] } else { [120u64, 240, 480, 960][size] }
+    let frames: u64 = match packet[0] & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => if packet.len() > 1 { (packet[1] & 63).to_u64() } else { 0 },
+    }
+    samples * frames
+}
+
+/// How many samples the packets that begin on a page hold.
+priv fn samples_on(file: [u8], page: OggPage) -> u64 {
+    let samples: u64 = 0
+    let begins = file[page.start + FLAGS] & CONTINUED == 0
+    let at = page.body
+    for i in page.start + HEADER_BYTES..page.body {
+        if begins { samples += samples_in(file[at..page.end]) }
+        begins = file[i] < FULL
+        at += file[i].to_u64()
+    }
+    samples
+}
+
+priv fn stream_of(file: [u8]) -> Option<OggStream> {
+    let pages = pages_of(file)?
+    if pages.len() < 3 { return .None }
+    let head = file[pages[0].body..pages[0].end]
+    if !begins_with(head, "OpusHead") || head.len() < HEAD_BYTES || !begins_with(file[pages[1].body..pages[1].end], "OpusTags") { return .None }
+    // The comments may take more than one page. The sound begins on a page of its own (RFC 7845).
+    let sound: u64 = 1
+    while sound < pages.len() && pages[sound].body > pages[sound].start + HEADER_BYTES && file[pages[sound].body - 1] == FULL { sound += 1 }
+    sound += 1
+    if sound >= pages.len() { return .None }
+    // Without its last page the file was cut short, and with pages after that one it holds another stream.
+    for i in sound..pages.len() { if (file[pages[i].start + FLAGS] & LAST != 0) != (i == pages.len() - 1) { return .None } }
+    let skipped = number_at(head, 10, 2)
+    let time = number_at(file, pages[pages.len() - 1].start + GRANULE, 8)
+    if time < skipped || time > MOST_SAMPLES { return .None }
+    .Some(OggStream { pages, sound, skipped })
+}
+
+/// The checksums of single bytes, of which that of a page is made.
+priv fn checksums() -> Vec<u32> {
+    let all = Vec.with_capacity<u32>(256)
+    for byte in 0..256u32 {
+        let sum = byte << 24
+        for _ in 0..8 { sum = if sum & 0x8000_0000 != 0 { (sum << 1) ^ 0x04c1_1db7 } else { sum << 1 } }
+        all.push(sum)
+    }
+    all
+}
+
+/// One file of several, one after another; none when one of them is no Ogg Opus file.
+pub fn joined(files: [Vec<u8>]) -> Option<Audio> {
+    let table = checksums()
+    let out = std.bytes.Bytes.new()
+    let serial: u64 = 0
+    let skipped: u64 = 0
+    let written: u64 = 0
+    // Where the stream begins, and where the page before ended.
+    let start: u64 = 0
+    let end: u64 = 0
+    for n in 0..files.len() {
+        let file = files[n][..]
+        let stream = stream_of(file)?
+        if n == 0 {
+            serial = number_at(file, SERIAL, 4)
+            skipped = stream.skipped
+        }
+        let samples: u64 = 0
+        for i in stream.sound..stream.pages.len() { samples += samples_on(file, stream.pages[i]) }
+        for i in (if n == 0 { 0 } else { stream.sound })..stream.pages.len() {
+            let page = stream.pages[i]
+            let ends_stream = i == stream.pages.len() - 1
+            let ends_file = ends_stream && n == files.len() - 1
+            let time = number_at(file, page.start + GRANULE, 8)
+            if time != NO_TIME && time > MOST_SAMPLES { return .None }
+            // The last packet of a stream may be longer than its sound, which only the end of the file can say.
+            end = if ends_stream && !ends_file { start + samples } else if time == NO_TIME { NO_TIME } else { start + time }
+            let copy = file[page.start..page.end].to_vec()
+            copy[FLAGS] = if ends_file { copy[FLAGS] | LAST } else { copy[FLAGS] & (255 - LAST) }
+            put_number(mut copy, GRANULE, 8, end)
+            put_number(mut copy, SERIAL, 4, serial)
+            put_number(mut copy, SEQUENCE, 4, written)
+            put_number(mut copy, CHECKSUM, 4, 0)
+            let sum: u32 = 0
+            for b in copy { sum = (sum << 8) ^ table[((sum >> 24) ^ b.to_u32()).to_u64()] }
+            put_number(mut copy, CHECKSUM, 4, sum.to_u64())
+            out.push_bytes(copy)
+            written += 1
+        }
+        start += samples
+    }
+    if out.len() == 0 || end < skipped { return .None }
+    .Some(Audio { bytes: out.into_vec(), seconds: (end - skipped).to_f64() / SAMPLE_RATE })
+}

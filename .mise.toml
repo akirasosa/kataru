@@ -1,0 +1,30 @@
+[tools]
+android-sdk = "24.0"
+bun = "1.5.0"
+java = "temurin-21"
+terraform = "1"
+
+# The compiler of blood/, in the version its workspace.blood pins. By its address, as mise has no entry for it.
+[tools."http:blood"]
+version = "0.0.28"
+
+[tools."http:blood".platforms]
+linux-x64 = { url = "https://github.com/anomalyco/blood/releases/download/v{{version}}/blood-{{version}}-linux-x86_64.tar.gz", checksum = "sha256:6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b" }
+macos-arm64 = { url = "https://github.com/anomalyco/blood/releases/download/v{{version}}/blood-{{version}}-macos-arm64.tar.gz", checksum = "sha256:67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1" }
+
+# One gate for people, coding agents and CI alike. See AGENTS.md.
+[tasks.check]
+description = "What every change passes: types, lint and tests"
+run = "scripts/check"
+
+[tasks.build-blood-app]
+description = "The Android app: build/kataru-blood.apk"
+run = "scripts/build-blood-app"
+
+[tasks.build-phone-test]
+description = "What tests that app on a real phone: build/phone-test, which scripts/phone-test runs"
+run = "scripts/build-phone-test"
+
+[tasks.build]
+description = "What the VM gets: build/release.tar.gz, on Linux on x64 alone"
+run = "scripts/build"

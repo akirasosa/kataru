@@ -1,0 +1,50 @@
+/// A list pulled down at its top, to have it read again.
+namespace app
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Pull {
+    /// Where the finger was when the list came to its top. All places are in pixels.
+    pub from: Option<i64> = .None
+    /// How far down the sign of it is.
+    pub by: i64 = 0
+    /// Until then the finger is the list's, which moves by it.
+    pub is_held: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pulled {
+    /// The finger is not for this.
+    Not
+    Along
+    Back
+    /// Far enough to read the list again.
+    Enough
+}
+
+/// `is_ready` is whether the list is at its top, and may be read again. `rest` is how far down the sign stands while
+/// the list is read, and `slack` how far a finger may go before it pulls.
+pub fn pulled(was: Pull, finger: Finger, is_ready: bool, slack: i64, rest: i64) -> (Pull, Pulled) {
+    let at = finger.at
+    match finger.touch {
+        .Move => {
+            let from = was.from ?? at
+            if was.is_held {
+                (Pull { from: .Some(from), by: sunk(at - from, rest), is_held: true }, .Along)
+            } else if is_ready && at - from > slack {
+                (Pull { from: .Some(from + slack), by: sunk(at - from - slack, rest), is_held: true }, .Along)
+            } else {
+                // A finger that goes up, or that still brings the list to its top, pulls from there.
+                (Pull { from: .Some(if is_ready { std.num.min(from, at) } else { at }) }, .Not)
+            }
+        }
+        .Up if was.is_held => (Pull {}, if was.by >= rest { .Enough } else { .Back })
+        .Lost if was.is_held => (Pull {}, .Back)
+        _ => (Pull {}, .Not)
+    }
+}
+
+/// The sign goes half as far as the finger, and slower still below its rest.
+priv fn sunk(way: i64, rest: i64) -> i64 {
+    let half = std.num.max(way, 0) / 2
+    if half <= rest { half } else { std.num.min(rest + (half - rest) / 2, rest * 3 / 2) }
+}

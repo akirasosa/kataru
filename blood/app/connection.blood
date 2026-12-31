@@ -1,0 +1,94 @@
+/// Which server the app talks to. A build may bring one along; one typed on the phone goes before it.
+namespace app
+
+@derive(std.Json, Eq, Show)
+pub struct Connection {
+    /// Like https://wiki.example.com, with nothing after it. "" is no server.
+    pub address: str = ""
+    pub key: str = ""
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Entry {
+    Address
+    Key
+}
+
+/// The fields for a connection. A field is drawn with what it began with, since to draw it anew at each letter would take
+/// the keyboard away.
+@derive(std.Json, Eq, Show)
+pub struct Form {
+    pub began: Connection = Connection {}
+    pub typed: Connection = Connection {}
+}
+
+priv fn connection_file(files: str) -> str {
+    "$files/connection.json"
+}
+
+/// The connection typed on this phone, or else the one that the build brought.
+pub fn connection(files: str, built: Connection) -> Connection needs { std.sys.Fs } {
+    kept(connection_file(files), built.clone())
+}
+
+pub fn keep_connection(files: str, to: Connection) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(connection_file(files), std.bytes.of_str(std.json.encode(to)))?
+}
+
+/// What is typed as a connection to try, or why it can be none.
+priv fn read_form(typed: Connection) -> Result<Connection, str> {
+    let .Some(address) = server_at(typed.address) else { return .Err("接続先は https:// で始まるアドレスにしてください") }
+    let key = std.text.trim(typed.key).clone()
+    if key == "" {
+        return .Err("鍵を入れてください")
+    }
+    // It goes into a header, where Android takes nothing else.
+    for b in std.bytes.of_str(key) {
+        if b <= ' ' || b > '~' {
+            return .Err("鍵に使えない文字が入っています")
+        }
+    }
+    .Ok(Connection { address: move address, key: move key })
+}
+
+/// The server that an address names. Only https, because the key goes with every request.
+priv fn server_at(address: str) -> Option<str> {
+    let all = std.text.trim(address).lower()
+    let host = if all.starts_with("https://") { all[8..].clone() } else { all }
+    if host.ends_with("/") {
+        host = host[0..host.len() - 1].clone()
+    }
+    for b in std.bytes.of_str(host) {
+        let fits = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+        if !fits {
+            return .None
+        }
+    }
+    if host == "" { .None } else { .Some("https://$host") }
+}
+
+/// The screen for typing a connection, with the one there is.
+pub fn connect_screen(now: Connection) -> Screen {
+    Screen { over: .Connect, reading: .Here, form: Form { began: now.clone(), typed: now.clone() } }
+}
+
+priv fn connect_page(screen: Screen) -> Page {
+    let is_trying = !screen.waiting.is_empty()
+    let rows: Vec<Node> = []
+    if screen.reading is .Failed { reason } {
+        rows.push(words(reason, .Body, .Error, 0))
+    }
+    rows.push(if is_trying { .Spinner } else { .Row { of: [.Action { words: "つなぐ", label: "つなぐ", on: true, press: .Connect }] } })
+    Page {
+        header: .Row { of: [button(.Back, "戻る", .Back), column([words("接続先", .Title, .Normal, 1)])] }
+        search: .None
+        note: [
+            .Field { label: "サーバーのアドレス", value: screen.form.began.address.clone(), entry: .Address }
+            .Field { label: "鍵（KATARU_API_TOKEN）", value: screen.form.began.key.clone(), entry: .Key }
+        ]
+        keeps_keyboard: !is_trying
+        rows: move rows
+        article: .None
+        footer: []
+    }
+}

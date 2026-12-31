@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app that tests the app: it runs inside it, so both must have the same signature. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.akirasosa.kataru.test">
+  <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
+  <instrumentation
+      android:name="androidx.test.runner.AndroidJUnitRunner"
+      android:targetPackage="io.github.akirasosa.kataru" />
+  <application android:label="kataru test" />
+</manifest>

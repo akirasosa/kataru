@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Usage: deploy/release-blood-app --project <id>
+# Builds the Android app of blood/ from HEAD, and hands it to the phone through App Distribution. Cloud Build runs it for
+# each change of the app in main (cloudbuild/blood-app.yaml).
+# The trigger gives what is no secret: _ANDROID_APP (the app as App Distribution names it), _API_URL, and
+# _GOOGLE_SERVICES (what google-services.json holds).
+set -euo pipefail
+
+project=
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --project) project=$2; shift 2 ;;
+  *) sed -n '2,6p' "$0" >&2; exit 2 ;;
+  esac
+done
+: "${project:?}" "${_ANDROID_APP:?}" "${_API_URL:?}" "${_GOOGLE_SERVICES:?}"
+
+cd "$(dirname "$0")/.."
+. deploy/app-distribution
+secrets=$(mktemp -d)
+trap 'rm -rf "$secrets"' EXIT
+secret() { gcloud secrets versions access latest --project "$project" --secret "$1"; }
+secret BLOOD_KEYSTORE | base64 -d >"$secrets/release.p12"
+printf '%s' "$_GOOGLE_SERVICES" >"$secrets/google-services.json"
+# Read one by one, so a failed read stops here rather than leave the app with an empty value.
+api_token=$(secret KATARU_API_TOKEN)
+keystore_password=$(secret BLOOD_KEYSTORE_PASSWORD)
+
+KATARU_URL=$_API_URL KATARU_API_TOKEN=$api_token KATARU_GOOGLE_SERVICES=$secrets/google-services.json \
+  KATARU_KEYSTORE=$secrets/release.p12 KATARU_KEYSTORE_PASSWORD=$keystore_password scripts/build-blood-app
+
+distribute "$_ANDROID_APP" build/kataru-blood.apk "$(git log -1 --format='%s (%h)')"

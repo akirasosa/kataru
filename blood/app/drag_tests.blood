@@ -1,0 +1,59 @@
+namespace app.tests
+
+/// What each place of a finger does to a card 300 wide that lies in its place. The finger moves once in `step` ms.
+priv fn along(step: i64, places: Vec<(app.Touch, i64)>) -> (Vec<app.Pushed>, i64) {
+    let drag = app.Drag {}
+    let all: Vec<app.Pushed> = []
+    let far = 0i64
+    let ms = 0i64
+    for (touch, at) in places {
+        ms += step
+        let (next, pushed) = app.touched(drag, app.Finger { touch, at, ms }, 0, 16, 300)
+        drag = next
+        all.push(pushed)
+        if drag.by != 0 {
+            far = drag.by
+        }
+    }
+    (move all, far)
+}
+
+test "a card goes with the finger, and away once a third of it is over" {
+    assert along(1000, [(.Down, 200), (.Move, 180), (.Move, 70), (.Up, 70)]) == ([.Not, .Along, .Along, .Away { to: -300 }], -114)
+    assert along(1000, [(.Down, 20), (.Move, 40), (.Move, 150), (.Up, 150)]) == ([.Not, .Along, .Along, .Away { to: 300 }], 114)
+    assert along(1000, [(.Down, 20), (.Move, 40), (.Move, 150), (.Move, 60), (.Up, 60)]).0 == [.Not, .Along, .Along, .Along, .Back]
+}
+
+test "a quick push needs no such way, and one back to its place keeps the card" {
+    assert along(10, [(.Down, 200), (.Move, 180), (.Move, 160), (.Up, 160)]).0 == [.Not, .Along, .Along, .Away { to: -300 }]
+    assert along(10, [(.Down, 20), (.Move, 40), (.Move, 60), (.Up, 60)]).0 == [.Not, .Along, .Along, .Away { to: 300 }]
+    assert along(10, [(.Down, 20), (.Move, 40), (.Move, 190), (.Move, 150), (.Up, 150)]).0 == [.Not, .Along, .Along, .Along, .Back]
+}
+
+test "a push so quick that it is told of only once takes the card away" {
+    assert along(40, [(.Down, 40), (.Move, 140), (.Up, 140)]).0 == [.Not, .Along, .Away { to: 300 }]
+}
+
+test "a finger that rests before it lets go gives the card no speed" {
+    let moved = app.Drag { from: 200, by: -40, is_sideways: true, ms: 20, speed: -2000 }
+    assert app.touched(moved, app.Finger { touch: .Up, at: 160, ms: 30 }, -40, 16, 300).1 == .Away { to: -300 }
+    assert app.touched(moved, app.Finger { touch: .Up, at: 160, ms: 2000 }, -40, 16, 300).1 == .Back
+}
+
+test "a card on its way out is not caught" {
+    assert along(1000, [(.Down, 20), (.Move, 40), (.Move, 150), (.Up, 150), (.Down, 150), (.Move, 60), (.Up, 60)]).0
+        == [.Not, .Along, .Along, .Away { to: 300 }, .Late, .Late, .Late]
+}
+
+test "a press, and a finger that moves the list, leave the card alone" {
+    assert along(10, [(.Down, 200), (.Move, 210), (.Up, 210)]).0 == [.Not, .Not, .Not]
+    assert along(10, [(.Down, 200), (.Lost, 205)]).0 == [.Not, .Not]
+    assert along(10, [(.Down, 200), (.Move, 240), (.Lost, 290)]).0 == [.Not, .Along, .Back]
+}
+
+test "a card caught on its way back goes on from where it is" {
+    let down = app.touched(app.Drag {}, app.Finger { touch: .Down, at: 100, ms: 0 }, 50, 16, 300).0
+    let (caught, _) = app.touched(down, app.Finger { touch: .Move, at: 120, ms: 10 }, 45, 16, 300)
+    assert caught.by == 49
+    assert app.touched(caught, app.Finger { touch: .Move, at: 130, ms: 20 }, 45, 16, 300).0.by == 59
+}

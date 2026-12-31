@@ -1,0 +1,57 @@
+/// The vectors of texts, which the search and the daily pick compare. A vector belongs to a purpose, a model and a size.
+namespace store
+
+/// The model whose vectors are kept, and their size. Those of another are passed over, and made again.
+pub const EMBEDDING_MODEL: str = "gemini-embedding-2"
+pub const EMBEDDING_DIMS: u64 = 768
+
+/// The hashes of the texts that have a vector.
+pub fn embedded_hashes(mut db: bsqlite.Database, purpose: str) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    let out: Set<str> = Set.new()
+    each_row(mut db, "SELECT hash FROM embeddings WHERE purpose = ? AND model = ? AND dims = $EMBEDDING_DIMS", [.text(purpose), .text(EMBEDDING_MODEL)]) { st =>
+        let _ = out.insert(text_at(st, 0) ?? "")
+        true
+    }?
+    out
+}
+
+/// Hands over the kept vectors one at a time, each with the hash of its text.
+pub fn each_vector(mut db: bsqlite.Database, purpose: str, on_vector: (str, Vec<f64>) -> ()) needs { std.sys.Fs } fails { Error } {
+    let vector: Vec<f64> = Vec.with_capacity(EMBEDDING_DIMS)
+    each_row(mut db, "SELECT hash, vector FROM embeddings WHERE purpose = ? AND model = ? AND dims = $EMBEDDING_DIMS", [.text(purpose), .text(EMBEDDING_MODEL)]) { st =>
+        if (try st.column(1)) is .Ok(.Blob(bytes)) {
+            vector.clear()
+            let r = std.bytes.Reader.new(bytes)
+            while r.u64_le() is .Some(bits) { vector.push(std.f64.from_bits(bits)) }
+            on_vector(text_at(st, 0) ?? "", vector)
+        }
+        true
+    }?
+}
+
+/// Keeps the vectors of texts, each with the hash of its text.
+pub fn add_vectors(mut db: bsqlite.Database, purpose: str, vectors: [(str, Vec<f64>)]) needs { std.sys.Fs } fails { Error } {
+    begin(mut db)?
+    settle(mut db, try {
+        for v in vectors {
+            let bytes = Vec.with_capacity<u8>(EMBEDDING_DIMS * 8)
+            for x in v.1 { bytes.push_u64_le(x.to_bits()) }
+            run_sql(mut db, "INSERT OR REPLACE INTO embeddings (purpose, hash, model, dims, vector) VALUES (?, ?, ?, $EMBEDDING_DIMS, ?)",
+                [.text(purpose), .text(v.0), .text(EMBEDDING_MODEL), .blob(bytes.view_of())])?
+        }
+    })?
+}
+
+/// Forgets the vectors of a purpose whose texts are no longer in use, those of any other model too.
+pub fn forget_vectors(mut db: bsqlite.Database, purpose: str, used: Set<str>) needs { std.sys.Fs } fails { Error } {
+    begin(mut db)?
+    settle(mut db, try {
+        let unused: Vec<str> = []
+        each_row(mut db, "SELECT hash FROM embeddings WHERE purpose = ?", [.text(purpose)]) { st =>
+            let hash = text_at(st, 0) ?? ""
+            if !used.contains(hash) { unused.push(hash) }
+            true
+        }?
+        for hash in unused { run_sql(mut db, "DELETE FROM embeddings WHERE purpose = ? AND hash = ?", [.text(purpose), .text(hash)])? }
+    })?
+}

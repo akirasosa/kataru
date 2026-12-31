@@ -1,0 +1,106 @@
+namespace server
+
+/// The answer to a message sent with the key for reading.
+priv fn told_agent(app: App, message: str) -> (u16, str) needs { clients.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let res = answer_of(app, post("/mcp", message).bearer("reader").header("mcp-protocol-version", "2025-06-18"))
+    (res.status, std.text.from_utf8_lossy(res.body))
+}
+
+/// What a tool says, and whether it failed.
+priv fn use_tool(app: App, tool: str, args: str) -> (str, bool) needs { clients.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.json.Bad } {
+    let (_, answer) = told_agent(app, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}")
+    let result = member(std.json.decode<std.json.Value>(answer)?, "result") ?? .Null
+    let .Some(.List { items }) = member(result, "content") else { return (answer, true) }
+    (text_member(items[0], "text") ?? "", member(result, "isError") == .Some(.Bool { value: true }))
+}
+
+test "only the key for reading opens the MCP server, and it opens nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        for req in [post("/mcp", "{}"), post("/mcp", "{}").bearer("key"), get("/mcp"), get("/mcp").bearer("key"), post("/mcp", "{}").header("authorization", "reader")] {
+            let res = answer_of(app, req)
+            assert res.status == 401 && res.body.is_empty()
+        }
+        for path in ["/api/items", "/api/search?q=a", "/api/candidates"] { assert answer_of(app, get(path).bearer("reader")).status == 401 }
+        for req in [get("/mcp"), http.TestReq.delete("/mcp"), http.TestReq.put("/mcp")] {
+            let res = answer_of(app, req.clone().bearer("reader"))
+            assert res.status == 405 && res.header("allow") == .Some("POST")
+        }
+        assert answer_of(app, post("/mcp", "{}").bearer("reader").header("origin", "https://a.example")).status == 403
+    }
+}
+
+test "an agent begins, and is offered two tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = open_app(Config { port: 1, data: "/data", reader: Reader { name: "a \"b\"" } }, test_keys())?
+        defer app_closed(move app)
+        for (asked, agreed) in [("2025-11-25", "2025-11-25"), ("2025-06-18", "2025-06-18"), ("2025-03-26", "2025-03-26"), ("2099-01-01", "2025-11-25")] {
+            let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$asked\",\"capabilities\":{},\"clientInfo\":{\"name\":\"a\",\"version\":\"1\"}}}"
+            assert told_agent(app, hello) == (200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"$agreed\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kataru\",\"version\":\"1\"}}}")
+        }
+        assert told_agent(app, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == (202, "")
+        assert told_agent(app, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}") == (202, "")
+        assert told_agent(app, "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}") == (200, "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}")
+        let (_, answer) = told_agent(app, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        let .Some(.List { items }) = member(member(std.json.decode<std.json.Value>(answer)?, "result") ?? .Null, "tools") else { assert false; return }
+        assert (text_member(items[0], "description") ?? "").contains("a \"b\" が過去の話題")
+        assert items.len() == 2 && text_member(items[0], "name") == .Some("search_articles") && text_member(items[1], "name") == .Some("read_article")
+    }
+}
+
+test "an agent finds an article, and reads it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics(["数式", "料理"], 0.1) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        // Eight in the evening in UTC is the next day in Japan.
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.nanos(1_797_364_800_000_000_000))
+        let new = store.NewItem { url: "https://x.com/a/status/1", status_id: .Some("1"), note: "あとで\n読む" }
+        let id = app.stored() { mut db => try store.submit(mut db, new) }?.item.id.clone()
+        assert use_tool(app, "read_article", "{\"id\":\"$id\"}")? == ("失敗しました: $id の記事はありません", true)
+        std.sys.Fs.make_dir_all("${app.items_dir}/$id")?
+        std.sys.Fs.write("${app.items_dir}/$id/article.md", std.bytes.of_str("Typst で数式を書く話。"))?
+        let _ = app.stored() { mut db => try store.complete(mut db, id, "Typst の数式", .None) }?
+        index(app)?
+
+        let listed = "よく合う順:\n1. 2026-12-16 Typst の数式（id: $id、送ったもの）\n   元: https://x.com/a/status/1\n   ひと言: あとで 読む\n   抜粋: Typst で数式を書く話。…"
+        assert use_tool(app, "search_articles", "{\"query\":\"数式\"}")? == (listed, false)
+        assert use_tool(app, "search_articles", "{\"query\":\"料理\",\"limit\":100}")? == ("合う記事は見つからなかった。語を変えて探し直せる。", false)
+        assert use_tool(app, "read_article", "{\"id\":\"$id\"}")?
+            == ("タイトル: Typst の数式\n元: https://x.com/a/status/1\n作成: 2026-12-15T20:00:00+00:00\nひと言: あとで\n読む\n\nTypst で数式を書く話。", false)
+        assert answer_of(app, get("/api/search?q=%20%E6%95%B0%E5%BC%8F").bearer("key")).body_text()? == "{\"results\":[{\"id\":\"$id\",\"score\":1.2}]}"
+        for none in ["/api/search", "/api/search?q=%20", "/api/search?q=%E6%96%99%E7%90%86"] { assert answer_of(app, get(none).bearer("key")).body_text()? == "{\"results\":[]}" }
+        assert answer_of(app, get("/api/search?q=%zz").bearer("key")).status == 400
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("数式")
+    }
+}
+
+test "an agent gets five articles unless it asks for up to twenty" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        for i in 0..21 { let _ = write(app, "$i", "題 $i", "本文。")? }
+        for (asked, count) in [("", "5"), (",\"limit\":7.0", "7"), (",\"limit\":1e1", "10"), (",\"limit\":100", "20"), (",\"limit\":0", "1")] {
+            let (said, _) = use_tool(app, "search_articles", "{\"query\":\"題\"$asked}")?
+            assert "$asked ${said.split("（id: ").len() - 1}" == "$asked $count"
+        }
+    }
+}
+
+test "an agent is told what it cannot do" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        assert use_tool(app, "read_article", "{\"id\":\"../etc\"}")? == ("失敗しました: ../etc の記事はありません", true)
+        for (tool, args, why) in [("search_articles", "{}", "query"), ("search_articles", "{\"query\":\"a\",\"limit\":1.5}", "limit"), ("search_articles", "[]", "query"), ("read_article", "{\"id\":1}", "id"), ("nope", "{}", "nope")] {
+            let (said, _) = use_tool(app, tool, args)?
+            assert said.contains("\"code\":-32602") && said.contains(why)
+        }
+        assert told_agent(app, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}").1.contains("-32601")
+        for bad in ["", "{", "[]", "{\"id\":1,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"id\":1}"] {
+            assert "$bad ${told_agent(app, bad).0}" == "$bad 400"
+        }
+        assert answer_of(app, post("/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}").bearer("reader").header("mcp-protocol-version", "2020-01-01")).status == 400
+    }
+}

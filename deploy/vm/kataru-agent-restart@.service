@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart %i of the agents' user, if it is running
+
+[Service]
+Type=oneshot
+User=kataru-agent
+ExecStart=/bin/sh -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) exec systemctl --user try-restart "$1"' sh %i
+TimeoutStartSec=1min

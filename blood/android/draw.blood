@@ -1,0 +1,475 @@
+/// Draws the parts of a page of `app` with Android's own views. The colours, the drawings and the boxes are in `res`.
+namespace android
+
+priv const VIEW: std.ffi.CStr = c"android/view/View"
+priv const GROUP: std.ffi.CStr = c"android/view/ViewGroup"
+priv const TEXT_VIEW: std.ffi.CStr = c"android/widget/TextView"
+priv const RADIO: std.ffi.CStr = c"android/widget/RadioButton"
+priv const IMAGE_VIEW: std.ffi.CStr = c"android/widget/ImageView"
+priv const FRAME: std.ffi.CStr = c"android/widget/FrameLayout"
+priv const LINEAR: std.ffi.CStr = c"android/widget/LinearLayout"
+priv const SIDEWAYS: std.ffi.CStr = c"android/widget/HorizontalScrollView"
+priv const PROGRESS_BAR: std.ffi.CStr = c"android/widget/ProgressBar"
+priv const PLACE: std.ffi.CStr = c"android/widget/LinearLayout$$LayoutParams"
+priv const RESOURCES: std.ffi.CStr = c"android/content/res/Resources"
+
+/// ViewGroup.LayoutParams.MATCH_PARENT and WRAP_CONTENT, as arguments.
+priv const FULL: u64 = 0xFFFF_FFFF
+priv const OWN: u64 = 0xFFFF_FFFE
+/// Gravity.CENTER_VERTICAL and CENTER.
+priv const MIDDLE: u64 = 16
+priv const CENTER: u64 = 17
+/// android.R.attr.progressBarStyleHorizontal
+priv const LINE_STYLE: u64 = 0x0101_0078
+/// View.VISIBLE and GONE
+priv const VISIBLE: u64 = 0
+priv const GONE: u64 = 8
+/// View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+priv const UNSEEN: u64 = 4
+
+// The tags of the views that follow the player.
+priv const TIMES: str = "times"
+priv const PROGRESS: str = "progress"
+
+/// What drawing needs of the screen it is for.
+@derive(Copy)
+pub struct Brush {
+    priv j: jni.Jni
+    priv page: u64
+    priv resources: u64
+    /// The pixels of 100 dp.
+    priv hundred: u64
+}
+
+priv fn brush(j: jni.Jni, page: u64) -> Brush needs { jni.Vm, std.Unsafe } {
+    let resources = j.object(page, jni.method(CONTEXT, c"getResources", c"()Landroid/content/res/Resources;"), [])
+    let id = resource(j, page, "hundred", "dimen")
+    let hundred = j.int(resources, jni.method(RESOURCES, c"getDimensionPixelSize", c"(I)I"), [id])
+    Brush { j, page, resources, hundred: hundred.to_u32().to_u64() }
+}
+
+/// The number of one of the app's resources, 0 if it has none of that name.
+priv fn resource(j: jni.Jni, context: u64, name: str, kind: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    let package = j.object(context, jni.method(CONTEXT, c"getPackageName", c"()Ljava/lang/String;"), [])
+    let resources = j.object(context, jni.method(CONTEXT, c"getResources", c"()Landroid/content/res/Resources;"), [])
+    let find = jni.method(RESOURCES, c"getIdentifier", c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I")
+    j.int(resources, find, [j.text(name), j.text(kind), package]).to_u32().to_u64()
+}
+
+pub fn Brush.px(b: Brush, dp: u64) -> u64 {
+    dp * b.hundred / 100
+}
+
+pub fn Brush.color(b: Brush, name: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    let id = resource(b.j, b.page, name, "color")
+    b.j.int(b.page, jni.method(CONTEXT, c"getColor", c"(I)I"), [id]).to_u32().to_u64()
+}
+
+priv fn tone_name(tone: app.Tone) -> str {
+    match tone {
+        .Normal => "on_surface"
+        .Muted => "muted"
+        .Primary => "primary"
+        .Error => "error"
+    }
+}
+
+priv fn icon_name(icon: app.Icon) -> str {
+    match icon {
+        .Play => "play"
+        .Pause => "pause"
+        .Replay => "replay"
+        .Next => "next"
+        .Sounding => "sounding"
+        .Back => "back"
+        .Headphones => "headphones"
+        .Book => "book"
+        .Refresh => "refresh"
+        .Browser => "browser"
+        .CloudOff => "cloud_off"
+        .More => "more"
+        .Less => "less"
+        .Add => "add"
+        .Candidates => "candidates"
+        .Settings => "settings"
+        .Share => "share"
+        .Close => "close"
+        .Check => "check"
+    }
+}
+
+/// An empty column.
+pub fn Brush.column(b: Brush) -> u64 needs { jni.Vm, std.Unsafe } {
+    let v = b.j.make(LINEAR, c"(Landroid/content/Context;)V", [b.page])
+    b.j.do(v, jni.method(LINEAR, c"setOrientation", c"(I)V"), [1])
+    v
+}
+
+/// An empty row.
+pub fn Brush.row(b: Brush) -> u64 needs { jni.Vm, std.Unsafe } {
+    let v = b.j.make(LINEAR, c"(Landroid/content/Context;)V", [b.page])
+    b.j.do(v, jni.method(LINEAR, c"setOrientation", c"(I)V"), [0])
+    b.j.do(v, jni.method(LINEAR, c"setGravity", c"(I)V"), [MIDDLE])
+    v
+}
+
+/// Adds a view to a column or a row. `share` is its part of the space that is left, in percent.
+pub fn Brush.add(b: Brush, to: u64, v: u64, width: u64, height: u64, share: u64) needs { jni.Vm, std.Unsafe } {
+    let place = b.j.make(PLACE, c"(IIF)V", [width, height, float(share)])
+    b.j.do(to, jni.method(GROUP, c"addView", c"(Landroid/view/View;Landroid/view/ViewGroup$$LayoutParams;)V"), [v, place])
+}
+
+/// Has a finger on one of the `views` push the card, to `drag_on_touch`. They share how far it is.
+priv fn Brush.push_by(b: Brush, views: Vec<u64>, card: u64, away: app.Press) needs { jni.Vm, std.Unsafe } {
+    let class = c"kataru/Drag"
+    let ear = b.j.make(class, c"()V", [])
+    b.j.put_field(ear, jni.method(class, c"page", OBJECT), b.page)
+    b.j.put_field(ear, jni.method(class, c"card", OBJECT), card)
+    b.j.put_field(ear, jni.method(class, c"away", c"Ljava/lang/String;"), b.j.text(std.json.encode(away)))
+    b.j.put_field(ear, jni.method(class, c"drag", c"Ljava/lang/String;"), b.j.text(std.json.encode(app.Drag {})))
+    for v in views {
+        b.j.do(v, jni.method(VIEW, c"setOnTouchListener", c"(Landroid/view/View$$OnTouchListener;)V"), [ear])
+    }
+}
+
+/// Lays a view over those that are in a frame already, as wide as it.
+pub fn Brush.lay(b: Brush, frame: u64, v: u64, height: u64) needs { jni.Vm, std.Unsafe } {
+    b.j.do(frame, jni.method(GROUP, c"addView", c"(Landroid/view/View;II)V"), [v, FULL, height])
+}
+
+pub fn Brush.pad(b: Brush, v: u64, left: u64, top: u64, right: u64, bottom: u64) needs { jni.Vm, std.Unsafe } {
+    b.j.do(v, jni.method(VIEW, c"setPadding", c"(IIII)V"), [b.px(left), b.px(top), b.px(right), b.px(bottom)])
+}
+
+pub fn Brush.backdrop(b: Brush, v: u64, drawing: str) needs { jni.Vm, std.Unsafe } {
+    let id = resource(b.j, b.page, drawing, "drawable")
+    b.j.do(v, jni.method(VIEW, c"setBackgroundResource", c"(I)V"), [id])
+}
+
+/// Has a press on the view come to `press_on_click`.
+priv fn Brush.listen(b: Brush, v: u64, press: app.Press) needs { jni.Vm, std.Unsafe } {
+    let class = c"kataru/Press"
+    let ear = b.j.make(class, c"()V", [])
+    b.j.put_field(ear, jni.method(class, c"page", OBJECT), b.page)
+    b.j.put_field(ear, jni.method(class, c"press", c"Ljava/lang/String;"), b.j.text(std.json.encode(press)))
+    b.j.do(v, jni.method(VIEW, c"setOnClickListener", c"(Landroid/view/View$$OnClickListener;)V"), [ear])
+}
+
+/// A press on the view does something only while it is `on`.
+priv fn Brush.press_or_fade(b: Brush, v: u64, on: bool, press: app.Press) needs { jni.Vm, std.Unsafe } {
+    if on {
+        b.backdrop(v, "press")
+        b.listen(v, press)
+    } else {
+        b.j.do(v, jni.method(VIEW, c"setAlpha", c"(F)V"), [float(38)])
+    }
+}
+
+priv fn Brush.describe(b: Brush, v: u64, label: str) needs { jni.Vm, std.Unsafe } {
+    b.j.do(v, jni.method(VIEW, c"setContentDescription", c"(Ljava/lang/CharSequence;)V"), [b.j.text(label)])
+}
+
+pub fn Brush.tag(b: Brush, v: u64, name: str) needs { jni.Vm, std.Unsafe } {
+    b.j.do(v, jni.method(VIEW, c"setTag", c"(Ljava/lang/Object;)V"), [b.j.text(name)])
+}
+
+priv fn set_words(j: jni.Jni, v: u64, text: str) needs { jni.Vm, std.Unsafe } {
+    j.do(v, jni.method(TEXT_VIEW, c"setText", c"(Ljava/lang/CharSequence;)V"), [j.text(text)])
+}
+
+priv fn Brush.words(b: Brush, text: str, look: app.Look, tone: str, lines: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let v = b.j.make(TEXT_VIEW, c"(Landroid/content/Context;)V", [b.page])
+    set_words(b.j, v, text)
+    let (sp, face) = match look {
+        .Heading => (28u64, "sans-serif-medium")
+        .Title => (16u64, "sans-serif-medium")
+        .Body => (14u64, "sans-serif")
+        .Small => (12u64, "sans-serif")
+    }
+    b.j.do(v, jni.method(TEXT_VIEW, c"setTextSize", c"(F)V"), [float(sp * 100)])
+    let create = jni.method(c"android/graphics/Typeface", c"create", c"(Ljava/lang/String;I)Landroid/graphics/Typeface;")
+    b.j.do(v, jni.method(TEXT_VIEW, c"setTypeface", c"(Landroid/graphics/Typeface;)V"), [b.j.static_object(create, [b.j.text(face), 0])])
+    b.j.do(v, jni.method(TEXT_VIEW, c"setTextColor", c"(I)V"), [b.color(tone)])
+    if lines > 0 {
+        b.j.do(v, jni.method(TEXT_VIEW, c"setMaxLines", c"(I)V"), [lines])
+        let at_end = b.j.static_field(jni.method(c"android/text/TextUtils$$TruncateAt", c"END", c"Landroid/text/TextUtils$$TruncateAt;"))
+        b.j.do(v, jni.method(TEXT_VIEW, c"setEllipsize", c"(Landroid/text/TextUtils$$TruncateAt;)V"), [at_end])
+    }
+    v
+}
+
+pub fn Brush.drawing(b: Brush, icon: app.Icon, tone: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    let v = b.j.make(IMAGE_VIEW, c"(Landroid/content/Context;)V", [b.page])
+    b.j.do(v, jni.method(IMAGE_VIEW, c"setImageResource", c"(I)V"), [resource(b.j, b.page, icon_name(icon), "drawable")])
+    b.j.do(v, jni.method(IMAGE_VIEW, c"setColorFilter", c"(I)V"), [b.color(tone)])
+    v
+}
+
+/// The width of a line that parts two views, in dp.
+priv const HAIR: u64 = 1
+
+/// The options of a choice in one bar. Its shape cuts the corners of the first and the last, and its edge goes over
+/// them.
+priv fn Brush.segments(b: Brush, of: Vec<app.Chip>, on: bool) -> u64 needs { jni.Vm, std.Unsafe } {
+    let v = b.row()
+    b.backdrop(v, "segments")
+    b.j.do(v, jni.method(VIEW, c"setClipToOutline", c"(Z)V"), [1])
+    let edge = b.j.object(b.page, jni.method(CONTEXT, c"getDrawable", c"(I)Landroid/graphics/drawable/Drawable;"), [resource(b.j, b.page, "segments_edge", "drawable")])
+    b.j.do(v, jni.method(VIEW, c"setForeground", c"(Landroid/graphics/drawable/Drawable;)V"), [edge])
+    let ones: Vec<u64> = []
+    let widest = 0u64
+    let before = 0u64
+    for i in 0..of.len() {
+        let chip = of[i]
+        if chip.chosen {
+            before = i
+        }
+        if i > 0 {
+            let line = b.space()
+            b.backdrop(line, "segments_line")
+            b.add(v, line, b.px(HAIR), FULL, 0)
+        }
+        let one = b.row()
+        b.j.do(one, jni.method(LINEAR, c"setGravity", c"(I)V"), [CENTER])
+        b.pad(one, 6, 0, 6, 0)
+        if chip.chosen {
+            b.add(one, b.drawing(.Check, "on_surface"), b.px(18), b.px(18), 0)
+            b.add(one, b.space(), b.px(4), 1, 0)
+        }
+        b.add(one, b.words(chip.name, .Body, "on_surface", 1), OWN, OWN, 0)
+        b.backdrop(one, if chip.chosen { "segment_chosen" } else { "segment" })
+        b.j.do(one, jni.method(VIEW, c"setSelected", c"(Z)V"), [if chip.chosen { 1 } else { 0 }])
+        if on {
+            b.listen(one, chip.press)
+        } else {
+            b.j.do(one, jni.method(VIEW, c"setAlpha", c"(F)V"), [float(38)])
+        }
+        b.add(v, one, 0, b.px(44), 100)
+        // With no limit to its width or height.
+        b.j.do(one, jni.method(VIEW, c"measure", c"(II)V"), [0, 0])
+        widest = std.num.max(widest, b.j.int(one, jni.method(VIEW, c"getMeasuredWidth", c"()I"), []).to_u32().to_u64())
+        ones.push(one)
+    }
+    // None is cut while the bar can move instead.
+    for one in ones {
+        b.j.do(one, jni.method(VIEW, c"setMinimumWidth", c"(I)V"), [widest])
+    }
+    let sideways = b.j.make(SIDEWAYS, c"(Landroid/content/Context;)V", [b.page])
+    b.j.do(sideways, jni.method(VIEW, c"setHorizontalScrollBarEnabled", c"(Z)V"), [0])
+    // As wide as the page when the bar is not wider.
+    b.j.do(sideways, jni.method(SIDEWAYS, c"setFillViewport", c"(Z)V"), [1])
+    b.j.do(sideways, jni.method(GROUP, c"addView", c"(Landroid/view/View;)V"), [v])
+    // The chosen one is seen, with a part of the one before it. Android moves no further than the bar goes, so the bar
+    // has to have its size already, and once more when the page gives it its width.
+    b.j.do(sideways, jni.method(VIEW, c"measure", c"(II)V"), [0, 0])
+    b.j.do(sideways, jni.method(VIEW, c"layout", c"(IIII)V"), [0, 0, 0, b.px(44)])
+    b.j.do(sideways, jni.method(VIEW, c"setScrollX", c"(I)V"), [if before > 0 { before * widest - widest / 2 } else { 0 }])
+    sideways
+}
+
+/// A view that only takes room.
+priv fn Brush.space(b: Brush) -> u64 needs { jni.Vm, std.Unsafe } {
+    b.j.make(VIEW, c"(Landroid/content/Context;)V", [b.page])
+}
+
+/// Words after a drawing.
+priv fn Brush.marked_words(b: Brush, icon: app.Icon, text: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    let v = b.row()
+    b.add(v, b.drawing(icon, "primary"), b.px(24), b.px(24), 0)
+    b.add(v, b.space(), b.px(8), 1, 0)
+    b.add(v, b.words(text, .Body, "primary", 1), OWN, OWN, 0)
+    v
+}
+
+/// The view of a node, with nothing around it.
+pub fn Brush.draw(b: Brush, node: app.Node) -> u64 needs { jni.Vm, std.Unsafe } {
+    match node {
+        .Words { text, look, tone, lines } => b.words(text, look, tone_name(tone), lines)
+        .Sign { icon, tone } => b.drawing(icon, tone_name(tone))
+        .Button { icon, label, tone, large, on, press } => {
+            let v = b.drawing(icon, tone_name(tone))
+            let edge = if large { 8u64 } else { 12u64 }
+            b.pad(v, edge, edge, edge, edge)
+            b.describe(v, label)
+            b.press_or_fade(v, on, press)
+            // Android fits the drawing into what the padding leaves.
+            v
+        }
+        .Action { words, label, on, press } => {
+            let v = b.words(words, .Body, "primary", 1)
+            b.pad(v, 12, 14, 12, 14)
+            b.describe(v, label)
+            b.press_or_fade(v, on, press)
+            v
+        }
+        .Tab { icon, name, chosen, press } => {
+            let tone = if chosen { "primary" } else { "muted" }
+            let v = b.column()
+            b.j.do(v, jni.method(LINEAR, c"setGravity", c"(I)V"), [CENTER])
+            b.pad(v, 0, 10, 0, 10)
+            b.add(v, b.drawing(icon, tone), b.px(24), b.px(24), 0)
+            b.add(v, b.words(name, .Small, tone, 1), OWN, OWN, 0)
+            b.j.do(v, jni.method(VIEW, c"setSelected", c"(Z)V"), [if chosen { 1 } else { 0 }])
+            b.backdrop(v, "press")
+            b.listen(v, press)
+            v
+        }
+        .Row { of } => b.across(of)
+        .Notice { of } => {
+            let v = b.across(of)
+            // View.ACCESSIBILITY_LIVE_REGION_POLITE
+            b.j.do(v, jni.method(VIEW, c"setAccessibilityLiveRegion", c"(I)V"), [1])
+            v
+        }
+        .Column { of, press } => {
+            let v = b.column()
+            for one in of {
+                b.add(v, b.draw(one), FULL, OWN, 0)
+            }
+            if press is .Some(what) {
+                b.backdrop(v, "press")
+                b.listen(v, what)
+            }
+            v
+        }
+        .Inset { of } => {
+            let v = b.column()
+            b.pad(v, 16, 4, 4, 4)
+            for one in of {
+                b.add(v, b.draw(one), FULL, OWN, 0)
+            }
+            v
+        }
+        .Card { of, faded, press } => {
+            let v = b.across(of)
+            b.backdrop(v, "card")
+            // A button has room of its own around its drawing.
+            let left = if !of.is_empty() && of[0] is .Button { 8u64 } else { 16u64 }
+            b.pad(v, left, 12, 16, 12)
+            if faded {
+                b.j.do(v, jni.method(VIEW, c"setAlpha", c"(F)V"), [float(60)])
+            }
+            if press is .Some(what) {
+                b.listen(v, what)
+            }
+            v
+        }
+        .Swipe { card, icon, behind, away } => {
+            let v = b.j.make(FRAME, c"(Landroid/content/Context;)V", [b.page])
+            let under = b.row()
+            b.pad(under, 24, 0, 24, 0)
+            b.add(under, b.marked_words(icon, behind), OWN, OWN, 0)
+            b.add(under, b.space(), 0, 1, 100)
+            b.add(under, b.marked_words(icon, behind), OWN, OWN, 0)
+            b.j.do(under, jni.method(VIEW, c"setImportantForAccessibility", c"(I)V"), [UNSEEN])
+            b.lay(v, under, FULL)
+            for one in card {
+                let over = b.draw(one)
+                let views: Vec<u64> = [over]
+                // A button takes the finger that comes down on it, so it moves the card too.
+                if one is .Card { of, .. } && !of.is_empty() && of[0] is .Button {
+                    views.push(b.j.object(over, jni.method(GROUP, c"getChildAt", c"(I)Landroid/view/View;"), [0]))
+                }
+                b.push_by(views, over, away)
+                b.lay(v, over, OWN)
+            }
+            v
+        }
+        .Choice { of, on } => b.segments(of, on)
+        .Field { label, value, entry } => {
+            let v = b.column()
+            b.pad(v, 0, 8, 0, 8)
+            b.add(v, b.words(label, .Small, "muted", 1), FULL, OWN, 0)
+            let field = b.j.make(EDIT, c"(Landroid/content/Context;)V", [b.page])
+            set_words(b.j, field, value)
+            // android.text.InputType: TYPE_CLASS_TEXT with TYPE_TEXT_VARIATION_URI or _PASSWORD.
+            let kind = match entry {
+                .Address => 0x11u64
+                .Key => 0x81u64
+            }
+            b.j.do(field, jni.method(EDIT, c"setInputType", c"(I)V"), [kind])
+            let ear = b.j.make(c"kataru/Typed", c"()V", [])
+            b.j.put_field(ear, jni.method(c"kataru/Typed", c"page", OBJECT), b.page)
+            b.j.put_field(ear, jni.method(c"kataru/Typed", c"entry", STRING), b.j.text(std.json.encode(entry)))
+            b.j.do(field, jni.method(EDIT, c"addTextChangedListener", c"(Landroid/text/TextWatcher;)V"), [ear])
+            b.add(v, field, FULL, OWN, 0)
+            v
+        }
+        .Radio { name, chosen, on, press } => {
+            let v = b.j.make(RADIO, c"(Landroid/content/Context;)V", [b.page])
+            set_words(b.j, v, name)
+            b.j.do(v, jni.method(TEXT_VIEW, c"setTextColor", c"(I)V"), [b.color("on_surface")])
+            b.pad(v, 12, 12, 12, 12)
+            b.j.do(v, jni.method(RADIO, c"setChecked", c"(Z)V"), [if chosen { 1 } else { 0 }])
+            b.press_or_fade(v, on, press)
+            // Off, it takes no press either, which alone would move the dot.
+            b.j.do(v, jni.method(VIEW, c"setEnabled", c"(Z)V"), [if on { 1 } else { 0 }])
+            v
+        }
+        .Spinner => b.j.make(PROGRESS_BAR, c"(Landroid/content/Context;)V", [b.page])
+        .Working => {
+            let v = b.j.make(PROGRESS_BAR, c"(Landroid/content/Context;Landroid/util/AttributeSet;I)V", [b.page, 0, LINE_STYLE])
+            b.j.do(v, jni.method(PROGRESS_BAR, c"setIndeterminate", c"(Z)V"), [1])
+            v
+        }
+        .Progress => {
+            let v = b.j.make(PROGRESS_BAR, c"(Landroid/content/Context;Landroid/util/AttributeSet;I)V", [b.page, 0, LINE_STYLE])
+            b.tag(v, PROGRESS)
+            v
+        }
+        .Slider => {
+            let v = b.j.make(c"android/widget/SeekBar", c"(Landroid/content/Context;)V", [b.page])
+            let ear = b.j.make(c"kataru/Slide", c"()V", [])
+            b.j.put_field(ear, jni.method(c"kataru/Slide", c"page", OBJECT), b.page)
+            let listen = c"(Landroid/widget/SeekBar$$OnSeekBarChangeListener;)V"
+            b.j.do(v, jni.method(c"android/widget/SeekBar", c"setOnSeekBarChangeListener", listen), [ear])
+            b.describe(v, "再生している位置")
+            b.tag(v, PROGRESS)
+            v
+        }
+        .Times => {
+            let v = b.words("", .Small, "muted", 1)
+            b.tag(v, TIMES)
+            v
+        }
+    }
+}
+
+priv fn Brush.across(b: Brush, of: Vec<app.Node>) -> u64 needs { jni.Vm, std.Unsafe } {
+    let v = b.row()
+    for one in of {
+        let shares = match one {
+            .Column | .Inset | .Tab => true
+            _ => false
+        }
+        if shares {
+            b.add(v, b.draw(one), 0, OWN, 100)
+        } else if one is .Button { large, .. } {
+            let side = if large { b.px(56) } else { b.px(48) }
+            b.add(v, b.draw(one), side, side, 0)
+        } else if one is .Spinner {
+            b.add(v, b.draw(one), b.px(24), b.px(24), 0)
+        } else {
+            b.add(v, b.draw(one), OWN, OWN, 0)
+        }
+    }
+    v
+}
+
+/// Shows `of` in a column in place of what was there. The column stays untouched if it shows the same already, so that
+/// a press or a reader of the screen is not cut off.
+pub fn Brush.put(b: Brush, column: u64, of: Vec<app.Node>) needs { jni.Vm, std.Unsafe } {
+    let shown = std.json.encode(of)
+    if b.j.read(b.j.object(column, jni.method(VIEW, c"getTag", c"()Ljava/lang/Object;"), [])) == shown {
+        return
+    }
+    b.j.do(column, jni.method(GROUP, c"removeAllViews", c"()V"), [])
+    for one in of {
+        b.add(column, b.draw(one), FULL, OWN, 0)
+    }
+    b.tag(column, shown)
+}
+
+priv fn show_view(j: jni.Jni, v: u64, how: u64) needs { jni.Vm, std.Unsafe } {
+    j.do(v, jni.method(VIEW, c"setVisibility", c"(I)V"), [how])
+}

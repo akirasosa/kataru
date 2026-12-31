@@ -1,0 +1,157 @@
+/// What the app saw, such as a press of play with the player's state then, or a crash, for the server's log: what goes
+/// wrong on the phone can be looked into without the phone at hand.
+///
+/// An event waits in a file, a line of JSON each, until the server has it, so one from a crash or from offline arrives
+/// later.
+namespace app
+
+/// How many wait at most. The oldest go first.
+priv const MOST_KEPT: u64 = 300
+/// Past this many bytes the oldest go at once, and not only when the rest is sent.
+priv const MOST_WAITING_BYTES: u64 = 500_000
+/// How many characters a value may have, as the server logs no more.
+priv const MOST_CHARS: u64 = 4000
+/// What one request carries: the server takes 100 events and 64 KiB.
+priv const MOST_SENT: u64 = 100
+priv const MOST_BYTES: u64 = 48_000
+
+priv fn events_file(files: str) -> str {
+    "$files/events.jsonl"
+}
+
+/// The file of events is read and changed under this lock, which nobody holds while waiting for the network.
+priv fn lock_file(files: str) -> str {
+    "$files/events.lock"
+}
+
+priv fn crash_file(files: str) -> str {
+    "$files/events-crash.jsonl"
+}
+
+pub struct Event {
+    pub name: str
+    pub at: str
+    /// Which app this is, and which build.
+    pub app: str
+    pub facts: Vec<(str, str)>
+}
+
+/// Writes an event down.
+pub fn keep_event(files: str, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(lock_file(files), .Append)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    if append(events_file(files), event)? > MOST_WAITING_BYTES {
+        drop_events(files, 0)?
+    }
+}
+
+/// The same for an error that ends the app. It waits for no lock: what failed may hold it.
+pub fn keep_crash(files: str, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = append(crash_file(files), event)?
+}
+
+/// How long the file is then.
+priv fn append(file: str, event: Event) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line: Map<str, str> = Map.new()
+    line.insert("event", event.name.clone())
+    line.insert("at", event.at.clone())
+    line.insert("app", event.app.clone())
+    for (fact, value) in event.facts {
+        line.insert(fact.clone(), text.both_ends(value, MOST_CHARS))
+    }
+    let bytes = std.bytes.of_str("${std.json.encode(line)}\n")
+    let to = std.sys.Fs.open(file, .Append)?
+    defer std.sys.Fs.close_quiet(move to)
+    std.sys.Fs.write_all(to, bytes[0..bytes.len()])?
+    std.sys.Fs.size(to)?
+}
+
+priv fn lines_in(file: str) -> Vec<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(file) ?? []
+    // The phone may go off in the middle of a letter.
+    let all = std.text.from_utf8_lossy(bytes[0..bytes.len()])
+    [line.clone() for line in all.split("\n") if line != ""]
+}
+
+/// Takes the first `count` away, and more if too many wait. Only under the lock.
+priv fn drop_events(files: str, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = lines_in(events_file(files))
+    let over = if all.len() > MOST_KEPT { all.len() - MOST_KEPT } else { 0 }
+    let gone = std.num.min(std.num.max(count, over), all.len())
+    if gone > 0 {
+        write_lines(events_file(files), all[gone..all.len()])?
+    }
+}
+
+priv fn write_lines(file: str, lines: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: str = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(out))?
+}
+
+/// The next request, after `done` lines were sent: how many lines it has, and its body.
+priv fn next_batch(files: str, done: u64) -> (u64, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(lock_file(files), .Append)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    drop_events(files, done)?
+    let crashes = lines_in(crash_file(files))
+    if !crashes.is_empty() {
+        let all = lines_in(events_file(files))
+        for line in crashes {
+            all.push(line.clone())
+        }
+        write_lines(events_file(files), all[0..all.len()])?
+        std.sys.Fs.remove(crash_file(files))?
+        drop_events(files, 0)?
+    }
+    batch(lines_in(events_file(files)))
+}
+
+/// Brings what waits to the server. What it does not take now stays.
+pub fn send_events(files: str) needs { Api, std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$files/events-send.lock", .Append)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Who is at it already takes these too, or leaves them to the next.
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let sent = 0u64
+    loop {
+        let (lines, body) = next_batch(files, sent)?
+        if lines == 0 {
+            return
+        }
+        let answer = try { Api.ask("POST", "/events", body)? } catch { Offline => return }
+        // What the server refuses for good must not hold up the rest. A wrong key is no such refusal.
+        let settled = (answer.status >= 200 && answer.status < 300) || answer.status == 400 || answer.status == 413
+        if !settled {
+            return
+        }
+        sent = lines
+    }
+}
+
+/// The first events that fit in one request, and how many lines they are. A line that is no event, as when the phone
+/// went off halfway, counts and is left out.
+priv fn batch(waiting: Vec<str>) -> (u64, str) {
+    let events: Vec<std.json.Value> = []
+    let lines = 0u64
+    let bytes = 0u64
+    for line in waiting {
+        if events.len() == MOST_SENT || (!events.is_empty() && bytes + line.len() + 1 > MOST_BYTES) {
+            break
+        }
+        lines += 1
+        if (try std.json.decode<std.json.Value>(line)) is .Ok(event) {
+            bytes += line.len() + 1
+            events.push(event.clone())
+        }
+    }
+    (lines, std.json.encode(contract.Events { events: move events }))
+}

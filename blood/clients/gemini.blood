@@ -1,0 +1,102 @@
+/// Gemini: vectors that tell what texts are about, and yes-or-no questions.
+namespace clients
+
+/// What `embed` makes: vectors of another model or size cannot be compared with these. The model ignores taskType and
+/// takes the task as a prefix on the text ("task: search result | query: …").
+pub const EMBEDDING_MODEL: str = "gemini-embedding-2"
+/// Plenty for a few thousand articles.
+pub const EMBEDDING_DIMS: u64 = 768
+
+/// The most texts one request embeds.
+priv const EMBED_BATCH: u64 = 100
+
+/// How long a search waits for its own vector: past this it goes on by the words alone.
+priv const SEARCH_LIMIT_MS: u64 = 5_000
+
+priv const GEMINI: str = "https://generativelanguage.googleapis.com/v1beta"
+
+/// Answers a question with a calibrated probability instead of writing text.
+priv const DECISION_MODEL: str = "gemini-decision-2"
+
+@derive(std.Json)
+priv struct Part { text: str }
+@derive(std.Json)
+priv struct Content { parts: Vec<Part> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct EmbedOne { model: str, content: Content, output_dimensionality: u64 }
+@derive(std.Json)
+priv struct EmbedAll { requests: Vec<EmbedOne> }
+@derive(std.Json)
+priv struct Embedding { values: Vec<f64> }
+@derive(std.Json)
+priv struct Embedded { embeddings: Vec<Embedding> }
+
+@derive(std.Json)
+priv struct Question { r#type: str, instructions: str }
+@derive(std.Json)
+priv struct Questions { yes: Question }
+@derive(std.Json)
+priv struct Decide { model: str, input: str, questions: Questions }
+@derive(std.Json, Copy)
+priv struct Yes { noul: f64 }
+@derive(std.Json, Copy)
+priv struct Answers { yes: Yes }
+@derive(std.Json, Copy)
+priv struct Decision { answers: Answers }
+
+priv fn gemini(key: str, path: str, body: str) -> Ask {
+    Ask { url: "$GEMINI/$path", headers: [("x-goog-api-key", key.clone())], body: .Some(std.bytes.of_str(body)) }
+}
+
+/// The vector scaled to length 1, so that a dot product is a cosine.
+priv fn unit(move values: Vec<f64>) -> Vec<f64> {
+    let squares: f64 = 0.0
+    for v in values { squares += v * v }
+    let length = squares.sqrt()
+    if length > 0.0 { for v in mut values { v = v / length } }
+    values
+}
+
+priv fn embedding_ask(key: str, texts: [str]) -> Ask {
+    let requests = [EmbedOne { model: "models/$EMBEDDING_MODEL", content: Content { parts: [Part { text: t.clone() }] }, output_dimensionality: EMBEDDING_DIMS } for t in texts]
+    gemini(key, "models/$EMBEDDING_MODEL:batchEmbedContents", std.json.encode(EmbedAll { requests }))
+}
+
+priv fn vectors_in(asked: str, answer: Answer, count: u64) -> Vec<Vec<f64>> fails { Error } {
+    let Embedded { embeddings } = read<Embedded>(asked, answer)?
+    if embeddings.len() != count { fail Error { asked: asked.clone(), why: "asked for $count embeddings, got ${embeddings.len()}" } }
+    [unit(one.values.clone()) for one in embeddings]
+}
+
+/// The unit vector of what is searched for. The user waits for it, and a refusal tells no more than its status, for its
+/// words may quote the search.
+pub fn embed_search(key: str, query: str) -> Vec<f64> needs { Web } fails { Error } {
+    let asked = "a search's embedding"
+    let ask = Ask { limit_ms: SEARCH_LIMIT_MS, ..embedding_ask(key, ["task: search result | query: $query"]) }
+    vectors_in(asked, answered(asked, ask)?, 1)?[0].clone()
+}
+
+/// One unit vector for each text, in order.
+pub fn embed(key: str, texts: [str]) -> Vec<Vec<f64>> needs { Web } fails { Error } {
+    let asked = "embeddings"
+    let made: Vec<Vec<f64>> = []
+    let from: u64 = 0
+    while from < texts.len() {
+        let to = std.num.min<u64>(from + EMBED_BATCH, texts.len())
+        let answer = answered_in_full(asked, embedding_ask(key, texts[from..to]), 200)?
+        for one in vectors_in(asked, answer, to - from)? { made.push(one.clone()) }
+        from = to
+    }
+    made
+}
+
+/// How likely the answer to a yes-or-no question about `input` is yes, from 0 to 1.
+pub fn probability(key: str, input: str, question: str) -> f64 needs { Web } fails { Error } {
+    let asked = "a yes-or-no question"
+    let decide = Decide { model: DECISION_MODEL, input: input.clone(), questions: Questions { yes: Question { r#type: "noul", instructions: question.clone() } } }
+    let decision = read<Decision>(asked, answered_in_full(asked, gemini(key, "decisions", std.json.encode(decide)), 200)?)?
+    let yes = decision.answers.yes.noul
+    if yes < 0.0 || yes > 1.0 { fail unread(asked) }
+    yes
+}

@@ -1,0 +1,45 @@
+namespace server
+
+/// Whether the disk takes what is written.
+priv shareable service Disk {
+    fn is_full() -> bool;
+    fn set_full(full: bool);
+}
+
+priv layer FlakyDisk: Disk {
+    let full: Atomic<u8> = Atomic.new<u8>(0)
+    fn is_full() -> bool { full.load(.Acquire) == 1 }
+    fn set_full(to: bool) { full.store(if to { 1 } else { 0 }, .Release) }
+}
+
+priv layer FlakyFs: std.sys.Fs needs { std.sys.Fs, Disk } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if Disk.is_full() { fail std.sys.io(.Other { code: 28 }, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if Disk.is_full() { fail std.sys.io(.Other { code: 28 }, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv fn add(app: App, token: str) needs { std.sys.Fs } fails { store.Error } {
+    app.stored() { mut db => try store.add_device(mut db, token) }?
+}
+
+test "the server goes on once a disk that was full has room" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FlakyDisk } {
+        provide { FlakyFs } {
+            let app = open_app(Config { port: 1, data: "/data" }, test_keys())?
+            defer app_closed(move app)
+            add(app, "one")?
+            Disk.set_full(true)
+            assert (try add(app, "two")) is .Err(.Sqlite(_))
+            assert (try add(app, "three")) is .Err(.Sqlite(_))
+            Disk.set_full(false)
+            add(app, "four")?
+            assert app.stored() { mut db => try store.device_tokens(mut db) }? == ["one", "four"]
+        }
+    }
+}

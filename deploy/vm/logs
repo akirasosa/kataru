@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Usage: deploy/on-vm 'sudo bash -s' <deploy/vm/logs
+# The last 300 lines of the server's log.
+# _UID=0: anyone on the VM can write an entry that names the unit.
+exec journalctl --no-pager -n 300 _UID="$(id -u kataru)" + _UID=0 UNIT=kataru.service

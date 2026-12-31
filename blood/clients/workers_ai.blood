@@ -1,0 +1,49 @@
+/// Cloudflare Workers AI's clairic-flash, which estimates a value rather than writing text. Measured on the first 91
+/// articles (docs/research/reranking.md), every right answer scored 0.52 or more, and no article scored over 0.27 for
+/// searches nothing answered.
+namespace clients
+
+priv const JUDGE: str = "clairic-flash"
+
+/// How much of an article the judge reads: enough to know its subject, few tokens.
+priv const ARTICLE_CHARS: u64 = 3_000
+
+/// A judgement takes about 0.3 s from the VM, but a cold one has taken 7 to 27 s, and a search does not wait that long.
+priv const JUDGE_LIMIT_MS: u64 = 5_000
+
+priv const RELEVANCE: str = "この記事が、問いが探している話題についてどれだけ書かれているか。0 は無関係、10 はまさにその話題。"
+
+pub struct Cloudflare { pub account: str, pub token: str }
+
+@derive(std.Json)
+priv struct Scale { r#type: str, min: i64, max: i64, step: i64, instructions: str }
+@derive(std.Json)
+priv struct Fields { relevance: Scale }
+@derive(std.Json)
+priv struct Judge { model: str, state: str, fields: Fields }
+@derive(std.Json, Copy)
+priv struct Mean { mean: f64 }
+@derive(std.Json, Copy)
+priv struct Estimates { relevance: Mean }
+@derive(std.Json, Copy)
+priv struct Estimated { answers: Estimates }
+@derive(std.Json, Copy)
+priv struct Judged { success: bool, result: Option<Estimated> }
+
+/// How much an article is about what a search looks for, from 0 to 1.
+pub fn relevance(keys: Cloudflare, query: str, title: str, article: str) -> f64 needs { Web } fails { Error } {
+    let asked = "a search's judge"
+    let judge = Judge {
+        model: JUDGE,
+        state: "問い: $query\n\n記事のタイトル: $title\n\n記事:\n${text.first_chars(article, ARTICLE_CHARS)}",
+        fields: Fields { relevance: Scale { r#type: "estimate", min: 0, max: 10, step: 1, instructions: RELEVANCE } },
+    }
+    let url = "https://api.cloudflare.com/client/v4/accounts/${in_url(keys.account)}/ai/run/@cf/cloudflare/$JUDGE"
+    let ask = Ask { url, headers: [("authorization", "Bearer ${keys.token}")], body: .Some(std.bytes.of_str(std.json.encode(judge))), limit_ms: JUDGE_LIMIT_MS }
+    let judged = read<Judged>(asked, answered(asked, ask)?)?
+    if !judged.success { fail Error { asked, why: "did not succeed" } }
+    let .Some(estimated) = judged.result else { fail unread(asked) }
+    let mean = estimated.answers.relevance.mean
+    if mean < 0.0 || mean > 10.0 { fail unread(asked) }
+    mean / 10.0
+}

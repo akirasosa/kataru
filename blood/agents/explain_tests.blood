@@ -1,0 +1,32 @@
+namespace agents
+
+/// Says the command it is given in the place of how it ended.
+priv layer Saying: Commands {
+    fn print(_command: [str], _folder: str, _limit_s: u64, _stop: std.tasks.CancelToken) -> Ended fails { Error } { .Code(0) }
+    fn restart(_service: str, _folder: str, _stop: std.tasks.CancelToken) -> Ended fails { Error } { .Code(0) }
+    fn run(command: [str], folder: str, limit_s: u64, _stop: std.tasks.CancelToken) -> Ended fails { Error } {
+        .Signal("$folder $limit_s: ${std.text.join(command.to_vec(), " ")}")
+    }
+}
+
+priv fn asked(model: str) -> Result<Ended, Error> {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    provide { Saying } { try explain(Job { folder: "/run", model: model.clone(), prompt: "処理して。", limit_s: 90 }, never.token()) }
+}
+
+test "the model says which agent explains, and how hard it thinks" {
+    assert asked("gemini-4-hydrogen-high") == .Ok(.Signal("/run 90: agy --model gemini-4-hydrogen-high --dangerously-skip-permissions --print-timeout 90s -p 処理して。"))
+    assert asked("codex/gpt-6.2-sol/medium") == .Ok(.Signal("/run 90: codex exec --model gpt-6.2-sol -c model_reasoning_effort=medium -c sandbox_workspace_write.network_access=true -c approval_policy=never -c web_search=live --sandbox workspace-write --skip-git-repo-check --ephemeral 処理して。"))
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let contained = provide { Saying } { try explain(Job { folder: "/run", model: "codex/m/low", prompt: "", limit_s: 90, in_container: true }, never.token()) }
+    assert contained is .Ok(.Signal(command)) && command.contains(" --sandbox danger-full-access ")
+    assert agent_of("codex/m/low") == "codex" && agent_of("gemini") == "agy"
+}
+
+test "a model that is not whole is refused" {
+    for model in ["codex/no-effort", "codex//low", "codex/m/", "codex/m/low/more"] {
+        assert asked(model) == .Err(.Failed { command: "codex", why: "使えないモデルです: $model" })
+    }
+}

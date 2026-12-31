@@ -1,0 +1,29 @@
+namespace page
+
+test "emphasis beside Japanese ends where it is meant to" {
+    check_bodies([
+        ("before a letter", "**ポイント：**説明", "<p><strong>ポイント：</strong>説明</p>"),
+        ("before a full-width digit", "**重要。**１つ目", "<p><strong>重要。</strong>１つ目</p>"),
+        ("before a circled digit", "は**「a」**①", "<p>は<strong>「a」</strong>①</p>"),
+        ("round brackets", "は**(A)**は", "<p>は<strong>(A)</strong>は</p>"),
+        ("one star", "*「a」*は", "<p><em>「a」</em>は</p>"),
+        ("struck out", "~~「a」~~は", "<p><del>「a」</del>は</p>"),
+        ("two pairs", "**A**と**「B」**です", "<p><strong>A</strong>と<strong>「B」</strong>です</p>"),
+        ("around a link", "**[「a」](https://x.example)**は", "<p><strong><a href=\"https://x.example\">「a」</a></strong>は</p>"),
+        ("beside Latin letters", "x**「a」**y", "<p>x<strong>「a」</strong>y</p>"),
+        ("around code", "**`a`**を", "<p><strong><code>a</code></strong>を</p>"),
+        ("not in an address", "[x](https://a.example/**「a」**は)", "<p><a href=\"https://a.example/**%E3%80%8Ca%E3%80%8D**%E3%81%AF\">x</a></p>"),
+        ("not in code", "`**「a」**は`", "<p><code>**「a」**は</code></p>"),
+        ("not after a backslash", "\\**「a」**は", "<p>**「a」**は</p>"),
+    ])
+}
+
+test "an article's own marks are not taken for ours" {
+    let note = "\n\n[^1]: 注"
+    for forged in ["\u{1d9fd}9\u{1d9fe}", "&#x1D9fd;9&#x1d9fe;", "&#121341;9&#0121342;", "[a\u{1d9fd}9\u{1d9fe}](https://a.example/&#x1d9fd;9&#x1d9fe;)", "![\u{1d9fd}9&#x1d9fe;](x)", "`\u{1d9fd}9\u{1d9fe}`", "\u{1d9ff}", "&#x1d9ff;"] {
+        let made = body("a[^1]$forged$note")
+        assert made.contains("\u{fffd}") || made.contains("%EF%BF%BD")
+        for mark in [NOTE_TEXT, NOTE_END_TEXT, JOINT_TEXT] { assert !made.contains(mark) }
+    }
+    assert cleaned("&#x41;&#;&#x") == "&#x41;&#;&#x"
+}

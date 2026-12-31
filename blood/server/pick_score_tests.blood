@@ -1,0 +1,39 @@
+namespace server
+
+/// A vector at a closeness to (1, 0).
+priv fn at_closeness(c: f64) -> Vec<f64> { [c, (1.0 - c * c).sqrt()] }
+
+priv fn weighed_of(from_hn: bool, popularity: i64, move nearest: Vec<f64>) -> Weighed {
+    let page = store.Candidate { url: "", title: "", author: "", text: "" }
+    Weighed { news: News { page, from_hn, popularity, posted: std.time.Timestamp { ns: 0 } }, nearest }
+}
+
+test "a score adds the likeness and the popularity, each on the source's own scale" {
+    let all = [weighed_of(true, 1_000, [0.9]), weighed_of(true, 0, [0.8]), weighed_of(false, 0, [0.5]), weighed_of(false, 0, [0.1])].to_vec()
+    score(mut all)
+    let rows = all.map { w => std.text.join([w.likeness, w.popularity, w.score].to_vec().map({ v => std.text.fmt_f64_fixed(v, 1) }), " ") }
+    assert rows == ["1.0 1.0 2.0", "-1.0 -1.0 -2.0", "1.0 0.0 1.0", "-1.0 0.0 -1.0"]
+    let alone = [weighed_of(true, 5, [])].to_vec()
+    score(mut alone)
+    assert alone[0].score == 0.0
+}
+
+test "the five nearest examples count, and the three nearest stories that are near enough" {
+    let nearest: Vec<f64> = []
+    for c in [0.1f64, 0.9, 0.5, 0.7, 0.3, 0.8] { push_nearest(mut nearest, c) }
+    assert nearest == [0.9, 0.8, 0.7, 0.5, 0.3]
+    let near: Vec<Near> = []
+    for (c, words) in [(0.69f64, "far"), (0.71, "same"), (0.8, "a"), (0.9, "b"), (0.8, "c"), (0.7, "d")] { push_near(mut near, c, words) }
+    assert near.map({ n => n.words.clone() }) == ["b", "a", "c"]
+    push_near(mut near, 0.95, "e")
+    assert near.map({ n => n.words.clone() }) == ["e", "b", "a"]
+    let c = cosine(at_closeness(0.6), at_closeness(1.0))
+    assert c > 0.5999 && c < 0.6001
+}
+
+test "what the user has not seen goes first, each by its value" {
+    let all = [weighed_of(true, 1, []), weighed_of(true, 3, []), weighed_of(true, 2, []), weighed_of(true, 4, [])].to_vec()
+    all[0].unseen = true
+    all[2].unseen = true
+    assert unseen_first(all, { w => w.news.popularity.to_f64() }) == [2, 0, 3, 1]
+}

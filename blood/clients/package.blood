@@ -1,0 +1,11 @@
+/// The services outside that the server asks, each over HTTPS.
+Package {
+    name: "clients"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "text" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

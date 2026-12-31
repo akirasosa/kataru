@@ -1,0 +1,53 @@
+/// What the daily pick chose lately, and what its last run left.
+namespace store
+
+/// What the picker found and did not choose.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub url: str
+    pub title: str
+    pub author: str
+    pub text: str
+}
+
+/// How long a pick is remembered, so that its story is not picked again.
+priv const REMEMBERED_DAYS: i64 = 14
+
+/// The URLs and texts of what was picked lately.
+pub fn recent_picks(mut db: bsqlite.Database) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let out: Vec<(str, str)> = []
+    each_row(mut db, "SELECT url, text FROM recent_picks WHERE at >= ? ORDER BY rowid", [.text(text.days_ago(REMEMBERED_DAYS))]) { st =>
+        out.push((text_at(st, 0) ?? "", text_at(st, 1) ?? ""))
+        true
+    }?
+    out
+}
+
+/// What the last run left, best first.
+pub fn candidates(mut db: bsqlite.Database) -> Vec<Candidate> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Candidate> = []
+    each_row(mut db, "SELECT url, title, author, text FROM candidates ORDER BY position", []) { st =>
+        out.push(Candidate { url: text_at(st, 0) ?? "", title: text_at(st, 1) ?? "", author: text_at(st, 2) ?? "", text: text_at(st, 3) ?? "" })
+        true
+    }?
+    out
+}
+
+/// Records a run: remembers the URLs and texts it chose, and replaces what the run before left.
+pub fn record_picks(mut db: bsqlite.Database, chosen: [(str, str)], left: [Candidate]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    begin(mut db)?
+    settle(mut db, try {
+        let now = text.timestamp()
+        run_sql(mut db, "DELETE FROM recent_picks WHERE at < ?", [.text(text.days_ago(REMEMBERED_DAYS))])?
+        for pick in chosen {
+            run_sql(mut db, "INSERT OR REPLACE INTO recent_picks (url, text, at) VALUES (?, ?, ?)", [.text(pick.0), .text(pick.1), .text(now)])?
+        }
+        run_sql(mut db, "DELETE FROM candidates", [])?
+        let place: i64 = 0
+        for c in left {
+            run_sql(mut db, "INSERT INTO candidates (position, url, title, author, text) VALUES (?, ?, ?, ?, ?)",
+                [.Int(place), .text(c.url), .text(c.title), .text(c.author), .text(c.text)])?
+            place += 1
+        }
+    })?
+}

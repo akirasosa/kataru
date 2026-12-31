@@ -1,0 +1,15 @@
+namespace text
+
+test "times are in UTC and to the second" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_796_897_400_987_654_321))
+        assert timestamp() == "2026-12-10T10:10:00+00:00"
+        assert days_ago(14) == "2026-11-26T10:10:00+00:00"
+    }
+}
+
+test "a day in Japan begins nine hours before one in UTC" {
+    for (at, day) in [("2026-12-15T14:59:59+00:00", "2026-12-15"), ("2026-12-15T15:00:00+00:00", "2026-12-16"), ("2026-12-31T20:00:00Z", "2027-01-01"), ("no time", "no time")] {
+        assert day_at(at, 9 * 3_600 * SECOND_NS) == day
+    }
+}

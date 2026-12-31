@@ -1,0 +1,534 @@
+/// Both ports, on one thread that never waits for any one connection. Behind HTTPS it reads nothing of what is said: what
+/// comes in goes to the server as it is, and what the server says goes back, a record at a time. Port 80 is answered here.
+namespace front
+
+/// The most connections at once. The server behind takes 256, so that some of those stay for others on this machine.
+priv const MOST: u64 = 200
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// How long a connection has for its handshake, and one on port 80 for all of it.
+priv const HANDSHAKE_NS: u64 = 10 * SECOND
+
+/// How long nothing may be said in either direction: before the first request, and after it. Each is no less than what the
+/// server itself allows; a search may think for a while.
+priv const FIRST_WORD_NS: u64 = 60 * SECOND
+priv const SILENCE_NS: u64 = 300 * SECOND
+
+/// How long an end that was told waits for the other side's, so that the last of an answer is not lost.
+priv const FAREWELL_NS: u64 = 2 * SECOND
+
+/// How long those connected have to finish once the front is to stop.
+priv const LEAVE_NS: u64 = 3 * SECOND
+
+/// The wait for the next connection when the system has no room for more.
+priv const NO_ROOM_NS: u64 = SECOND
+
+priv const CHUNK_BYTES: u64 = 16_384
+/// The longest request read on port 80.
+priv const PLAIN_BYTES: u64 = 8_192
+
+/// The most at once that have asked the server nothing yet, those on port 80 among them. They have only each other's places
+/// to take, so that a crowd that says nothing cuts off nobody who waits for an answer.
+priv const MOST_SILENT: u64 = 100
+
+/// How much one connection may do before the others have their turn.
+priv const ROUNDS: u64 = 16
+/// How many are let in before those already in have their turn.
+priv const LET_IN: u64 = 32
+
+priv const CHALLENGE: str = "/.well-known/acme-challenge/"
+
+@derive(Eq, Copy)
+priv enum Stage {
+    /// No connection: a place for the next.
+    Free
+    Shaking
+    /// On port 80, until the request is read.
+    Asking
+    Open
+    /// All is said. What still comes is not heard.
+    Leaving
+}
+
+/// What is known of the words of the client.
+@derive(Eq, Copy)
+priv enum Hearing {
+    More
+    /// No more comes, or is wanted by the server.
+    Over
+    /// The server was told so.
+    OverAndTold
+}
+
+/// A socket, with what the poller watches it for.
+@derive(Copy)
+priv struct Line { fd: i32, watched: std.sys.Interest }
+
+priv fn unwatched(fd: i32) -> Line { Line { fd, watched: std.sys.Interest.empty() } }
+
+/// What waits to be sent on in one direction.
+priv struct Load { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), sent: u64 = 0 }
+
+priv struct Conn {
+    stage: Stage = .Free
+    /// Tells this connection's events from those of who had the place before.
+    turn: u32 = 0
+    own: Line = unwatched(-1)
+    /// To the server, from the first word on.
+    back: Option<Line> = .None
+    guest: Option<openssl.Guest> = .None
+    /// From the client to the server, and from the server to the client.
+    up: Load = Load {}
+    down: Load = Load {}
+    hearing: Hearing = .More
+    down_ended: bool = false
+    /// TLS now and then has to write before it can read, and to read before it can write.
+    read_waits_to_write: bool = false
+    write_waits_to_read: bool = false
+    /// When the stage began, and when something last went either way.
+    since: u64 = 0
+    moved: u64 = 0
+}
+
+/// What came of a socket's call.
+@derive(Eq, Copy)
+priv enum Flow { Moved { n: u64 }, Waits, Ended, Failed }
+
+priv struct Doors {
+    poller: std.sys.Poller
+    conns: Vec<Conn>
+    /// What is shown to who comes next, and which of the changes of `Current` that is.
+    shown: Option<openssl.Shown> = .None
+    changes: u64 = 0
+}
+
+priv fn Load.is_empty(l: Load) -> bool { l.sent >= l.bytes.len() }
+
+/// The memory is given back: most connections wait most of the time.
+priv fn Load.clear(mut l: Load) { l = Load {} }
+
+/// Lends a socket's number to one call.
+priv fn lent<T>(fd: i32, work: std.os.Fd -> T) -> T {
+    let whole = std.os.from_raw(fd)
+    let made = work(whole)
+    let _ = std.os.into_raw(move whole)
+    move made
+}
+
+priv fn flow_of(e: std.sys.IoError) -> Flow {
+    match e.kind {
+        .WouldBlock => .Waits,
+        .Other { code } if code == std.os.EINTR => .Waits,
+        _ => .Failed,
+    }
+}
+
+priv fn receive(fd: i32, mut l: Load) -> Flow needs { std.sys.Net } {
+    lent(fd) { whole =>
+        match (try std.sys.Net.recv_upto(whole, mut l.bytes, CHUNK_BYTES)) { .Ok(n) => if n == 0 { .Ended } else { .Moved { n } }, .Err(e) => flow_of(e) }
+    }
+}
+
+priv fn send(fd: i32, mut l: Load) -> Flow needs { std.sys.Net } {
+    let went = lent(fd) { whole =>
+        match (try std.sys.Net.send_from(whole, l.bytes, l.sent)) { .Ok(n) => (.Moved { n }), .Err(e) => flow_of(e) }
+    }
+    if went is .Moved { n } {
+        l.sent += n
+        if l.is_empty() { l.clear() }
+    }
+    went
+}
+
+/// What a request on port 80 is answered: the authority with what shows that the host is ours, and all others with the
+/// same place over HTTPS. The token is the authority's, and is only given back when it is one (RFC 8555, 8.3).
+priv fn plain_answer(host: str, thumbprint: str, request: [u8]) -> str {
+    let end = std.bytes.find_byte2(request, 0, request.len(), 13, 10)
+    let words = std.text.from_utf8_lossy(request[0..end]).split(" ")
+    let close = "Connection: close\r\n\r\n"
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") || !words[1].starts_with("/") { return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n$close" }
+    let path = words[1].clone()
+    for b in std.bytes.of_str(path) { if b <= 32 || b >= 127 { path = "/"; break } }
+    if words[0] == "GET" && path.starts_with(CHALLENGE) {
+        let token = path[CHALLENGE.len()..].clone()
+        if is_token(token) {
+            let proof = "$token.$thumbprint"
+            return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${proof.len()}\r\n$close$proof"
+        }
+    }
+    "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://$host$path\r\nContent-Length: 0\r\n$close"
+}
+
+priv fn is_token(token: str) -> bool {
+    if token.is_empty() { return false }
+    for b in std.bytes.of_str(token) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// Goes on with one connection as far as it can without waiting. False when there is nothing left to do but drop it.
+priv fn Conn.advance(mut c: Conn, front: Front, answers: str, now: u64) -> bool needs { openssl.Guests, std.sys.Net } {
+    for _ in 0..ROUNDS {
+        let went = match c.stage {
+            .Free => return true,
+            .Shaking => c.shake(front, now),
+            .Asking => c.ask(front, answers),
+            .Open => c.pass_on(front, now),
+            .Leaving => c.hear_out(),
+        }
+        match went {
+            .Moved => c.moved = now,
+            .Waits => return true,
+            .Ended | .Failed => return false,
+        }
+    }
+    true
+}
+
+priv fn Conn.shake(mut c: Conn, front: Front, now: u64) -> Flow needs { openssl.Guests } {
+    let .Some(guest) = c.guest else { return .Failed }
+    c.write_waits_to_read = false
+    c.read_waits_to_write = false
+    match guest.shake() {
+        .Done => {
+            // Those who go through all addresses do not know the name, and are of no use to the server.
+            if std.text.lower(guest.host() ?? "") != front.host { return .Failed }
+            c.stage = .Open
+            c.since = now
+            .Moved { n: 0 }
+        },
+        .WaitsToRead => .Waits,
+        .WaitsToWrite => { c.read_waits_to_write = true; .Waits },
+        .Ended | .Broken => .Failed,
+    }
+}
+
+/// Reads a request on port 80, and has its answer sent.
+priv fn Conn.ask(mut c: Conn, front: Front, answers: str) -> Flow needs { std.sys.Net } {
+    let went = receive(c.own.fd, mut c.up)
+    if !(went is .Moved) { return went }
+    let read = c.up.bytes.len()
+    if std.bytes.find(c.up.bytes, 0, read, std.bytes.of_str("\r\n\r\n")) == read && read < PLAIN_BYTES { return went }
+    c.down.bytes.push_str(plain_answer(front.host, answers, c.up.bytes))
+    c.up.clear()
+    c.hearing = .Over
+    c.down_ended = true
+    c.stage = .Open
+    went
+}
+
+/// Moves what can be moved, once, in both directions.
+priv fn Conn.pass_on(mut c: Conn, front: Front, now: u64) -> Flow needs { openssl.Guests, std.sys.Net } {
+    let some = false
+    if c.up.is_empty() && c.hearing == .More && c.guest is .Some(guest) {
+        c.read_waits_to_write = false
+        let heard: Vec<u8> = []
+        match guest.read(mut heard) {
+            .Done => { c.up.bytes.push_bytes(heard); some = true },
+            .WaitsToRead => (),
+            .WaitsToWrite => c.read_waits_to_write = true,
+            .Ended => { c.hearing = .Over; some = true },
+            .Broken => return .Failed,
+        }
+    }
+    if !c.up.is_empty() && c.back is .None {
+        c.back = .Some(unwatched(dial(front.server_port) ?? return .Failed))
+    }
+    if c.back is .Some(back) {
+        if !c.up.is_empty() {
+            match send(back.fd, mut c.up) {
+                .Moved => some = true,
+                .Waits => (),
+                // It hears no more, as when it refuses a long body, but what it answered is still to be read.
+                .Ended | .Failed => { c.up.clear(); c.hearing = .OverAndTold; some = true },
+            }
+        }
+        if c.up.is_empty() && c.hearing == .Over {
+            lent(back.fd) { whole => std.sys.Net.shutdown_write(whole) ?? () }
+            c.hearing = .OverAndTold
+        }
+        if c.down.is_empty() && !c.down_ended {
+            match receive(back.fd, mut c.down) {
+                .Moved => some = true,
+                .Waits => (),
+                .Ended => { c.down_ended = true; some = true },
+                // Cut, and so is the client: with an end it would take half an answer for all of it.
+                .Failed => return .Failed,
+            }
+        }
+    } else if c.hearing != .More {
+        c.down_ended = true
+    }
+    if !c.down.is_empty() {
+        match c.say() {
+            .Moved => some = true,
+            .Waits => (),
+            .Ended | .Failed => return .Failed,
+        }
+    }
+    if c.down.is_empty() && c.down_ended {
+        c.leave(now)
+        some = true
+    }
+    if some { .Moved { n: 0 } } else { .Waits }
+}
+
+/// Sends some of what the client is to get.
+priv fn Conn.say(mut c: Conn) -> Flow needs { openssl.Guests, std.sys.Net } {
+    let .Some(guest) = c.guest else { return send(c.own.fd, mut c.down) }
+    c.write_waits_to_read = false
+    match guest.write(c.down.bytes.view_of()[c.down.sent..]) {
+        .Done { n } => {
+            c.down.sent += n
+            if c.down.is_empty() { c.down.clear() }
+            .Moved { n }
+        },
+        .WaitsToRead => { c.write_waits_to_read = true; .Waits },
+        .WaitsToWrite => .Waits,
+        .Ended | .Broken => .Failed,
+    }
+}
+
+/// Tells the client that all is said. A socket closed with something unread would take back what is still on its way, so
+/// it is kept until the client ends it too.
+priv fn Conn.leave(mut c: Conn, now: u64) needs { openssl.Guests, std.sys.Net } {
+    if c.guest is .Some(guest) { guest.say_end() }
+    lent(c.own.fd) { whole => std.sys.Net.shutdown_write(whole) ?? () }
+    c.up.clear()
+    c.stage = .Leaving
+    c.since = now
+}
+
+priv fn Conn.hear_out(mut c: Conn) -> Flow needs { std.sys.Net } {
+    let went = receive(c.own.fd, mut c.up)
+    c.up.clear()
+    went
+}
+
+/// A connection to the server, which may still be on its way: what is sent meanwhile waits.
+priv fn dial(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    match std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))? {
+        .Connected { fd } => std.os.into_raw(move fd),
+        .InProgress { fd } => {
+            // Before it is done, for the one thing this sets: small pieces are not held back for each other. Whether it
+            // comes to a connection shows when something is sent.
+            std.sys.Net.connect_finish(fd) ?? ()
+            std.os.into_raw(move fd)
+        },
+    }
+}
+
+priv fn wish(read: bool, write: bool) -> std.sys.Interest {
+    let made = std.sys.Interest.empty()
+    if read { made = made.with(.Readable) }
+    if write { made = made.with(.Writable) }
+    made
+}
+
+/// What the client's socket is watched for.
+priv fn Conn.own_wish(c: Conn) -> std.sys.Interest {
+    match c.stage {
+        .Free => wish(false, false),
+        .Shaking => wish(!c.read_waits_to_write, c.read_waits_to_write),
+        .Asking | .Leaving => wish(true, false),
+        .Open => {
+            let reads = c.up.is_empty() && c.hearing == .More
+            let writes = !c.down.is_empty()
+            wish((reads && !c.read_waits_to_write) || (writes && c.write_waits_to_read), (writes && !c.write_waits_to_read) || (reads && c.read_waits_to_write))
+        },
+    }
+}
+
+/// What the server's is.
+priv fn Conn.back_wish(c: Conn) -> std.sys.Interest {
+    if c.stage != .Open { return wish(false, false) }
+    wish(c.down.is_empty() && !c.down_ended, !c.up.is_empty())
+}
+
+/// Until when it may go on as it is.
+priv fn limit_of(c: Conn) -> u64 {
+    match c.stage {
+        .Free => std.u64.MAX,
+        .Shaking | .Asking => c.since + HANDSHAKE_NS,
+        .Leaving => c.since + FAREWELL_NS,
+        .Open => if c.guest is .None { c.since + HANDSHAKE_NS } else if c.back is .None { c.moved + FIRST_WORD_NS } else { c.moved + SILENCE_NS },
+    }
+}
+
+/// The events of a line carry the place of its connection, which of its two lines it is, and the connection's turn.
+priv const HTTPS_DOOR: u64 = 1
+priv const HTTP_DOOR: u64 = 2
+priv const FIRST_LINE: u64 = 4
+
+priv fn token_of(at: u64, is_back: bool, turn: u32) -> std.sys.Token {
+    std.sys.Token { raw: (turn.to_u64() << 32) + FIRST_LINE + at * 2 + (if is_back { 1 } else { 0 }) }
+}
+
+priv fn watch(mut p: std.sys.Poller, mut line: Line, token: std.sys.Token, want: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if want == line.watched { return }
+    if want.is_empty() {
+        std.sys.Poll.deregister(mut p, line.fd)?
+    } else if line.watched.is_empty() {
+        std.sys.Poll.register(mut p, line.fd, token, want)?
+    } else {
+        std.sys.Poll.modify(mut p, line.fd, token, want)?
+    }
+    line.watched = want
+}
+
+/// Has the poller watch a connection for what it now waits for.
+priv fn Doors.watch_conn(mut d: Doors, at: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let turn = d.conns[at].turn
+    let wish = d.conns[at].own_wish()
+    watch(mut d.poller, mut d.conns[at].own, token_of(at, false, turn), wish)?
+    let back_wish = d.conns[at].back_wish()
+    if d.conns[at].back is .Some(line) {
+        let now_watched = line
+        watch(mut d.poller, mut now_watched, token_of(at, true, turn), back_wish)?
+        d.conns[at].back = .Some(now_watched)
+    }
+}
+
+priv fn Doors.drop_conn(mut d: Doors, at: u64) needs { openssl.Guests, std.sys.Net, std.sys.Poll } {
+    let turn = d.conns[at].turn
+    let gone = std.mem.replace(mut d.conns[at], Conn { turn: std.u32.wrapping_add(turn, 1) })
+    if gone.stage == .Free { return }
+    if gone.guest is .Some(guest) { guest.close() }
+    // Closing a socket ends its watch, but the poller also counts them itself.
+    if !gone.own.watched.is_empty() { std.sys.Poll.deregister(mut d.poller, gone.own.fd) ?? () }
+    std.sys.Net.close(std.os.from_raw(gone.own.fd)) ?? ()
+    if gone.back is .Some(back) {
+        if !back.watched.is_empty() { std.sys.Poll.deregister(mut d.poller, back.fd) ?? () }
+        std.sys.Net.close(std.os.from_raw(back.fd)) ?? ()
+    }
+}
+
+priv fn Doors.go_on(mut d: Doors, at: u64, front: Front, answers: str, now: u64) needs { openssl.Guests, std.sys.Net, std.sys.Poll } {
+    if !d.conns[at].advance(front, answers, now) {
+        d.drop_conn(at)
+        return
+    }
+    let watched: Option<()> = try d.watch_conn(at)
+    if watched is .None { d.drop_conn(at) }
+}
+
+/// Whether the server was asked nothing yet.
+priv fn Conn.is_silent(c: Conn) -> bool { c.stage != .Free && (c.guest is .None || c.back is .None) }
+
+/// A place for one more: a free one, or that of who was silent the longest, so that nobody can keep others out by holding
+/// connections open. Who comes in takes the place of another newcomer when there are many of those.
+priv fn Doors.place(mut d: Doors) -> u64 needs { openssl.Guests, std.sys.Net, std.sys.Poll } {
+    let silent = d.conns.count({ c => c.is_silent() })
+    let oldest: Option<u64> = .None
+    if silent < MOST_SILENT {
+        if d.conns.find_index({ c => c.stage == .Free }) is .Some(free) { return free }
+        if d.conns.len() < MOST {
+            d.conns.push(Conn {})
+            return d.conns.len() - 1
+        }
+    }
+    for i in 0..d.conns.len() {
+        // With fewer newcomers than that, the places are taken by those who asked.
+        if d.conns[i].is_silent() != (silent >= MOST_SILENT) { continue }
+        if oldest is .Some(o) && d.conns[o].moved <= d.conns[i].moved { continue }
+        oldest = .Some(i)
+    }
+    let at = oldest ?? 0
+    d.drop_conn(at)
+    at
+}
+
+/// Shows the newest certificate from now on.
+priv fn Doors.change_shown(mut d: Doors, current: Mutex<Current>) needs { openssl.Guests, openssl.Keys } {
+    let known = d.changes
+    let newer = Mutex.with<Current, Option<(str, u64)>>(current) { mut c => if c.changes == known { .None } else { .Some((c.pem.clone(), c.changes)) } }
+    let .Some((pem, changes)) = newer else { return }
+    d.changes = changes
+    let next = openssl.show(pem)
+    if next is .None { return }
+    if d.shown is .Some(old) { old.close() }
+    d.shown = next
+}
+
+/// Which of the two ports a client came to.
+@derive(Copy, Eq)
+priv enum Door { Https, Http }
+
+/// Lets in those who wait at a door. False when the system has no room for them.
+priv fn Doors.let_in(mut d: Doors, listener: std.os.Fd, door: Door, front: Front, answers: str, now: u64) -> bool needs { openssl.Guests, std.sys.Net, std.sys.Poll } {
+    for _ in 0..LET_IN {
+        let taken = try std.sys.Net.accept_nonblocking(listener)
+        let fd = match move taken {
+            .Ok(fd) => std.os.into_raw(move fd),
+            .Err(e) => match e.kind {
+                .WouldBlock => return true,
+                .Other { code } if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM => return false,
+                // Gone before it was let in.
+                _ => continue,
+            },
+        }
+        let guest: Option<openssl.Guest> = if door == .Https && d.shown is .Some(shown) { shown.greet(fd) } else { .None }
+        if door == .Https && guest is .None {
+            std.sys.Net.close(std.os.from_raw(fd)) ?? ()
+            continue
+        }
+        let at = d.place()
+        let turn = d.conns[at].turn
+        d.conns[at] = Conn { stage: if door == .Https { .Shaking } else { .Asking }, turn, own: unwatched(fd), guest, since: now, moved: now }
+        d.go_on(at, front, answers, now)
+    }
+    true
+}
+
+priv fn Doors.close(mut d: Doors) needs { openssl.Guests, std.sys.Net, std.sys.Poll } {
+    for i in 0..d.conns.len() { d.drop_conn(i) }
+    if d.shown is .Some(shown) { shown.close() }
+    std.sys.Poll.close(mut d.poller) ?? ()
+}
+
+/// Serves both doors until `stop`, and those then inside until they are done.
+priv fn serve(front: Front, answers: str, https: std.os.Fd, http: std.os.Fd, current: Mutex<Current>, stop: std.tasks.CancelToken)
+    needs { openssl.Guests, openssl.Keys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error }
+{
+    let d = Doors { poller: std.sys.Poll.open() catch { e => fail Error { why: "no poller: ${e.kind}" } }, conns: [] }
+    defer d.close()
+    let https_line = unwatched(https.borrow().raw_fd())
+    let http_line = unwatched(http.borrow().raw_fd())
+    let closed_until: u64 = 0
+    let leaves_by: Option<u64> = .None
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if leaves_by is .None && stop.is_cancelled() { leaves_by = .Some(now + LEAVE_NS) }
+        if leaves_by is .Some(by) { if now >= by || !d.conns.any({ c => c.stage != .Free }) { break } }
+        let lets_in = wish(leaves_by is .None && now >= closed_until, false)
+        try {
+            watch(mut d.poller, mut https_line, std.sys.Token { raw: HTTPS_DOOR }, lets_in)?
+            watch(mut d.poller, mut http_line, std.sys.Token { raw: HTTP_DOOR }, lets_in)?
+            events.clear()
+            // Woken each second, to see who has been silent too long and whether to stop.
+            let _ = std.sys.Poll.wait(mut d.poller, mut events, .Some(SECOND))?
+        } catch { e => fail Error { why: "the poller failed: ${e.kind}" } }
+        now = std.sys.Clock.now()
+        // Those who are in come before those who want in, who may take the place of one of them.
+        for e in events {
+            let low = e.token.raw & 0xffff_ffff
+            if low < FIRST_LINE { continue }
+            let at = (low - FIRST_LINE) / 2
+            if at < d.conns.len() && d.conns[at].turn.to_u64() == e.token.raw >> 32 { d.go_on(at, front, answers, now) }
+        }
+        // Looked at last, so that nobody is shown an old one after a new one is there.
+        d.change_shown(current)
+        for e in events {
+            let has_room = match e.token.raw {
+                t if t == HTTPS_DOOR => d.let_in(https, .Https, front, answers, now),
+                t if t == HTTP_DOOR => d.let_in(http, .Http, front, answers, now),
+                _ => true,
+            }
+            if !has_room { closed_until = now + NO_ROOM_NS }
+        }
+        for i in 0..d.conns.len() { if now >= limit_of(d.conns[i]) { d.drop_conn(i) } }
+    }
+}

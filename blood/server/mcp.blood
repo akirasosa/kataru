@@ -1,0 +1,185 @@
+/// Lets the user's agents search and read the articles, over the Model Context Protocol's Streamable HTTP. It keeps no
+/// sessions: each request says all there is to know. The agents of this machine have no key to it, for they read
+/// untrusted pages.
+namespace server
+
+/// The versions of the protocol spoken here, the newest first.
+priv const PROTOCOLS: [str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"]
+
+priv const USUAL_LIMIT: i64 = 5
+priv const MOST_FOUND: i64 = 20
+
+/// What the agent is told of the two tools, once the reader's name is in it.
+priv const TOOLS: str = r#"{"tools":[
+{"name":"search_articles","description":"kataru がこれまでに作った解説記事を、意味と語の一致で探す。{{reader}} が過去の話題・前に送った投稿・以前の解説について尋ねたら最初に使う。返すのは候補の一覧（日付・タイトル・id・元の URL・抜粋）で、よく合う順に並ぶ。",
+"inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"探したい話題。言い換えや関連語を空白区切りで足すと語の一致でも当たりやすい"},"limit":{"type":"integer","description":"返す件数（既定 5、最大 20）"}},"required":["query"]},"annotations":{"readOnlyHint":true}},
+{"name":"read_article","description":"search_articles で見つけた記事の本文（Markdown）を、id を指定して読む。",
+"inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"記事の id（例: 20261215-100000-ab12）"}},"required":["id"]},"annotations":{"readOnlyHint":true}}
+]}"#
+
+priv const UNREADABLE: str = "失敗しました: 記事を読めませんでした"
+
+/// Why a request is not done, by the numbers of JSON-RPC.
+priv struct RpcError { code: i64, why: str }
+
+@derive(std.Json)
+priv struct RpcErrorJson { code: i64, message: str }
+
+@derive(std.Json)
+priv struct ServerInfo { name: str, version: str }
+@derive(std.Json, Copy)
+priv struct ToolsOffered {}
+@derive(std.Json, Copy)
+priv struct Capabilities { tools: ToolsOffered }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Hello { protocol_version: str, capabilities: Capabilities, server_info: ServerInfo }
+
+@derive(std.Json)
+priv struct Words { r#type: str, text: str }
+/// What a tool said, or why it could not, for the agent to read.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Said { content: Vec<Words>, is_error: bool }
+
+priv fn said(text: str, is_error: bool) -> Said { Said { content: [Words { r#type: "text", text: text.clone() }], is_error } }
+
+/// Words as they stand between the quotes of a JSON string.
+priv fn in_quotes(words: str) -> str {
+    let quoted = std.json.encode(words)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+/// A member of a JSON object; none of anything else. Of two by one name the last counts, as in JavaScript.
+priv fn member(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let found: Option<std.json.Value> = .None
+    for i in 0..keys.len() { if keys[i] == name { found = .Some(values[i].clone()) } }
+    found
+}
+
+priv fn text_member(v: std.json.Value, name: str) -> Option<str> {
+    if member(v, name) is .Some(.Str { value }) { .Some(value.clone()) } else { .None }
+}
+
+/// The answer to one message. `body` is the member that tells how it went: the tools' list is put in as it is written
+/// here, so this is put together by hand.
+priv fn reply(status: u16, id: str, body: str) -> http.Response { json(status, "{\"jsonrpc\":\"2.0\",\"id\":$id,$body}") }
+
+priv fn wrong_reply(status: u16, id: str, wrong: RpcError) -> http.Response {
+    reply(status, id, "\"error\":${std.json.encode(RpcErrorJson { code: wrong.code, message: wrong.why.clone() })}")
+}
+
+priv fn invalid(why: str) -> RpcError { RpcError { code: -32_600, why: why.clone() } }
+
+priv fn bad_params(why: str) -> RpcError { RpcError { code: -32_602, why: why.clone() } }
+
+/// Answers one message; a notification, and a reply to what was never asked, get only that they came.
+pub fn answer_mcp(app: App, req: http.Request) -> http.Response
+    needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    // An agent sends no Origin. A web page would, that has a browser ask.
+    if req.header("origin") is .Some(_) { return wrong_reply(403, "null", invalid("Origin is not allowed")) }
+    if req.method() != .Post { return http.Response.empty(405).with_header("allow", "POST") }
+    if req.header("mcp-protocol-version") is .Some(version) && !is_spoken(version) {
+        return wrong_reply(400, "null", invalid("Unsupported protocol version; supported versions: ${PROTOCOLS[0]}, ${PROTOCOLS[1]}, ${PROTOCOLS[2]}"))
+    }
+    let message = std.json.decode_bytes<std.json.Value>(req.body_bytes()) catch { std.json.Bad => return wrong_reply(400, "null", RpcError { code: -32_700, why: "Parse error" }) }
+    if text_member(message, "jsonrpc") != .Some("2.0") { return wrong_reply(400, "null", invalid("Invalid Request")) }
+    let id: str = match member(message, "id") {
+        .None => return http.Response.empty(202),
+        .Some(given) if given is .Str || given is .Number => std.json.encode(given),
+        _ => return wrong_reply(400, "null", invalid("Invalid Request")),
+    }
+    let .Some(method) = text_member(message, "method") else {
+        let is_reply = member(message, "result") is .Some(_) || member(message, "error") is .Some(_)
+        return if is_reply { http.Response.empty(202) } else { wrong_reply(400, id, invalid("Invalid Request")) }
+    }
+    match (try result_of(app, method, member(message, "params") ?? .Null)) {
+        .Ok(result) => reply(200, id, "\"result\":$result"),
+        .Err(wrong) => wrong_reply(200, id, wrong),
+    }
+}
+
+priv fn is_spoken(version: str) -> bool {
+    for p in PROTOCOLS { if p == version { return true } }
+    false
+}
+
+priv fn result_of(app: App, method: str, params: std.json.Value) -> str
+    needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { RpcError }
+{
+    match method {
+        "initialize" => {
+            let asked = text_member(params, "protocolVersion") ?? fail bad_params("protocolVersion is missing")
+            // A client that wants another version is told of the newest, and decides.
+            let agreed: str = if is_spoken(asked) { asked } else { PROTOCOLS[0] }
+            std.json.encode(Hello { protocol_version: agreed, capabilities: Capabilities { tools: ToolsOffered {} }, server_info: ServerInfo { name: "kataru", version: "1" } })
+        },
+        "ping" => "{}",
+        "tools/list" => TOOLS.replace("{{reader}}", in_quotes(app.reader.name)),
+        "tools/call" => std.json.encode(called(app, text_member(params, "name") ?? "", member(params, "arguments") ?? .Null)?),
+        _ => fail RpcError { code: -32_601, why: "Method not found: $method" },
+    }
+}
+
+/// A whole number as JSON may write it: some clients send 5 as 5.0. One beyond any limit counts as none.
+priv fn whole(written: str) -> Option<i64> {
+    let n: f64 = std.num.parse_f64(written) ?? return .None
+    if n.floor() == n && n.abs() <= 1_000_000_000.0 { .Some(n.to_i64()) } else { .None }
+}
+
+priv fn called(app: App, tool: str, args: std.json.Value) -> Said
+    needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { RpcError }
+{
+    match tool {
+        "search_articles" => {
+            let query = text_member(args, "query") ?? fail bad_params("search_articles needs a text: query")
+            let limit: i64 = match member(args, "limit") {
+                .None => USUAL_LIMIT,
+                .Some(.Number { value }) => whole(value.text) ?? fail bad_params("limit is a whole number"),
+                _ => fail bad_params("limit is a whole number"),
+            }
+            searched(app, query, std.num.min<i64>(std.num.max<i64>(limit, 1), MOST_FOUND).to_u64())
+        },
+        "read_article" => article_read(app, text_member(args, "id") ?? fail bad_params("read_article needs a text: id")),
+        _ => fail bad_params("Tool not found: $tool"),
+    }
+}
+
+priv fn unreadable(f: store.Error) -> Said needs { std.sys.Clock, std.sys.Stdio } {
+    log(.Error, "the store failed", [("cause", "$f")])
+    said(UNREADABLE, true)
+}
+
+priv fn searched(app: App, query: str, limit: u64) -> Said needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let made = search(app, query, limit) catch { f => return unreadable(f) }
+    if made.found.is_empty() { return said("合う記事は見つからなかった。語を変えて探し直せる。", false) }
+    let lines: Vec<str> = []
+    for stage in made.missing { lines.push("（検索の一部が使えなかった: $stage）") }
+    lines.push("よく合う順:")
+    let n: u64 = 0
+    for one in made.found {
+        n += 1
+        let item = one.item.clone()
+        let from = if item.picked is .None { "送ったもの" } else { "おすすめ" }
+        lines.push("$n. ${text.day_at(item.created_at, app.reader.ahead_ns)} ${item.title ?? ""}（id: ${item.id}、$from）")
+        lines.push("   元: ${item.url}")
+        if !item.note.is_empty() { lines.push("   ひと言: ${std.text.join(text.words_of(item.note), " ")}") }
+        lines.push("   抜粋: ${one.snippet}")
+    }
+    said(std.text.join(lines, "\n"), false)
+}
+
+priv fn article_read(app: App, id: str) -> Said needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let none = "失敗しました: $id の記事はありません"
+    let item = app.stored() { mut db => try store.get_item(mut db, id) } catch {
+        store.Error.NotFound => return said(none, true),
+        f => return unreadable(f),
+    }
+    let article = store.read_article(app.items_dir, item.id) catch { f => return unreadable(f) }
+    if item.status != .Done { return said(none, true) }
+    let .Some(words) = article else { return said(none, true) }
+    let note = if item.note.is_empty() { "" } else { "ひと言: ${item.note}\n" }
+    said("タイトル: ${item.title ?? ""}\n元: ${item.url}\n作成: ${item.created_at}\n$note\n$words", false)
+}

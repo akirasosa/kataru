@@ -1,0 +1,12 @@
+/// What stands between the internet and a server that speaks plain HTTP on this machine: HTTPS, and the certificate for
+/// it, asked for and renewed by itself. `front.run` is all of it.
+Package {
+    name: "front"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "clients", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "openssl", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

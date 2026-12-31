@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Usage: deploy/on-vm 'sudo bash -s' <deploy/vm/status
+# Shows how the VM is. Changes nothing.
+set -uo pipefail
+
+echo "Clock: $(date '+%F %T %Z')"
+echo "Server: $(systemctl is-active kataru)"
+echo "Current release: $(readlink /opt/kataru/current || echo none)"
+echo "Previous release: $(readlink /opt/kataru/previous || echo none)"
+echo "API: $(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/items) (401 means it runs: this asks without the key)"
+front=$(cat {/etc,/run}/systemd/system/kataru.service.d/front.conf 2>/dev/null)
+echo "HTTPS taken by: $([ -n "$front" ] && echo the server || echo Caddy)$([[ $front == *KATARU_ACME* ]] && echo " (test certificate)") (caddy.service: $(systemctl is-active caddy))"
+name=$(awk '{ print $1; exit }' /etc/caddy/Caddyfile)
+echo "Certificate: $(openssl s_client -connect 127.0.0.1:443 -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -issuer -enddate 2>/dev/null | paste -sd ' ' || true)"
+echo "Agents running: $(systemctl list-units --plain --no-legend --state=activating,active 'kataru-agent@*' | wc -l)"
+for agent in agy codex; do
+  echo "kataru-agent's $agent: $(sudo -u kataru-agent test -x "/home/kataru-agent/.local/bin/$agent" 2>/dev/null && echo installed || echo not installed)"
+done
+free -h
+df -h /

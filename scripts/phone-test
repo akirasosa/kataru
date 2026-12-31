@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Usage: scripts/phone-test --project <id>
+# Runs what scripts/build-phone-test made on a phone of Firebase Test Lab, and says why a test failed. Cloud Build runs it
+# for each pull request that changes the app (cloudbuild/phone-test.yaml).
+# A day has 30 minutes on phones for nothing (https://firebase.google.com/docs/test-lab/usage-quotas-pricing). A run takes
+# 2 of them at most, so it refuses a 15th in a day. This is against accidents only: a pull request could change it, and
+# runs that write to another bucket are not counted.
+set -euo pipefail
+
+project=
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --project) project=${2:?}; shift 2 ;;
+  *) sed -n '2,7p' "$0" >&2; exit 2 ;;
+  esac
+done
+: "${project:?}"
+cd "$(dirname "$0")/../build/phone-test"
+
+bucket=gs://$project-phone-tests
+# Google does not say when Test Lab's day begins. Its other quotas begin theirs at midnight in California.
+day=$(TZ=America/Los_Angeles date +%F)
+results=$day-$(date -u +%H%M%S)-$RANDOM
+# It takes its place before it counts, so that two at once do not both take the last one.
+echo "$results" | gcloud storage cp - "$bucket/$results/begun" --project "$project" --quiet
+taken=$(gcloud storage ls "$bucket/" --project "$project")
+runs=$(grep -cF "$bucket/$day" <<<"$taken" || true)
+if [ "$runs" -gt 14 ]; then
+  echo "not run: the free minutes of today would not last for run $runs" >&2
+  exit 1
+fi
+
+status=0
+gcloud firebase test android run --project "$project" --quiet --type instrumentation --app app.apk --test test.apk \
+  --device model=frankel,version=36,locale=ja,orientation=portrait --timeout 2m \
+  --directories-to-pull /sdcard/Download/pictures \
+  --results-bucket "$bucket" --results-dir "$results" --results-history-name "kataru" || status=$?
+
+if [ "$status" -ne 0 ]; then
+  # The results hold little else, and no such file is there when the phone never ran.
+  gcloud storage cat "$bucket/$results/**/test_result_*.xml" --project "$project" | tail -c 20000 >&2 ||
+    echo "no results in $bucket/$results" >&2
+fi
+exit "$status"

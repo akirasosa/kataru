@@ -1,0 +1,118 @@
+/// A page as data: what it shows, and what each press on it means. `android` draws it.
+namespace app
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Look {
+    Heading
+    Title
+    Body
+    Small
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Tone {
+    Normal
+    Muted
+    Primary
+    Error
+}
+
+/// Each is a drawing of `android/res/drawable`.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Icon {
+    Play
+    Pause
+    Replay
+    Next
+    Sounding
+    Back
+    Headphones
+    Book
+    Refresh
+    Browser
+    CloudOff
+    More
+    Less
+    Add
+    Candidates
+    Settings
+    Share
+    Close
+    Check
+}
+
+/// What stands in a page, from the top or from the left.
+@derive(std.Json, Eq, Show)
+pub enum Node {
+    /// `lines` is how many it may take, and 0 is any number.
+    Words { text: str, look: Look, tone: Tone, lines: u64 }
+    /// Just the drawing.
+    Sign { icon: Icon, tone: Tone }
+    /// A drawing to press. `label` is what it does, for those who do not see it.
+    Button { icon: Icon, label: str, tone: Tone, large: bool, on: bool, press: Press }
+    /// Words to press.
+    Action { words: str, label: str, on: bool, press: Press }
+    /// One of the app's main pages. It takes its share of a row as a column does.
+    Tab { icon: Icon, name: str, chosen: bool, press: Press }
+    /// Side by side. The columns, inset or not, share the width that the rest leaves.
+    Row { of: Vec<Node> }
+    /// A row that comes by itself and is read out when it does.
+    Notice { of: Vec<Node> }
+    /// One below another. With `press`, all of it is one button.
+    Column { of: Vec<Node>, press: Option<Press> }
+    /// A column that stands clear of the edge of the screen.
+    Inset { of: Vec<Node> }
+    /// A rounded box, whose contents stand side by side.
+    Card { of: Vec<Node>, faded: bool, press: Option<Press> }
+    /// A card that goes away to either side when it is pushed there, which is the press `away`. `icon` and `behind` are
+    /// what shows under it meanwhile.
+    Swipe { card: Vec<Node>, icon: Icon, behind: str, away: Press }
+    /// One of a few to choose from, joined in a bar as wide as the page. Each has the same part of it, or as
+    /// much as it needs when they are too many: then the bar moves sideways.
+    Choice { of: Vec<Chip>, on: bool }
+    /// A line to type in, under its name. `value` is what stands there at first, and each change is the press `Enter`.
+    Field { label: str, value: str, entry: Entry }
+    /// One of many to choose from, below the others.
+    Radio { name: str, chosen: bool, on: bool, press: Press }
+    /// Turns until it is replaced.
+    Spinner
+    /// A line that moves for as long as it is there.
+    Working
+    /// How far the player is, as a line, as a thumb to move, and in numbers. They go on by themselves.
+    Progress
+    Slider
+    Times
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Chip {
+    pub name: str
+    pub chosen: bool
+    pub press: Press
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Page {
+    pub header: Node
+    /// What is in the field for searching. None on a page with no such field.
+    pub search: Option<str>
+    /// Between the header and the list.
+    pub note: Vec<Node>
+    /// Whether the note has fields that may be typed in just now, so that the keyboard stays.
+    pub keeps_keyboard: bool = false
+    pub rows: Vec<Node>
+    /// The article that stands in place of the list.
+    pub article: Option<str>
+    /// Below the list: the player, and the tabs.
+    pub footer: Vec<Node>
+    /// Whether to show that the list is being read again.
+    pub is_refreshing: bool = false
+}
+
+priv fn words(text: str, look: Look, tone: Tone, lines: u64) -> Node {
+    .Words { text: text.clone(), look, tone, lines }
+}
+
+priv fn button(icon: Icon, label: str, press: Press) -> Node {
+    .Button { icon, label: label.clone(), tone: .Muted, large: false, on: true, press: press.clone() }
+}

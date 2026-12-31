@@ -1,0 +1,278 @@
+/// Against real servers, OpenSSL's own, one for each kind of certificate.
+namespace openssl
+
+priv struct Servers { ports: Map<str, u16>, processes: Map<str, str>, roots: str }
+
+/// Starts the servers of `test/servers.sh`.
+priv fn servers(folder: str) -> Servers needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("sh")
+    std.sys.arg(mut command, "openssl/test/servers.sh")
+    std.sys.arg(mut command, folder)
+    let said = std.sys.Process.run(command)?
+    let ports: Map<str, u16> = Map.new()
+    let processes: Map<str, str> = Map.new()
+    for line in std.text.lines(std.text.from_utf8_lossy(said.stdout)) {
+        let words = std.text.split(line, " ")
+        if words.len() != 3 { continue }
+        let port: Option<u64> = try std.text.parse_u64(words[1])
+        if port is .Some(n) { ports.insert(words[0].clone(), n.to_u16()) }
+        processes.insert(words[0].clone(), words[2].clone())
+    }
+    Servers { ports, processes, roots: "$folder/root.pem" }
+}
+
+/// What a GET to the server of a kind gives when it is taken for `host`: the start of the answer, or why it was refused.
+priv fn get(all: Servers, kind: str, host: str) -> Result<str, http.TlsErrorKind>
+    needs { http.Tls, std.sys.Net } fails { std.sys.IoError } {
+    let port = all.ports.get(kind) ?? 0
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let raw = std.os.into_raw(move fd)
+    match (try http.Tls.connect(raw.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: 5_000 })) {
+        .Ok(http.TlsOpened { stream, .. }) => {
+            defer http.Tls.close(move stream)
+            try {
+                let _ = http.Tls.write_some(stream, std.bytes.of_str("GET / HTTP/1.0\r\n\r\n"))?
+                let got = http.Tls.read(stream, 15)?
+                .Ok(std.text.from_utf8_lossy(got))
+            } catch { _ => .Err(.Closed) }
+        },
+        .Err(.Request { kind: .Tls { kind: why, .. }, .. }) => {
+            // The socket is still ours after a refusal: this fails if it was closed.
+            std.sys.Net.close(std.os.from_raw(raw))?
+            .Err(why)
+        },
+        .Err(_) => .Err(.Protocol),
+    }
+}
+
+test "only a certificate that is good for the host is taken" {
+    provide { std.sys.Host, Connections } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        provide { Trust.System(.Some(all.roots.clone())), Tls } {
+            assert get(all, "good", "good.test")? == .Ok("HTTP/1.0 200 ok")
+            assert get(all, "tls12", "good.test")? == .Ok("HTTP/1.0 200 ok")
+            assert get(all, "tls11", "good.test")? == .Err(.Handshake)
+            assert get(all, "good", "other.test")? == .Err(.HostnameMismatch)
+            assert get(all, "expired", "good.test")? == .Err(.Expired)
+            assert get(all, "early", "good.test")? == .Err(.Expired)
+            assert get(all, "client", "good.test")? == .Err(.BadCert)
+            assert get(all, "unknown", "good.test")? == .Err(.UnknownCa)
+        }
+        // The system does not know the tests' own authority.
+        provide { Trust.System(.None), Tls } {
+            assert get(all, "good", "good.test")? == .Err(.UnknownCa)
+        }
+        // Without its authorities nothing is asked.
+        provide { Trust.System(.Some("${folder.path()}/none.pem")), Tls } {
+            assert get(all, "good", "good.test")? == .Err(.UnknownCa)
+        }
+    }
+}
+
+test "a server that says nothing is given up on, within the limit of the call and of the handshake" {
+    provide { std.sys.Host, Connections, Trust.System(.None), Tls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close(move listener) ?? ()
+        let raw = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?)
+        let config = http.TlsConnectConfig { server_name: "good.test", alpn_h2: false, timeout_ms: 300 }
+        let stream = http.Tls.connect_start(raw.to_u64(), config)?
+        defer http.Tls.close(move stream)
+        assert (try http.Tls.read(stream, 1)) is .Err(_)
+        assert http.Tls.handshake_within(stream, .Some(50_000_000))? is .None
+        assert (try http.Tls.handshake_within(stream, .None)) is .Err(_)
+    }
+}
+
+priv fn signal(all: Servers, kind: str, name: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("kill")
+    std.sys.arg(mut command, "-$name")
+    std.sys.arg(mut command, all.processes.get(kind) ?? "")
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn dial(all: Servers, kind: str, host: str) -> http.TlsStream from {}
+    needs { http.Tls, std.sys.Net } fails { std.sys.IoError, http.ClientError } {
+    let raw = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(all.ports.get(kind) ?? 0), .None)?)
+    let config = http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: 5_000 }
+    let http.TlsOpened { stream, .. } = http.Tls.connect(raw.to_u64(), config)?
+    move stream
+}
+
+/// Every name is this machine.
+priv layer Here: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] }
+}
+
+/// Lines long enough that a few hundred fill what the system holds for a socket.
+priv fn long_line(n: u64) -> str { "$n ${std.text.repeat("abcdefghij", 1_500)}" }
+
+test "the name asked for is a host's, whole" {
+    provide { std.sys.Host, Connections } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        provide { Trust.System(.Some(all.roots.clone())), Tls } {
+            assert get(all, "good", "good.test.")? == .Ok("HTTP/1.0 200 ok")
+            assert get(all, "good", "GOOD.test")? == .Ok("HTTP/1.0 200 ok")
+            assert get(all, "good", ".test")? == .Err(.Handshake)
+            assert get(all, "good", "")? == .Err(.Handshake)
+            assert get(all, "good", "127.0.0.1")? == .Err(.HostnameMismatch)
+        }
+    }
+}
+
+test "http.get_text asks over it, and an error names the server" {
+    provide { std.sys.Host, Connections, Here } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        let config = http.StreamConfig { allow_private_ips: true }
+        provide { Trust.System(.Some(all.roots.clone())), Tls } {
+            let port = all.ports.get("good") ?? 0
+            let page = http.get_text(http.ClientRequest.get("https://good.test:$port/"), config)?
+            assert page.contains("</HTML>") || page.contains("</html>")
+            let refused = try http.get_text(http.ClientRequest.get("https://other.test:$port/"), config)
+            assert refused is .Err(.Request { kind: .Tls { kind: .HostnameMismatch, .. }, .. })
+            let raw = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+            defer std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+            match (try http.Tls.connect(raw.to_u64(), http.TlsConnectConfig { server_name: "other.test", alpn_h2: false })) {
+                .Ok(http.TlsOpened { stream, .. }) => { http.Tls.close(move stream); assert false },
+                .Err(e) => assert e is .Request { url: "other.test", .. },
+            }
+        }
+    }
+}
+
+/// A page over a TLS of its own, as `outside` asks.
+priv fn page_apart(url: str) -> bool needs { Connections, Trust, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { Tls } {
+        let page: Option<str> = try http.get_text(http.ClientRequest.get(url), http.StreamConfig { allow_private_ips: true })
+        page is .Some(_)
+    }
+}
+
+test "many threads ask at once with the authorities read once" {
+    provide { std.sys.Host, Connections, Here, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        provide { Trust.System(.Some(all.roots.clone())) } {
+            let good = "https://good.test:${all.ports.get("good") ?? 0}/"
+            let other = "https://other.test:${all.ports.get("good") ?? 0}/"
+            let taken = std.tasks.for_n_bounded(40, 8) { i => page_apart(if i % 4 == 3 { other } else { good }) }
+            for i in 0..40 { assert "$i ${taken[i]}" == "$i ${i % 4 != 3}" }
+        }
+    }
+}
+
+test "an end is told from a cut" {
+    provide { std.sys.Host, Connections } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        provide { Trust.System(.Some(all.roots.clone())), Tls } {
+            let ended = dial(all, "good", "good.test")?
+            defer http.Tls.close(move ended)
+            assert http.Tls.peer_info(ended)?.server_name == "good.test"
+            let _ = http.Tls.write_some(ended, std.bytes.of_str("GET / HTTP/1.0\r\n\r\n"))?
+            loop { if http.Tls.read(ended, 10_000)?.len() == 0 { break } }
+            assert http.Tls.read(ended, 1)?.len() == 0
+
+            let cut = dial(all, "echo", "good.test")?
+            defer http.Tls.close(move cut)
+            signal(all, "echo", "KILL")?
+            assert (try http.Tls.read(cut, 1)) is .Err(.Request { kind: .Tls { kind: .Closed, .. }, .. })
+            assert (try http.Tls.read(cut, 1)) is .Err(_)
+            assert (try http.Tls.write_some(cut, std.bytes.of_str("a"))) is .Err(_)
+            assert (try http.Tls.peer_info(cut)) is .Err(_)
+        }
+    }
+}
+
+test "what a server is too slow to take is kept, and arrives once and in order" {
+    provide { std.sys.Host, Connections } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        provide { Trust.System(.Some(all.roots.clone())), Tls } {
+            let stream = dial(all, "echo", "good.test")?
+            defer http.Tls.close(move stream)
+            let ms: u64 = 1_000_000
+            signal(all, "echo", "STOP")?
+            let sent: u64 = 0
+            loop {
+                let line = std.bytes.of_str("${long_line(sent)}\n")
+                // Long, as the system goes on finding room for a while.
+                match http.Tls.write_some_within(stream, line, .Some(1_000 * ms))? {
+                    .Some(n) => { assert n == line.len(); sent += 1 },
+                    .None => break,
+                }
+                assert sent < 5_000
+            }
+            assert http.Tls.write_some_within(stream, [], .Some(20 * ms))? is .None
+            assert http.Tls.read_within(stream, 1, .Some(20 * ms))? is .None
+            assert sent > 20
+            signal(all, "echo", "CONT")?
+            let got: Vec<u8> = []
+            let want: Vec<u8> = []
+            for n in 0..sent {
+                let line = std.bytes.of_str(long_line(n))
+                for i in 0..line.len() { want.push(line[line.len() - 1 - i]) }
+                want.push(10u8)
+            }
+            loop {
+                if got.len() >= want.len() { break }
+                match http.Tls.read_within(stream, 20_000, .Some(5_000 * ms))? {
+                    .Some(some) => { assert some.len() > 0; for b in some { got.push(b) } },
+                    .None => assert false,
+                }
+            }
+            assert got == want
+            assert http.Tls.write_some_within(stream, [], .Some(20 * ms))? == .Some(0)
+        }
+    }
+}
+
+test "a wait ends when its task is called off" {
+    provide { std.sys.Host, Connections, std.tasks.Tasks.Deterministic } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        provide { Trust.System(.Some(all.roots.clone())), Tls } {
+            let stream = dial(all, "echo", "good.test")?
+            defer http.Tls.close(move stream)
+            let ended = scope {
+                std.tasks.scope_token().cancel()
+                (try http.Tls.read(stream, 1)) is .Err(.Request { kind: .Cancelled, .. })
+            }
+            assert ended
+        }
+    }
+}
+
+test "a write that is called off leaves nothing to go on with" {
+    provide { std.sys.Host, Connections, std.tasks.Tasks.Deterministic } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let all = servers(folder.path())?
+        provide { Trust.System(.Some(all.roots.clone())), Tls } {
+            let stream = dial(all, "echo", "good.test")?
+            defer http.Tls.close(move stream)
+            signal(all, "echo", "STOP")?
+            let line = std.bytes.of_str(long_line(0))
+            let called_off = scope {
+                std.tasks.scope_token().cancel()
+                loop (n: u64 = 0) {
+                    match (try http.Tls.write_some(stream, line)) {
+                        .Ok(_) => if n == 5_000 { break false } else { continue(n + 1) },
+                        .Err(e) => break e is .Request { kind: .Cancelled, .. },
+                    }
+                }
+            }
+            assert called_off
+            assert (try http.Tls.write_some(stream, [])) is .Err(.Request { kind: .Tls { kind: .Closed, .. }, .. })
+        }
+    }
+}

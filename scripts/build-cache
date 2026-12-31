@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Usage: scripts/build-cache restore|save --project <id>
+# In a build's container (cloudbuild/), after scripts/build-tools: what Blood has compiled before, so that a build compiles
+# only what changed. The server's build saves it, and the checks of a pull request and of the app
+# read it: infra/builds.tf says who may.
+# Without it a build is slower and nothing else, so failing to get or keep it stops none.
+set -euo pipefail
+
+action=${1:-}
+project=
+[ "${2:-}" != --project ] || project=${3:-}
+case "$action" in
+restore | save) : "${project:?}" ;;
+*) sed -n '2,6p' "$0" >&2; exit 2 ;;
+esac
+
+cache=$HOME/.cache/blood
+# Another version of Blood can use none of it. A new name also leaves behind what has piled up.
+object=https://storage.googleapis.com/$project-build-cache/blood-$(blood -V | cut -d' ' -f2).tar.gz
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Says who asks through a file, which `ps` does not show.
+authorize() {
+  curl -fsS --retry 3 --max-time 10 -H 'Metadata-Flavor: Google' \
+    http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token |
+    sed -n 's/.*"access_token" *: *"\([^"]*\)".*/Authorization: Bearer \1/p' >"$work/header"
+  [ -s "$work/header" ]
+}
+
+restore() {
+  authorize && curl -fsS --retry 3 --max-time 120 -H "@$work/header" -o "$work/cache.tar.gz" "$object" || return 1
+  mkdir -p "$cache"
+  # Half of it is worse than none.
+  tar -xzf "$work/cache.tar.gz" -C "$cache" || { rm -rf "$cache"; return 1; }
+}
+
+save() {
+  # Not v1/ws: it is large, and saves no time once a file has changed.
+  tar -C "$cache" --exclude=./v1/ws --exclude=./v1/locks -cf - . | gzip -1 >"$work/cache.tar.gz" &&
+    authorize && curl -fsS --retry 3 --max-time 120 -H "@$work/header" -T "$work/cache.tar.gz" "$object"
+}
+
+if "$action"; then
+  echo "build cache: ${action}d, $(($(stat -c %s "$work/cache.tar.gz") / 1000000)) MB"
+else
+  echo "build cache: could not $action it, which only takes time" >&2
+fi

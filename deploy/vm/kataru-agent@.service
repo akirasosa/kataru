@@ -1,0 +1,28 @@
+# One command of an agent, in the folder of the server's that %i names. The agents read untrusted pages with every
+# permission of their user, so that user has none of the server's keys or files.
+[Unit]
+Description=kataru agent %i
+Requires=kataru-agent-firewall.service
+After=kataru-agent-firewall.service
+PartOf=kataru.service
+# Stopping goes the other way: the server first, so that it does not take its own stop for the agent's failure.
+Before=kataru.service
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+User=kataru-agent
+WorkingDirectory=/var/lib/kataru/kataru/%i
+Environment=PATH=/home/kataru-agent/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+ExecStart=/opt/kataru/current/deploy/vm/run-agent
+# The server may then read and remove all that was made.
+ExecStopPost=-/bin/chmod -R -f ug+rwX .
+ExecStopPost=-/bin/sh -c 'echo "$EXIT_CODE $EXIT_STATUS" >.ended'
+UMask=0007
+NoNewPrivileges=yes
+PrivateTmp=yes
+# /run/user stays open: with it closed, agy says it is not logged in. Through the D-Bus there, an agent can have its
+# user's own systemd start what outlives this unit, so the server trusts a run's folder only once it has closed it,
+# and agent.nft keeps such a process from answering at the server's ports.
+TimeoutStopSec=30

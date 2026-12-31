@@ -1,0 +1,473 @@
+/// An `http.Tls` over OpenSSL 3. A socket never blocks inside OpenSSL: each call that cannot go on waits in `poll`,
+/// for as long as its caller allows. Of Blood's clients only `http.HttpStream`, and `http.get_text` over it, ask through
+/// `http.Tls`: `http.Client.Live` and `http.fetch` use Blood's own TLS whatever is provided.
+namespace openssl
+
+/// `SSL_CTRL_SET_TLSEXT_HOSTNAME`, of the name a server with many certificates chooses by.
+priv const SET_SERVER_NAME: i32 = 55
+/// `SSL_CTRL_MODE`
+priv const SET_MODE: i32 = 33
+/// `SSL_MODE_ENABLE_PARTIAL_WRITE`, and `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`: a write tried again comes from the
+/// same bytes, though not always from the same place.
+priv const PARTIAL_AND_MOVING: i64 = 3
+/// `SSL_CTRL_SET_MIN_PROTO_VERSION`
+priv const SET_LEAST_VERSION: i32 = 123
+priv const TLS_1_2: i64 = 0x0303
+/// `SSL_VERIFY_PEER`: for a client, a certificate that fails the check ends the handshake.
+priv const VERIFY_PEER: i32 = 1
+/// `X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS`: *.example.com is fine, w*.example.com is not.
+priv const WHOLE_WILDCARDS: u32 = 4
+/// `SSL_ERROR_WANT_READ`, `SSL_ERROR_WANT_WRITE` and `SSL_ERROR_ZERO_RETURN`, the last for a close_notify.
+priv const WANT_READ: i32 = 2
+priv const WANT_WRITE: i32 = 3
+priv const ENDED: i32 = 6
+/// The most one record holds.
+priv const RECORD_BYTES: u64 = 16_384
+/// `POLLIN` and `POLLOUT`
+priv const READABLE: i16 = 1
+priv const WRITABLE: i16 = 4
+
+@repr(transparent) @derive(Copy)
+pub struct Method { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Context { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Ssl { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+pub struct PollFd { priv fd: i32, priv events: i16, priv revents: i16 }
+
+pub shareable extern service Connections {
+    priv fn method() -> Method = "TLS_client_method";
+    priv fn ctx_new(m: Method) -> Option<Context> = "SSL_CTX_new";
+    priv fn ctx_free(c: Context) = "SSL_CTX_free";
+    priv fn ctx_ctrl(c: Context, cmd: i32, larg: i64, parg: Option<std.ffi.CStr>) -> i64 = "SSL_CTX_ctrl";
+    priv fn ctx_default_roots(c: Context) -> i32 = "SSL_CTX_set_default_verify_paths";
+    priv fn ctx_roots(c: Context, file: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file";
+    /// `callback` is a function's address, and 0 for none.
+    priv fn ctx_verify(c: Context, mode: i32, callback: u64) = "SSL_CTX_set_verify";
+    priv fn new(c: Context) -> Option<Ssl> = "SSL_new";
+    priv fn free(s: Ssl) = "SSL_free";
+    priv fn ctrl(s: Ssl, cmd: i32, larg: i64, parg: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    priv fn host(s: Ssl, name: std.ffi.CStr) -> i32 = "SSL_set1_host";
+    priv fn hostflags(s: Ssl, flags: u32) = "SSL_set_hostflags";
+    priv fn set_fd(s: Ssl, fd: i32) -> i32 = "SSL_set_fd";
+    priv fn connect(s: Ssl) -> i32 = "SSL_connect";
+    priv fn read(s: Ssl, mut b: [u8], mut n: u64) -> i32 = "SSL_read_ex";
+    priv fn write(s: Ssl, b: [u8], mut n: u64) -> i32 = "SSL_write_ex";
+    priv fn shutdown(s: Ssl) -> i32 = "SSL_shutdown";
+    priv fn get_error(s: Ssl, ret: i32) -> i32 = "SSL_get_error";
+    priv fn verdict(s: Ssl) -> i64 = "SSL_get_verify_result";
+    priv fn clear() = "ERR_clear_error";
+    priv fn last_error() -> u64 = "ERR_get_error";
+    priv fn describe(error: u64, mut into: [u8]) = "ERR_error_string_n";
+    priv fn poll(mut p: PollFd, n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll";
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Handshaking
+    Open
+    /// Refused, cut or timed out. Nothing more is asked of OpenSSL but to forget it.
+    Failed
+}
+
+/// A connection, or with no `ssl` a place for the next one. `gen` tells its handle from those of before it.
+priv struct Slot {
+    ssl: Option<Ssl>
+    fd: i32
+    gen: u32
+    name: str
+    deadline: u64
+    stage: Stage
+    /// What was taken from a caller and sealed, but not yet all sent. OpenSSL wants the same bytes again.
+    unsent: Vec<u8>
+}
+priv struct State { cap: http.TlsMintCap, ctx: Option<Context>, slots: Vec<Slot> }
+
+/// What a call needs of its slot, taken out so that the lock is not held while the call waits. A stream is used by one
+/// task at a time, as its handle is linear.
+@derive(Copy)
+priv struct Use { ssl: Ssl, fd: i32, deadline: u64, stage: Stage, at: u64 }
+
+/// What a call that did not end at once came to.
+@derive(Copy)
+priv enum Turn { Again, Closed, Broken }
+
+/// How long a wait goes on before it looks whether its task was called off.
+priv const SLICE_NS: u64 = 100_000_000
+/// For a caller that sets no limit of its own.
+priv const HANDSHAKE_MS: u64 = 10_000
+
+priv fn refused(name: str, kind: http.TlsErrorKind, why: str) -> http.ClientError {
+    .Request { method: .Get, url: name.clone(), kind: .Tls { kind, detail: why.clone() } }
+}
+
+/// An error of a `connect` says of which server it is.
+priv fn named(e: http.ClientError, name: str) -> http.ClientError {
+    match e {
+        .Request { method, kind, .. } => .Request { method, url: name.clone(), kind: kind.clone() },
+        .Response => e.clone(),
+    }
+}
+
+/// The settings of every connection. None when OpenSSL refuses one, so that nothing is asked with less than all.
+priv fn make_ctx(roots: Option<str>) -> Option<Context> needs { Connections } {
+    let .Some(ctx) = Connections.ctx_new(Connections.method()) else { return .None }
+    Connections.ctx_verify(ctx, VERIFY_PEER, 0)
+    let _ = Connections.ctx_ctrl(ctx, SET_MODE, PARTIAL_AND_MOVING, .None)
+    let trusted = if roots is .Some(file) {
+        provide { std.mem.Arena } {
+            match (try std.ffi.CStr.from_str(file)) { .Ok(c) => Connections.ctx_roots(ctx, c) == 1, .Err(_) => false }
+        }
+    } else {
+        Connections.ctx_default_roots(ctx) == 1
+    }
+    let ok = trusted && Connections.ctx_ctrl(ctx, SET_LEAST_VERSION, TLS_1_2, .None) == 1
+    if ok { .Some(ctx) } else { Connections.ctx_free(ctx); .None }
+}
+
+priv fn used(store: Mutex<State>, s: http.TlsStream) -> Use fails { http.ClientError } {
+    let got = Mutex.with<State, Option<Use>>(store) { mut st =>
+        let .Some((slot, gen)) = http.TlsStream.parts(st.cap, s) else { return .None }
+        let i = slot.to_u64()
+        if i >= st.slots.len() || st.slots[i].gen != gen { return .None }
+        let .Some(ssl) = st.slots[i].ssl else { return .None }
+        .Some(Use { ssl, fd: st.slots[i].fd, deadline: st.slots[i].deadline, stage: st.slots[i].stage, at: i })
+    }
+    got ?? fail refused("", .Closed, "no such stream")
+}
+
+priv fn mark(store: Mutex<State>, u: Use, stage: Stage) {
+    Mutex.with(store) { mut st => st.slots[u.at].stage = stage }
+}
+
+/// The stream as it can be read and written, or why it cannot.
+priv fn opened(store: Mutex<State>, s: http.TlsStream) -> Use fails { http.ClientError } {
+    let u = used(store, s)?
+    match u.stage {
+        .Open => u,
+        .Handshaking => fail refused("", .Protocol, "used before the handshake was done"),
+        .Failed => fail refused("", .Closed, "the connection has failed"),
+    }
+}
+
+/// Waits until the socket may be ready. False once `until` has passed.
+priv fn wait(fd: i32, event: i16, until: Option<u64>) -> bool needs { Connections, std.sys.Clock } fails { http.ClientError } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail .Request { method: .Get, url: "", kind: .Cancelled }
+        }
+        let now = std.sys.Clock.now()
+        let left = std.u64.saturating_sub(until ?? std.u64.MAX, now)
+        let p = PollFd { fd, events: event, revents: 0i16 }
+        // Rounded up, so that a wait does not end just before its time.
+        let ms = ((std.num.min<u64>(left, SLICE_NS) + 999_999) / 1_000_000).to_i32()
+        match (try Connections.poll(mut p, 1, ms)) {
+            .Ok(ready) => if ready > 0 { return true },
+            // A signal came: the time left is counted anew.
+            .Err(e) => if e.code != std.os.EINTR { fail refused("", .Closed, "the socket cannot be waited for") },
+        }
+        if left == 0 { return false }
+    }
+    false
+}
+
+/// What ends a wait for something to read.
+@derive(Copy, Eq)
+priv enum ReadWait { Readable, ReadableOrWritable }
+
+/// What to do after a call that gave `ret`. None when the time is up.
+priv fn turn(u: Use, ret: i32, until: Option<u64>, reading: ReadWait) -> Option<Turn> needs { Connections, std.sys.Clock } fails { http.ClientError } {
+    match Connections.get_error(u.ssl, ret) {
+        e if e == WANT_READ => if wait(u.fd, if reading == .ReadableOrWritable { READABLE + WRITABLE } else { READABLE }, until)? { .Some(.Again) } else { .None },
+        e if e == WANT_WRITE => if wait(u.fd, WRITABLE, until)? { .Some(.Again) } else { .None },
+        e if e == ENDED => .Some(.Closed),
+        _ => .Some(.Broken),
+    }
+}
+
+/// OpenSSL's own words for the error that broke a connection. A connection that was only cut has none.
+priv fn words() -> str needs { Connections } {
+    let error = Connections.last_error()
+    if error == 0 { return "" }
+    let room: [u8; 256] = [0; 256]
+    Connections.describe(error, mut room)
+    let end = std.bytes.find_byte(room, 0, room.len(), 0)
+    ": ${std.text.from_utf8_lossy(room[0..end])}"
+}
+
+priv fn until_of(now: u64, timeout_ns: Option<u64>) -> Option<u64> {
+    if timeout_ns is .Some(t) { .Some(std.u64.saturating_add(now, t)) } else { .None }
+}
+
+/// Why the handshake ended, by what `SSL_get_verify_result` says of the certificate (`X509_V_ERR_*`).
+priv fn why(verdict: i64) -> (http.TlsErrorKind, str) needs { Connections } {
+    match verdict {
+        0 => (.Handshake, "the handshake failed${words()}"),
+        // HOSTNAME_MISMATCH
+        62 => (.HostnameMismatch, "the certificate is for another host"),
+        // CERT_NOT_YET_VALID, CERT_HAS_EXPIRED
+        9 | 10 => (.Expired, "the certificate's time is not now"),
+        // UNABLE_TO_GET_ISSUER_CERT, DEPTH_ZERO_SELF_SIGNED_CERT, SELF_SIGNED_CERT_IN_CHAIN,
+        // UNABLE_TO_GET_ISSUER_CERT_LOCALLY, UNABLE_TO_VERIFY_LEAF_SIGNATURE
+        2 | 18 | 19 | 20 | 21 => (.UnknownCa, "the certificate's issuer is not trusted"),
+        v => (.BadCert, "the certificate was refused ($v)"),
+    }
+}
+
+/// The name a certificate has to be for. OpenSSL would take one that starts with a dot for any name below it, and knows
+/// none that ends with one. An IP address is refused: no service asked is known by one.
+priv fn checked_name(name: str) -> str fails { http.ClientError } {
+    match (try tls.ServerName.parse(name)) {
+        .Ok(.Dns { name: dns }) => dns.clone(),
+        .Ok(_) => fail refused(name, .HostnameMismatch, "an IP address is not asked over TLS"),
+        .Err(_) => fail refused(name, .Handshake, "not a host's name"),
+    }
+}
+
+priv fn start(store: Mutex<State>, token: u64, config: http.TlsConnectConfig) -> http.TlsStream from {}
+    needs { Connections, std.sys.Net, std.sys.Clock } fails { http.ClientError } {
+    let name = checked_name(config.server_name)?
+    if token > std.i32.MAX.to_u64() { fail refused(name, .Handshake, "not a socket") }
+    let fd = token.to_i32()
+    let ctx = Mutex.with(store) { mut st => st.ctx }
+    let .Some(ctx) = ctx else { fail refused(name, .UnknownCa, "OpenSSL could not be set up") }
+    let whole = std.os.from_raw(fd)
+    let quiet = (try std.sys.Net.set_nonblocking(whole, true)) is .Ok(_)
+    let _ = std.os.into_raw(move whole)
+    if !quiet { fail refused(name, .Handshake, "the socket could not be made nonblocking") }
+    let .Some(ssl) = Connections.new(ctx) else { fail refused(name, .Handshake, "OpenSSL is out of memory") }
+    let named = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(name)) {
+            .Ok(c) => {
+                Connections.hostflags(ssl, WHOLE_WILDCARDS)
+                Connections.ctrl(ssl, SET_SERVER_NAME, 0, c) == 1 && Connections.host(ssl, c) == 1 && Connections.set_fd(ssl, fd) == 1
+            },
+            .Err(_) => false,
+        }
+    }
+    if !named {
+        Connections.free(ssl)
+        fail refused(name, .Handshake, "the name could not be set")
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), if config.timeout_ms > 0 { config.timeout_ms } else { HANDSHAKE_MS })
+    Mutex.with(store) { mut st =>
+        let at = st.slots.len()
+        for i in 0..st.slots.len() { if st.slots[i].ssl is .None { at = i; break } }
+        if at == st.slots.len() { st.slots.push(Slot { ssl: .None, fd: 0, gen: 0, name: "", deadline: 0, stage: .Failed, unsent: [] }) }
+        let gen = std.u32.wrapping_add(st.slots[at].gen, 1)
+        st.slots[at] = Slot { ssl: .Some(ssl), fd, gen, name: name.clone(), deadline, stage: .Handshaking, unsent: [] }
+        http.TlsStream.mint(st.cap, at.to_u32(), gen)
+    }
+}
+
+/// Goes on with the handshake. None when `timeout_ns` is up before the handshake's own deadline is.
+priv fn shake(store: Mutex<State>, s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn>
+    needs { Connections, std.sys.Clock } fails { http.ClientError } {
+    let u = used(store, s)?
+    match u.stage {
+        .Open => return .Some(.None),
+        .Failed => fail refused("", .Closed, "the connection has failed"),
+        .Handshaking => (),
+    }
+    let until = std.num.min<u64>(until_of(std.sys.Clock.now(), timeout_ns) ?? std.u64.MAX, u.deadline)
+    loop {
+        Connections.clear()
+        let ret = Connections.connect(u.ssl)
+        if ret == 1 { break }
+        match turn(u, ret, .Some(until), .Readable)? {
+            .Some(.Again) => (),
+            .None => {
+                if std.sys.Clock.now() < u.deadline { return .None }
+                mark(store, u, .Failed)
+                fail refused("", .Handshake, "the handshake took too long")
+            },
+            .Some(_) => {
+                mark(store, u, .Failed)
+                let (kind, said) = why(Connections.verdict(u.ssl))
+                fail refused("", kind, said)
+            },
+        }
+    }
+    mark(store, u, .Open)
+    .Some(.None)
+}
+
+priv fn receive(store: Mutex<State>, s: http.TlsStream, max: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> from {}
+    needs { Connections, std.sys.Clock } fails { http.ClientError } {
+    let u = opened(store, s)?
+    if max == 0 { return .Some([]) }
+    let until = until_of(std.sys.Clock.now(), timeout_ns)
+    let room: Vec<u8> = Vec.filled(std.num.min<u64>(max, RECORD_BYTES), 0u8)
+    loop {
+        // An answer may wait for what is still unsent, and what is unsent may wait until the answer is read.
+        let reading: ReadWait = if flush(store, u, .Some(0))? is .None { .ReadableOrWritable } else { .Readable }
+        let n: u64 = 0
+        Connections.clear()
+        let ret = Connections.read(u.ssl, mut room[..], mut n)
+        if ret == 1 {
+            room.truncate(n)
+            return .Some(move room)
+        }
+        match turn(u, ret, until, reading)? {
+            .Some(.Again) => (),
+            .None => return .None,
+            .Some(.Closed) => return .Some([]),
+            .Some(.Broken) => fail broken(store, u),
+        }
+    }
+    .None
+}
+
+/// An end without close_notify may be a cut, so it is never taken for the end of what was sent.
+priv fn broken(store: Mutex<State>, u: Use) -> http.ClientError needs { Connections } {
+    let said = "the connection was cut${words()}"
+    mark(store, u, .Failed)
+    refused("", .Closed, said)
+}
+
+/// Writes the start of `data`, at most a record. None when the time is up, with the record perhaps sealed and partly sent.
+priv fn write_record(store: Mutex<State>, u: Use, data: [u8], until: Option<u64>) -> Option<u64>
+    needs { Connections, std.sys.Clock } fails { http.ClientError } {
+    loop {
+        let n: u64 = 0
+        Connections.clear()
+        let ret = Connections.write(u.ssl, data, mut n)
+        if ret == 1 { return .Some(n) }
+        match (try turn(u, ret, until, .Readable)) {
+            .Ok(.Some(.Again)) => (),
+            .Ok(.None) => return .None,
+            .Ok(.Some(_)) => fail broken(store, u),
+            // Called off with a record perhaps half sent: nothing else can follow it.
+            .Err(e) => {
+                mark(store, u, .Failed)
+                fail e.clone()
+            },
+        }
+    }
+    .None
+}
+
+/// What is not yet sent of `data`'s first record is kept, as its bytes have to come again before any other.
+priv fn keep_unsent(store: Mutex<State>, u: Use, data: [u8]) {
+    Mutex.with(store) { mut st => st.slots[u.at].unsent = data.to_vec() }
+}
+
+/// Sends what was kept. None when the time is up first.
+priv fn flush(store: Mutex<State>, u: Use, until: Option<u64>) -> Option<()>
+    needs { Connections, std.sys.Clock } fails { http.ClientError } {
+    let kept = Mutex.with(store) { mut st => st.slots[u.at].unsent.clone() }
+    if !kept.is_empty() {
+        if write_record(store, u, kept, until)? is .None { return .None }
+        keep_unsent(store, u, [])
+    }
+    .Some(())
+}
+
+priv fn send(store: Mutex<State>, s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64>
+    needs { Connections, std.sys.Clock } fails { http.ClientError } {
+    let u = opened(store, s)?
+    let until = until_of(std.sys.Clock.now(), timeout_ns)
+    if flush(store, u, until)? is .None { return .None }
+    if data.is_empty() { return .Some(0) }
+    let record = data[0..std.num.min<u64>(data.len(), RECORD_BYTES)]
+    match write_record(store, u, record, until)? {
+        .Some(n) => .Some(n),
+        .None => {
+            keep_unsent(store, u, record)
+            .Some(record.len())
+        },
+    }
+}
+
+/// After a `connect` that failed the socket is still the caller's, so it is kept.
+@derive(Copy, Eq)
+priv enum Socket { Kept, Closed }
+
+/// Ends a stream.
+priv fn finish(store: Mutex<State>, move s: http.TlsStream, socket: Socket) needs { Connections, std.sys.Net } {
+    let gone = Mutex.with<State, Option<(Ssl, i32, Stage)>>(store) { mut st =>
+        let .Some((slot, gen)) = http.TlsStream.unpack(st.cap, move s) else { return .None }
+        let i = slot.to_u64()
+        if i >= st.slots.len() || st.slots[i].gen != gen { return .None }
+        let .Some(ssl) = st.slots[i].ssl else { return .None }
+        st.slots[i].ssl = .None
+        st.slots[i].unsent = []
+        .Some((ssl, st.slots[i].fd, st.slots[i].stage))
+    }
+    let .Some((ssl, fd, stage)) = gone else { return }
+    Connections.clear()
+    // Tells the other side that this is the end and no cut, which OpenSSL forbids after a failure.
+    if stage == .Open { let _ = Connections.shutdown(ssl) }
+    Connections.free(ssl)
+    if socket == .Closed { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+}
+
+/// The settings of every connection, the authorities trusted among them. Reading those takes time and memory, so they are
+/// read once, for all threads.
+pub shareable service Trust {
+    /// None when OpenSSL refused one of the settings.
+    priv fn ctx() -> Option<Context>
+}
+
+priv fn set_up(roots: Option<str>) -> Option<Context> needs { Connections, std.sys.Process } {
+    // OpenSSL writes with write(2), which would end the server when the other side has gone.
+    std.sys.Process.ignore_sigpipe()
+    make_ctx(roots)
+}
+
+priv fn put_away(settings: Option<Context>) needs { Connections } {
+    if settings is .Some(c) { Connections.ctx_free(c) }
+}
+
+/// Trusts the authorities the system does, or only those in the PEM file `roots`.
+pub layer Trust.System(roots: Option<str>): Trust needs { Connections, std.sys.Process } {
+    let settings: Option<Context> = set_up(roots)
+    defer put_away(settings)
+
+    fn ctx() -> Option<Context> { settings }
+}
+
+priv fn no_streams() -> Mutex<State> needs { Trust } {
+    Mutex.new<State>(State { cap: http.TlsIssuer.next(), ctx: Trust.ctx(), slots: [] })
+}
+
+/// HTTP/2 is never offered. Each stream has to be closed before the layer ends. `http.Tls` cannot be shared between
+/// threads, but this costs nothing to provide anew on each.
+pub layer Tls: http.Tls needs { Trust, Connections, std.sys.Net, std.sys.Clock } {
+    let store: Mutex<State> = no_streams()
+
+    fn connect(token: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        let stream = start(store, token, config)?
+        match (try shake(store, stream, .None)) {
+            .Ok(.Some(alpn)) => http.TlsOpened { stream, alpn },
+            .Ok(.None) => {
+                finish(store, move stream, .Kept)
+                fail refused(config.server_name, .Handshake, "the handshake took too long")
+            },
+            .Err(e) => {
+                finish(store, move stream, .Kept)
+                fail named(e, config.server_name)
+            },
+        }
+    }
+    fn connect_start(token: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        start(store, token, config)?
+    }
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        shake(store, s, timeout_ns)?
+    }
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        receive(store, s, max_bytes, timeout_ns)?
+    }
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        send(store, s, data, timeout_ns)?
+    }
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        let u = opened(store, s)?
+        let server_name = Mutex.with(store) { mut st => st.slots[u.at].name.clone() }
+        http.TlsPeerInfo { server_name, alpn: .None }
+    }
+    fn close(move s: http.TlsStream) { finish(store, move s, .Closed) }
+}

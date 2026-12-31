@@ -1,0 +1,275 @@
+/// The posts and pages kataru explains, from being queued to being done or failed.
+namespace store
+
+/// `created` is false when the item was in the list already.
+@derive(Eq, Show)
+pub struct Added {
+    pub item: contract.Item
+    pub created: bool
+}
+
+/// What is known of a post or page before its article: `status_id` only for an X post.
+@derive(Eq, Show)
+pub struct NewItem {
+    pub url: str
+    pub status_id: Option<str>
+    pub note: str = ""
+    pub picked: Option<contract.Pick> = .None
+    pub source: Option<contract.Source> = .None
+}
+
+priv fn status_of(s: str) -> Option<contract.Status> {
+    match s {
+        "queued" => .Some(.Queued),
+        "processing" => .Some(.Processing),
+        "done" => .Some(.Done),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+priv fn status_text(s: contract.Status) -> str {
+    match s { .Queued => "queued", .Processing => "processing", .Done => "done", .Failed => "failed" }
+}
+
+priv fn pick_of(s: str) -> Option<contract.Pick> {
+    match s { "similar" => .Some(.Similar), "surprise" => .Some(.Surprise), "asked" => .Some(.Asked), _ => .None }
+}
+
+priv fn pick_param(p: Option<contract.Pick>) -> bsqlite.OwnedVal {
+    let .Some(pick) = p else { return .Null }
+    .text(match pick { .Similar => "similar", .Surprise => "surprise", .Asked => "asked" })
+}
+
+priv fn source_param(s: Option<contract.Source>) -> bsqlite.OwnedVal {
+    if s is .Some(source) { .text(std.json.encode(source)) } else { .Null }
+}
+
+/// The item of a row of `SELECT *`. None when a column holds what no item has.
+priv fn item_at(st: bsqlite.Statement) -> Option<contract.Item> {
+    let id = text_at(st, 0)?
+    if !contract.is_item_id(id) { return .None }
+    let picked: Option<contract.Pick> = .None
+    if text_at(st, 7) is .Some(s) { picked = .Some(pick_of(s)?) }
+    let source: Option<contract.Source> = .None
+    if text_at(st, 8) is .Some(json) {
+        let read: Option<contract.Source> = try std.json.decode<contract.Source>(json)
+        source = .Some(read?)
+    }
+    .Some(contract.Item {
+        id,
+        url: text_at(st, 1)?,
+        status_id: text_at(st, 2),
+        note: text_at(st, 3)?,
+        created_at: text_at(st, 4)?,
+        status: status_of(text_at(st, 5)?)?,
+        listened: int_at(st, 6)? != 0,
+        picked,
+        source,
+        title: text_at(st, 9),
+        duration_sec: int_at(st, 10),
+        error: text_at(st, 11),
+        finished_at: text_at(st, 12),
+        archived: match int_at(st, 13) { .Some(n) => .Some(n != 0), .None => .None },
+        share_id: text_at(st, 14),
+        page_url: text_at(st, 15),
+    })
+}
+
+priv fn each_item_of(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal], on_item: (move contract.Item) -> ())
+    needs { std.sys.Fs } fails { Error }
+{
+    each_row(mut db, sql, params) { st =>
+        match item_at(st) {
+            .Some(item) => { on_item(move item); true },
+            .None => false,
+        }
+    }?
+}
+
+priv fn rows_of(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<contract.Item> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<contract.Item> = []
+    each_item_of(mut db, sql, params) { move item => out.push(move item) }?
+    out
+}
+
+/// The first item a statement gives, those of an UPDATE with RETURNING included.
+priv fn one(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<contract.Item> needs { std.sys.Fs } fails { Error } {
+    let found: Option<contract.Item> = .None
+    each_item_of(mut db, sql, params) { move item => if found is .None { found = .Some(move item) } }?
+    found
+}
+
+pub fn get_item(mut db: bsqlite.Database, id: str) -> contract.Item needs { std.sys.Fs } fails { Error } {
+    one(mut db, "SELECT * FROM items WHERE id = ?", [.text(id)])? ?? fail .NotFound
+}
+
+pub fn shared_item(mut db: bsqlite.Database, share_id: str) -> contract.Item needs { std.sys.Fs } fails { Error } {
+    one(mut db, "SELECT * FROM items WHERE share_id = ? AND status = 'done'", [.text(share_id)])? ?? fail .NotFound
+}
+
+/// Hands over all items one at a time, newest first.
+pub fn each_item(mut db: bsqlite.Database, on_item: contract.Item -> ()) needs { std.sys.Fs } fails { Error } {
+    each_item_of(mut db, "SELECT * FROM items ORDER BY id DESC", []) { move item => on_item(item) }?
+}
+
+pub fn done_items(mut db: bsqlite.Database) -> Vec<contract.Item> needs { std.sys.Fs } fails { Error } {
+    rows_of(mut db, "SELECT * FROM items WHERE status = 'done' ORDER BY id DESC", [])?
+}
+
+/// The items made before `cutoff` that no agent is working on.
+pub fn older_than(mut db: bsqlite.Database, cutoff: str) -> Vec<contract.Item> needs { std.sys.Fs } fails { Error } {
+    rows_of(mut db, "SELECT * FROM items WHERE created_at < ? AND status <> 'processing' ORDER BY id", [.text(cutoff)])?
+}
+
+/// The done items whose article is not yet in the bucket.
+pub fn unarchived(mut db: bsqlite.Database) -> Vec<contract.Item> needs { std.sys.Fs } fails { Error } {
+    rows_of(mut db, "SELECT * FROM items WHERE status = 'done' AND archived IS NOT 1 ORDER BY id", [])?
+}
+
+priv fn insert(mut db: bsqlite.Database, new: NewItem) -> contract.Item needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let now = text.timestamp()
+    let stamp = "${now[0..4]}${now[5..7]}${now[8..10]}-${now[11..13]}${now[14..16]}${now[17..19]}"
+    // Two items made in one second may draw the same digits.
+    for _ in 0..5 {
+        let made = try insert_as(mut db, new, now, stamp)
+        if !(made is .Err(.Sqlite(.Constraint))) { return (move made)? }
+    }
+    insert_as(mut db, new, now, stamp)?
+}
+
+priv fn insert_as(mut db: bsqlite.Database, new: NewItem, now: str, stamp: str) -> contract.Item needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let drawn = std.sys.Random.bytes(2) catch { _ => fail .NoDigits }
+    let made = one(mut db,
+        "INSERT INTO items (id, url, status_id, note, created_at, status, picked, source) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?) RETURNING *",
+        [.text("$stamp-${std.enc.hex_str(drawn)}"), .text(new.url), text_param(new.status_id), .text(new.note), .text(now), pick_param(new.picked), source_param(new.source)])?
+    made ?? fail .NotFound
+}
+
+/// Queues a post the user sent. One the picker chose before becomes the user's own; a failed one is made anew.
+pub fn submit(mut db: bsqlite.Database, new: NewItem) -> Added needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    begin(mut db)?
+    settle(mut db, try submit_now(mut db, new))?
+}
+
+priv fn submit_now(mut db: bsqlite.Database, new: NewItem) -> Added needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let known = one(mut db, "SELECT * FROM items WHERE status_id = ? AND status <> 'failed' ORDER BY id DESC LIMIT 1", [text_param(new.status_id)])?
+    match known {
+        .None => Added { item: insert(mut db, new)?, created: true },
+        .Some(item) => {
+            if item.picked is .None {
+                Added { item, created: false }
+            } else {
+                let note = if new.note.is_empty() { item.note.clone() } else { new.note.clone() }
+                let mine = one(mut db, "UPDATE items SET picked = NULL, note = ? WHERE id = ? RETURNING *", [.text(note), .text(item.id)])?
+                Added { item: mine ?? item, created: false }
+            }
+        },
+    }
+}
+
+/// The item for the same post or page; a post is known by its id, however it was linked.
+priv fn known_item(mut db: bsqlite.Database, url: str) -> Option<contract.Item> needs { std.sys.Fs } fails { Error } {
+    one(mut db, "SELECT * FROM items WHERE COALESCE(status_id, url) = ? ORDER BY id DESC LIMIT 1", [.text(text.post_id(url) ?? url.clone())])?
+}
+
+/// Queues what the picker chose, less what is in the list.
+pub fn add_picks(mut db: bsqlite.Database, picks: [NewItem]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    begin(mut db)?
+    settle(mut db, try {
+        for pick in picks {
+            if known_item(mut db, pick.url)? is .None { let _ = insert(mut db, pick)? }
+        }
+    })?
+}
+
+/// Queues a candidate the user asked for.
+pub fn add_asked(mut db: bsqlite.Database, candidate: NewItem) -> Added needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    begin(mut db)?
+    settle(mut db, try add_asked_now(mut db, candidate))?
+}
+
+priv fn add_asked_now(mut db: bsqlite.Database, candidate: NewItem) -> Added needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    match known_item(mut db, candidate.url)? {
+        .Some(item) => Added { item, created: false },
+        .None => {
+            let asked = candidate.clone()
+            asked.picked = .Some(.Asked)
+            Added { item: insert(mut db, asked)?, created: true }
+        },
+    }
+}
+
+pub fn set_listened(mut db: bsqlite.Database, id: str, listened: bool) -> contract.Item needs { std.sys.Fs } fails { Error } {
+    one(mut db, "UPDATE items SET listened = ? WHERE id = ? RETURNING *", [.bool(listened), .text(id)])? ?? fail .NotFound
+}
+
+pub fn set_source(mut db: bsqlite.Database, id: str, source: contract.Source) needs { std.sys.Fs } fails { Error } {
+    run_sql(mut db, "UPDATE items SET source = ? WHERE id = ?", [.text(std.json.encode(source)), .text(id)])?
+}
+
+/// Puts a failed item back in line; any other comes back as it is.
+pub fn retry(mut db: bsqlite.Database, id: str) -> contract.Item needs { std.sys.Fs } fails { Error } {
+    let again = one(mut db, "UPDATE items SET status = 'queued', error = NULL WHERE id = ? AND status = 'failed' RETURNING *", [.text(id)])?
+    again ?? get_item(mut db, id)?
+}
+
+/// Removes the item with its article and audio, the folder first: an item whose folder stays is there to be removed again.
+pub fn remove_item(mut db: bsqlite.Database, items_dir: str, id: str) needs { std.sys.Fs } fails { Error } {
+    let item = get_item(mut db, id)?
+    if item.status is .Processing { fail .Processing }
+    // One that is not there is as good as removed.
+    std.sys.Fs.remove_tree("$items_dir/${item.id}") catch { _ => fail .Disk }
+    run_sql(mut db, "DELETE FROM items WHERE id = ?", [.text(id)])?
+}
+
+/// Gives a done item its public link under `origin`. One that has a link keeps its id.
+pub fn share_item(mut db: bsqlite.Database, id: str, origin: str, share_id: str) -> contract.Item needs { std.sys.Fs } fails { Error } {
+    let made = one(mut db,
+        "UPDATE items SET share_id = COALESCE(share_id, ?1), page_url = ?2 || COALESCE(share_id, ?1) WHERE id = ?3 AND status = 'done' RETURNING *",
+        [.text(share_id), .text("$origin/p/"), .text(id)])?
+    if made is .Some(item) { return item }
+    let _ = get_item(mut db, id)?
+    fail .NotDone
+}
+
+/// Takes the next in line and marks it processing: what the user asked for first, then the oldest.
+pub fn take_next(mut db: bsqlite.Database) -> Option<contract.Item> needs { std.sys.Fs } fails { Error } {
+    one(mut db, """
+UPDATE items SET status = 'processing' WHERE id = (
+  SELECT id FROM items WHERE status = 'queued' ORDER BY picked IS NOT NULL AND picked <> 'asked', id LIMIT 1
+) RETURNING *
+""", [])?
+}
+
+pub fn requeue_interrupted(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    run_sql(mut db, "UPDATE items SET status = 'queued' WHERE status = 'processing'", [])?
+}
+
+pub fn complete(mut db: bsqlite.Database, id: str, title: str, seconds: Option<i64>) -> contract.Item needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let length: bsqlite.OwnedVal = match seconds { .Some(n) => .Int(n), .None => .Null }
+    one(mut db, "UPDATE items SET status = 'done', error = NULL, title = ?, duration_sec = ?, finished_at = ? WHERE id = ? RETURNING *",
+        [.text(title), length, .text(text.timestamp()), .text(id)])? ?? fail .NotFound
+}
+
+pub fn fail_item(mut db: bsqlite.Database, id: str, reason: str) -> contract.Item needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    one(mut db, "UPDATE items SET status = 'failed', error = ?, finished_at = ? WHERE id = ? RETURNING *",
+        [.text(reason), .text(text.timestamp()), .text(id)])? ?? fail .NotFound
+}
+
+pub fn mark_archived(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { Error } {
+    run_sql(mut db, "UPDATE items SET archived = 1 WHERE id = ?", [.text(id)])?
+}
+
+/// Puts back an item the database lost, from its copy in the bucket. False when it is there. The copy was made before the
+/// item was marked as archived. Its id may be anything, and names the folder that `remove_item` removes.
+pub fn restore_item(mut db: bsqlite.Database, i: contract.Item) -> bool needs { std.sys.Fs } fails { Error } {
+    if !contract.is_item_id(i.id) { fail .Unreadable }
+    let seconds: bsqlite.OwnedVal = match i.duration_sec { .Some(n) => .Int(n), .None => .Null }
+    let added = one(mut db, """
+INSERT INTO items (id, url, status_id, note, created_at, status, listened, picked, source, title, duration_sec, error, finished_at, archived, share_id, page_url)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING *
+""", [.text(i.id), .text(i.url), text_param(i.status_id), .text(i.note), .text(i.created_at), .text(status_text(i.status)), .bool(i.listened), pick_param(i.picked),
+        source_param(i.source), text_param(i.title), seconds, text_param(i.error), text_param(i.finished_at), text_param(i.share_id), text_param(i.page_url)])?
+    added is .Some(_)
+}

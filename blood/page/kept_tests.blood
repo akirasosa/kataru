@@ -1,0 +1,21 @@
+namespace page
+
+test "a page is kept for a day, and the oldest goes first" {
+    let all = Pages {}
+    all.keep("a", "題", 0, std.bytes.of_str("A"))
+    assert all.find("a", "題", DAY_NS - 1) == .Some(std.bytes.of_str("A"))
+    assert all.find("a", "別の題", 0) is .None
+    assert all.find("a", "題", DAY_NS) is .None
+    for i in 0..=PAGES { all.keep("p$i", "", 0, []) }
+    assert all.find("p0", "", 0) is .None && all.find("p1", "", 0) is .Some(_)
+}
+
+test "a page made twice at once is kept once" {
+    let all = Pages {}
+    all.keep("a", "", 0, std.bytes.of_str("A"))
+    for i in 2..PAGES { all.keep("p$i", "", 0, []) }
+    all.keep("a", "", 1, std.bytes.of_str("B"))
+    all.keep("last", "", 1, [])
+    assert all.find("p2", "", 1) is .Some(_)
+    assert all.find("a", "", DAY_NS) == .Some(std.bytes.of_str("B"))
+}

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Usage: scripts/build-blood-push resources | code <folder of R.java> <file>
+# The one part of the app made in Blood that is not: Google's Firebase Messaging, which alone can receive notifications.
+# `resources` fetches the libraries that blood/android/push/libraries.txt lists, and prints the folder of their compiled
+# resources. `code` then writes a dex file with what the app uses of them. Both keep what they made in
+# ~/.cache/kataru-blood, and make it again only when the lists change.
+# For a new version: take the versions from its .pom files, and compare its AndroidManifest.xml files with ours.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+sdk=${ANDROID_HOME:-$(mise where android-sdk)}
+tools=$sdk/build-tools/37.0.0
+platform=$sdk/platforms/android-37.0/android.jar
+own=blood/android/push
+self=scripts/build-blood-push
+hash() { shasum -a 256 | cut -c1-16; }
+cache=$HOME/.cache/kataru-blood
+libraries=$cache/$(cat "$own/libraries.txt" "$self" | hash)
+
+fetch() {
+  mkdir -p "$cache"
+  work=$(mktemp -d "$cache/work.XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  mkdir "$work/got" "$work/jars" "$work/rules" "$work/res"
+  awk '{ print "url = \"" $2 "\"\nremote-name" }' "$own/libraries.txt" >"$work/urls"
+  (cd "$work/got" && curl --fail --silent --show-error --location --retry 5 --parallel --config ../urls)
+  awk '{ n = split($2, part, "/"); print $1 "  " part[n] }' "$own/libraries.txt" >"$work/sums"
+  (cd "$work/got" && shasum -a 256 --check --quiet ../sums) >&2
+  local file name
+  for file in "$work"/got/*; do
+    name=$(basename "${file%.*}")
+    case "$file" in
+    *.jar) cp "$file" "$work/jars/" ;;
+    *.aar)
+      mkdir "$work/one"
+      unzip -q "$file" -d "$work/one"
+      cp "$work/one/classes.jar" "$work/jars/$name.jar"
+      if [ -s "$work/one/proguard.txt" ]; then cp "$work/one/proguard.txt" "$work/rules/$name.txt"; fi
+      if [ -d "$work/one/res" ]; then "$tools/aapt2" compile --dir "$work/one/res" -o "$work/res/$name.zip"; fi
+      rm -rf "$work/one"
+      ;;
+    esac
+  done
+  rm -rf "$work/got"
+  # Whole or not at all, as another build may be at it.
+  [ -d "$libraries" ] || mv "$work" "$libraries"
+}
+
+case "$1" in
+resources)
+  [ -d "$libraries/res" ] || fetch
+  echo "$libraries/res"
+  ;;
+code)
+  names=$2
+  made=$cache/$(cat "$own/libraries.txt" "$own/keep.txt" "$self" <(find "$names" -name '*.java' | sort | xargs cat) | hash).dex
+  if [ ! -f "$made" ]; then
+    work=$(mktemp -d "$cache/work.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    mkdir "$work/names" "$work/out"
+    find "$names" -name '*.java' -print0 | xargs -0 javac -nowarn --release 17 -d "$work/names"
+    (cd "$work/names" && zip -qr ../names.jar .)
+    rules=(--pg-conf "$own/keep.txt")
+    for file in "$libraries"/rules/*; do rules+=(--pg-conf "$file"); done
+    java -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 31 --lib "$platform" "${rules[@]}" \
+      --output "$work/out" "$libraries"/jars/*.jar "$work/names.jar" >"$work/said" 2>&1 || { cat "$work/said" >&2; exit 1; }
+    mv "$work/out/classes.dex" "$made"
+  fi
+  cp "$made" "$3"
+  ;;
+esac

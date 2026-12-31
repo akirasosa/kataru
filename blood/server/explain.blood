@@ -1,0 +1,197 @@
+/// Has an agent write the article about a post or a page, and makes its audio.
+namespace server
+
+/// Starts a run; AGENTS.md, copied into the run's folder, says the rest.
+priv const PROMPT: str = "AGENTS.md のとおり、input.json を処理して。"
+
+/// How long a run's folder is kept, for reading its log.
+priv const RUN_KEPT_DAYS: i64 = 14
+
+/// The most read of a file the agent made. An article is a tenth of this at most.
+priv const FILE_BYTES: u64 = 262_144
+
+/// How much of the agent's own reason for failing is kept.
+priv const REASON_CHARS: u64 = 500
+
+/// Why there is no article or no audio.
+pub enum MakeError {
+    /// In words for the user.
+    Failed { why: str }
+    /// The server is about to stop: the item is made again when it is back.
+    CalledOff
+}
+
+/// An item's title, and how long its audio plays: 0 when no one reads aloud here.
+pub struct Made { pub title: str, pub seconds: i64 }
+
+/// What the agent gets of the item.
+@derive(std.Json)
+priv struct Input { url: str, note: str }
+
+/// What the agent made of a post.
+priv struct Written { title: str, article: str, narration: str }
+
+/// What a file the agent made says; none when it says nothing.
+priv fn made_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let words = agents.read_left(path, FILE_BYTES)?
+    if text.trimmed(words).is_empty() { .None } else { .Some(words) }
+}
+
+/// What the agent says of its run. What is no JSON object says nothing.
+priv fn result_of_run(run: str) -> std.json.Value needs { std.sys.Fs } {
+    std.json.decode<std.json.Value>(made_file("$run/result.json") ?? "null") ?? .Null
+}
+
+/// Why the agent could not, in its own words; none when it names no reason.
+priv fn reason_in(result: std.json.Value) -> Option<str> {
+    let error = member(result, "error")?
+    let says_nothing = match error {
+        .Null => true,
+        .Bool { value } => !value,
+        .Str { value } => value.is_empty(),
+        _ => false,
+    }
+    if says_nothing { return .None }
+    .Some(if error is .Str { value } { value.clone() } else { std.json.encode(error) })
+}
+
+/// What a run has written; none unless all of it is there.
+priv fn written_in(run: str) -> Option<Written> needs { std.sys.Fs } {
+    let result = result_of_run(run)
+    if reason_in(result) is .Some(_) { return .None }
+    let title = text_member(result, "title")?
+    if title.is_empty() { return .None }
+    .Some(Written { title, article: made_file("$run/article.md")?, narration: made_file("$run/narration.txt")? })
+}
+
+priv fn copy_folder(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(from)? {
+        match entry.kind {
+            .Dir => {
+                std.sys.Fs.make_dir_all("$to/${entry.name}")?
+                copy_folder("$from/${entry.name}", "$to/${entry.name}")?
+            },
+            .File => { let _ = std.sys.Fs.copy_file("$from/${entry.name}", "$to/${entry.name}")? },
+            _ => (),
+        }
+    }
+}
+
+/// A language in the words of what the agents are told.
+priv fn name_of_language(language: str) -> str {
+    match language {
+        "ja" => "日本語",
+        "en" => "英語",
+        "zh" => "中国語",
+        "ko" => "韓国語",
+        "fr" => "フランス語",
+        "de" => "ドイツ語",
+        "es" => "スペイン語",
+        "pt" => "ポルトガル語",
+        _ => "言語コード $language の言語",
+    }
+}
+
+/// A fresh folder each time: the agent reads untrusted pages, and may rewrite what it finds.
+priv fn prepare(making: Making, reader: Reader, run: str, item: contract.Item) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(run)?
+    std.sys.Fs.make_dir_all(making.runs)?
+    // The bit that hands its files to the agents' group comes from the folder it is in. No one but the server gets in
+    // until the agent runs.
+    std.sys.Fs.create_dir_mode(run, 0o700)?
+    copy_folder("${making.repo}/agent", run)?
+    let language = name_of_language(reader.language)
+    let told = std.text.from_utf8_lossy(std.sys.Fs.read("${making.repo}/agent/AGENTS.md")?).replace("{{reader}}", reader.name).replace("{{language}}", language)
+    // The rest is in Japanese, which an agent would otherwise take as the language of the script and the title.
+    if reader.language != "ja" { told.push("\n解説・原稿・タイトルは、すべて${language}で書く。\n") }
+    agents.write_shared("$run/AGENTS.md", told)?
+    agents.write_shared("$run/input.json", std.json.encode(Input { url: item.url.clone(), note: item.note.clone() }))?
+}
+
+/// Has the agent write the article in `run`.
+priv fn write_article(app: App, making: Making, run: str, item: contract.Item) -> Written
+    needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { MakeError, std.sys.IoError, store.Error }
+{
+    prepare(making, app.reader, run, item)?
+    let model = model_used(app)?
+    let agent = agents.agent_of(model)
+    let job = agents.Job { folder: run.clone(), model, prompt: PROMPT, limit_s: making.limit_s, in_container: making.in_container }
+    let ended = app.counted { stop => try agents.explain(job, stop) } catch { e => {
+        if e is .CalledOff { fail .CalledOff }
+        log(.Error, "could not run an agent", [("id", item.id.clone()), ("cause", e.words())])
+        fail .Failed { why: "解説ができませんでした（$agent を動かせませんでした）" }
+    } }
+    let how = match ended {
+        .Code(code) => "$agent の終了コード $code",
+        .Signal(name) => "$agent が $name で止まりました",
+        .TimedOut => "$agent が時間の上限で止まりました",
+        .CalledOff => fail .CalledOff,
+    }
+    if reason_in(result_of_run(run)) is .Some(why) { fail .Failed { why: text.first_chars(why, REASON_CHARS).clone() } }
+    // A run stopped at the limit is read as any other: it may have written everything.
+    written_in(run) ?? fail .Failed { why: "解説ができませんでした（$how）" }
+}
+
+/// None when no one reads aloud here.
+priv fn read_aloud(making: Making, narration: str) -> Option<Audio> needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
+    let .Some(speaker) = making.speaker else { return .None }
+    .Some(make_speech(narration, speaker)?)
+}
+
+priv fn try_make(app: App, making: Making, item: contract.Item) -> Made
+    needs { agents.Commands, clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { MakeError, std.sys.IoError, store.Error }
+{
+    let run = "${making.runs}/${item.id}"
+    // When only the audio failed before, the article written then is used.
+    let before = written_in(run)
+    let is_again = before is .Some(_)
+    let written = before ?? write_article(app, making, run, item)?
+    let audio = read_aloud(making, written.narration) catch { e => {
+        log(.Warn, "could not make the audio", [("id", item.id.clone()), ("cause", e.words())])
+        // A script left from an earlier try may be one that cannot be spoken, so the next try has a new one written.
+        if is_again { std.sys.Fs.remove("$run/narration.txt")? }
+        let next = if is_again { "記事から作り直します" } else { "音声だけを作り直します" }
+        fail .Failed { why: "音声ができませんでした。「もう一度」を押すと、$next" }
+    } }
+    let (sound, seconds): (Option<Vec<u8>>, i64) = match (move audio) {
+        // However short, it is not told of as none.
+        .Some(Audio { bytes, seconds }) => (.Some(bytes), std.num.max(seconds.round().to_i64(), 1)),
+        .None => (.None, 0),
+    }
+    store.keep_article(app.items_dir, item.id, written.article, sound)?
+    Made { title: written.title.clone(), seconds }
+}
+
+/// Makes the article and the audio of an item, and puts both in its folder.
+pub fn make(app: App, making: Making, item: contract.Item) -> Made
+    needs { agents.Commands, clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { MakeError }
+{
+    try_make(app, making, item) catch {
+        MakeError.CalledOff => fail .CalledOff,
+        MakeError.Failed { why } => fail .Failed { why },
+        std.sys.IoError { kind, path, .. } => fail broke(item, "$kind: $path"),
+        f => fail broke(item, "$f"),
+    }
+}
+
+priv fn broke(item: contract.Item, cause: str) -> MakeError needs { std.sys.Clock, std.sys.Stdio } {
+    log(.Error, "could not explain", [("id", item.id.clone()), ("cause", cause.clone())])
+    .Failed { why: "処理中にエラーが起きました" }
+}
+
+/// Removes the folders of the runs of two weeks ago and before.
+pub fn forget_old_runs(making: Making) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cutoff = std.sys.Clock.wall().ns - RUN_KEPT_DAYS * 86_400 * 1_000_000_000
+    let runs: Vec<std.sys.DirEntry> = std.sys.Fs.list(making.runs) catch { e => {
+        log(.Warn, "could not read the runs", [("cause", "${e.kind}")])
+        return
+    } }
+    for entry in runs {
+        let run = "${making.runs}/${entry.name}"
+        let gone: Result<(), std.sys.IoError> = try {
+            let st = std.sys.Fs.stat(run)?
+            if st.kind == .Dir && st.modified.ns < cutoff { std.sys.Fs.remove_tree(run)? }
+        }
+        if gone is .Err(e) { log(.Warn, "could not remove an old run", [("name", entry.name.clone()), ("cause", "${e.kind}")]) }
+    }
+}

@@ -1,0 +1,164 @@
+/// The notifications that say what became of a post. Google's Firebase Messaging brings the news to `kataru.Push`, and
+/// is the one library of the app that is not made here: see `scripts/build-blood-push`.
+namespace android
+
+priv const MESSAGE: std.ffi.CStr = c"com/google/firebase/messaging/RemoteMessage"
+priv const MESSAGING: std.ffi.CStr = c"com/google/firebase/messaging/FirebaseMessaging"
+priv const MAP: std.ffi.CStr = c"java/util/Map"
+priv const MANAGER: std.ffi.CStr = c"android/app/NotificationManager"
+
+/// NotificationManager.IMPORTANCE_DEFAULT: it makes a sound.
+priv const AUDIBLE: u64 = 3
+/// Stands beside the post's id, which is the tag. The player's own notification is 1.
+priv const RESULT_NOTICE: u64 = 2
+/// Intent.FLAG_ACTIVITY_SINGLE_TOP and FLAG_ACTIVITY_CLEAR_TOP: the tap comes to the screen with the tabs, wherever the
+/// app is.
+priv const TO_THE_TABS: u64 = 0x2400_0000
+
+/// What a tap asks, as `app.Tap` writes it, and of which post. `EXTRA_ID` would make the screen that opens an article.
+priv const EXTRA_TAP: str = "tap"
+priv const EXTRA_TAPPED: str = "tapped"
+
+/// The server may send to another address from now on.
+@export("Java_kataru_Push_onNewToken0")
+pub fn push_on_token(env: u64, me: u64, token: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            on_thread(j, .Register, app_of(j, me), token)
+        }
+    }
+}
+
+/// Google's library calls it on a thread of its own.
+@export("Java_kataru_Push_onMessageReceived0")
+pub fn push_on_message(env: u64, me: u64, message: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            let data = j.object(message, jni.method(MESSAGE, c"getData", c"()Ljava/util/Map;"), [])
+            let push = app.Push {
+                id: word_in(j, data, "id")
+                status: word_in(j, data, "status")
+                title: word_in(j, data, "title")
+                error: word_in(j, data, "error")
+            }
+            provide { std.sys.SystemFs } {
+                saw(j, me, "push", [("item", push.id.clone()), ("status", push.status.clone())])
+            }
+            if app.notice_of(push) is .Some(notice) {
+                show_notice(j, me, notice)
+            }
+            on_thread(j, .Refresh, app_of(j, me), 0)
+        }
+    }
+}
+
+priv fn word_in(j: jni.Jni, map: u64, name: str) -> str needs { jni.Vm, std.Unsafe } {
+    j.read(j.object(map, jni.method(MAP, c"get", c"(Ljava/lang/Object;)Ljava/lang/Object;"), [j.text(name)]))
+}
+
+/// Without the user's leave Android drops it, and the list still shows what became of the post.
+priv fn show_notice(j: jni.Jni, context: u64, notice: app.Notice) needs { jni.Vm, std.Unsafe } {
+    let manager = system_service(j, context, "notification")
+    let channel = j.make(c"android/app/NotificationChannel", c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V",
+        [j.text("results"), j.text("できた・失敗した投稿"), AUDIBLE])
+    j.do(manager, jni.method(MANAGER, c"createNotificationChannel", c"(Landroid/app/NotificationChannel;)V"), [channel])
+
+    let b = j.make(NOTICE, c"(Landroid/content/Context;Ljava/lang/String;)V", [context, j.text("results")])
+    let icon = resource(j, context, "notice", "drawable")
+    let _ = j.object(b, jni.method(NOTICE, c"setSmallIcon", c"(I)Landroid/app/Notification$$Builder;"), [icon])
+    let _ = j.object(b, jni.method(NOTICE, c"setContentTitle", c"(Ljava/lang/CharSequence;)Landroid/app/Notification$$Builder;"), [j.text(notice.heading)])
+    let _ = j.object(b, jni.method(NOTICE, c"setContentText", c"(Ljava/lang/CharSequence;)Landroid/app/Notification$$Builder;"), [j.text(notice.words)])
+    let _ = j.object(b, jni.method(NOTICE, c"setAutoCancel", c"(Z)Landroid/app/Notification$$Builder;"), [1])
+    let _ = j.object(b, jni.method(NOTICE, c"setContentIntent", c"(Landroid/app/PendingIntent;)Landroid/app/Notification$$Builder;"),
+        [tap_on(j, context, notice.tap, notice.id)])
+    if notice.button is .Some((tap, words)) {
+        let add = jni.method(NOTICE, c"addAction", c"(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)Landroid/app/Notification$$Builder;")
+        let _ = j.object(b, add, [0, j.text(words), tap_on(j, context, tap, notice.id)])
+    }
+    let whole = j.object(b, jni.method(NOTICE, c"build", c"()Landroid/app/Notification;"), [])
+    j.do(manager, jni.method(MANAGER, c"notify", c"(Ljava/lang/String;ILandroid/app/Notification;)V"), [j.text(notice.id), RESULT_NOTICE, whole])
+}
+
+priv fn tap_on(j: jni.Jni, context: u64, tap: app.Tap, id: str) -> u64 needs { jni.Vm, std.Unsafe } {
+    if tap == .Open {
+        return open_app(j, context)
+    }
+    let intent = launch_intent(j, context)
+    let _ = j.object(intent, jni.method(INTENT, c"addFlags", c"(I)Landroid/content/Intent;"), [TO_THE_TABS])
+    // Android takes two intents that differ only in their extras for one.
+    let _ = j.object(intent, jni.method(INTENT, c"setIdentifier", c"(Ljava/lang/String;)Landroid/content/Intent;"), [j.text("$id/${tap.name()}")])
+    put_words(j, intent, EXTRA_TAP, tap.name())
+    put_words(j, intent, EXTRA_TAPPED, id)
+    pending_screen(j, context, intent)
+}
+
+/// Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY
+priv const FROM_RECENTS: u32 = 0x0010_0000
+
+/// With what an intent opens a screen.
+priv fn opening_of(j: jni.Jni, intent: u64, is_restored: bool) -> app.Opening needs { jni.Vm, std.Unsafe } {
+    let flags = j.int(intent, jni.method(INTENT, c"getFlags", c"()I"), []).to_u32()
+    app.Opening {
+        tap: words_of(j, intent, EXTRA_TAP)
+        id: words_of(j, intent, EXTRA_TAPPED)
+        is_restored
+        is_from_recents: flags & FROM_RECENTS != 0
+    }
+}
+
+/// Takes the notifications away whose posts were heard, in this app or anywhere else.
+priv fn clear_heard(j: jni.Jni, context: u64) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    let manager = system_service(j, context, "notification")
+    let shown = j.object(manager, jni.method(MANAGER, c"getActiveNotifications", c"()[Landroid/service/notification/StatusBarNotification;"), [])
+    let list = j.static_object(jni.method(c"java/util/Arrays", c"asList", c"([Ljava/lang/Object;)Ljava/util/List;"), [shown])
+    let ids: Vec<str> = []
+    let count = j.int(list, jni.method(c"java/util/List", c"size", c"()I"), [])
+    for i in 0..count {
+        let one = j.object(list, jni.method(c"java/util/List", c"get", c"(I)Ljava/lang/Object;"), [i.to_u32().to_u64()])
+        // The player's has no tag.
+        ids.push(j.read(j.object(one, jni.method(c"android/service/notification/StatusBarNotification", c"getTag", c"()Ljava/lang/String;"), [])))
+    }
+    for id in app.said(files_of(j, context), ids) {
+        j.do(manager, jni.method(MANAGER, c"cancel", c"(Ljava/lang/String;I)V"), [j.text(id), RESULT_NOTICE])
+    }
+}
+
+/// Whether this app was built to receive pushes: Google's library reads who it is from this same resource.
+priv fn can_receive(j: jni.Jni, context: u64) -> bool needs { jni.Vm, std.Unsafe } {
+    resource(j, context, "google_app_id", "string") != 0
+}
+
+/// When the screen with the tabs opens: tells the server where this phone is, and asks the user for leave to notify,
+/// unless the screen only comes back.
+priv fn begin_push(j: jni.Jni, me: u64, is_restored: bool) needs { jni.Vm, std.Unsafe } {
+    if !can_receive(j, me) {
+        return
+    }
+    on_thread(j, .Register, app_of(j, me), 0)
+    // Before Android 13 they are allowed from the start. Android itself stops asking once the user has refused twice.
+    if !is_restored && !j.yes(system_service(j, me, "notification"), jni.method(MANAGER, c"areNotificationsEnabled", c"()Z"), []) {
+        let leave = array_of(j, j.text("android.permission.POST_NOTIFICATIONS"))
+        j.do(me, jni.method(ACTIVITY, c"requestPermissions", c"([Ljava/lang/String;I)V"), [leave, 0])
+    }
+}
+
+/// Tells the server this phone's address for pushes: `token`, or if that is null what Google's library says it is,
+/// which may ask Google over the network.
+priv fn register_phone(j: jni.Jni, context: u64, token: u64) needs { app.Api, jni.Vm, std.Unsafe, std.sys.Fs } {
+    let address = if token != 0 { token } else {
+        let messaging = j.static_object(jni.method(MESSAGING, c"getInstance", c"()Lcom/google/firebase/messaging/FirebaseMessaging;"), [])
+        let asked = j.object(messaging, jni.method(MESSAGING, c"getToken", c"()Lcom/google/android/gms/tasks/Task;"), [])
+        let wait = c"(Lcom/google/android/gms/tasks/Task;)Ljava/lang/Object;"
+        j.static_object(jni.method(c"com/google/android/gms/tasks/Tasks", c"await", wait), [asked])
+    }
+    let outcome = if address == 0 {
+        "Google gives none"
+    } else if app.register(j.read(address)) {
+        "the server has it"
+    } else {
+        "the server did not take it"
+    }
+    saw(j, context, "push_address", [("outcome", move outcome)])
+}

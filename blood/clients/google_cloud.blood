@@ -1,0 +1,106 @@
+/// The Google Cloud services the VM uses, as the VM's own service account.
+namespace clients
+
+priv const METADATA: str = "http://metadata.google.internal/computeMetadata/v1"
+
+/// The metadata server is on the VM's own host.
+priv const METADATA_LIMIT_MS: u64 = 5_000
+
+/// Audio takes longer to make and to send than any other answer.
+priv const SPEECH_LIMIT_MS: u64 = 180_000
+
+/// Who reads a text aloud.
+pub struct Voice {
+    /// Such as `ja-JP-Chirp3-HD-Puck`.
+    pub name: str
+    pub language: str
+    /// How fast, where 1 is the voice's own speed.
+    pub rate: f64
+}
+
+@derive(std.Json)
+priv struct Token { access_token: str }
+@derive(std.Json)
+priv struct Payload { data: str }
+@derive(std.Json)
+priv struct Secret { payload: Payload }
+
+@derive(std.Json)
+priv struct SpeechInput { text: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SpeechVoice { language_code: str, name: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AudioConfig { audio_encoding: str, speaking_rate: f64 }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Speak { input: SpeechInput, voice: SpeechVoice, audio_config: AudioConfig }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Spoken { audio_content: str }
+
+@derive(std.Json)
+priv struct AndroidConfig { priority: str }
+@derive(std.Json)
+priv struct Message { token: str, data: Map<str, str>, android: AndroidConfig }
+@derive(std.Json)
+priv struct Send { message: Message }
+
+/// What this VM is told of itself.
+priv fn metadata(asked: str, path: str) -> Answer from {} needs { Web } fails { Error } {
+    answered_in_full(asked, Ask { url: "$METADATA/$path", headers: [("metadata-flavor", "Google")], in_cleartext: true, limit_ms: METADATA_LIMIT_MS, most_bytes: 65_536 }, 200)?
+}
+
+/// The project the VM runs in.
+pub fn project() -> str needs { Web } fails { Error } {
+    std.text.from_utf8_lossy(metadata("the project", "project/project-id")?.body)
+}
+
+/// Asked for each request: a token lasts an hour at most, and the metadata server keeps it.
+priv fn authorized(asked: str) -> Vec<(str, str)> needs { Web } fails { Error } {
+    let Token { access_token } = read<Token>(asked, metadata(asked, "instance/service-accounts/default/token")?)?
+    [("authorization", "Bearer $access_token")]
+}
+
+priv fn decoded(asked: str, base64: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(std.bytes.of_str(base64), .Standard) catch { _ => fail unread(asked) }
+}
+
+/// The latest version of a secret in Secret Manager.
+pub fn secret(name: str) -> str needs { Web } fails { Error } {
+    let asked = "the secret $name"
+    let url = "https://secretmanager.googleapis.com/v1/projects/${in_url(project()?)}/secrets/${in_url(name)}/versions/latest:access"
+    let Secret { payload } = read<Secret>(asked, answered_in_full(asked, Ask { url, headers: authorized(asked)? }, 200)?)?
+    std.bytes.to_str(decoded(asked, payload.data)?) catch { _ => fail unread(asked) }
+}
+
+/// Puts a file in its bucket, unless one of that name is there: the VM may add files but not replace them.
+pub fn add_object(bucket: str, name: str, move data: Vec<u8>, content_type: str) needs { Web } fails { Error } {
+    let asked = "to keep $name"
+    let url = "https://storage.googleapis.com/upload/storage/v1/b/${in_url(bucket)}/o?uploadType=media&name=${in_url(name)}&ifGenerationMatch=0"
+    // 412: an earlier try had put it there.
+    let _ = answered_in_full(asked, Ask { url, headers: authorized(asked)?, body: .Some(data), body_type: content_type.clone() }, 412)?
+}
+
+/// The Ogg Opus file of a text read aloud. The API refuses a text over 5,000 bytes, and one with a long sentence.
+pub fn speak(words: str, voice: Voice) -> Vec<u8> needs { Web } fails { Error } {
+    let asked = "speech"
+    let body = Speak {
+        input: SpeechInput { text: words.clone() },
+        voice: SpeechVoice { language_code: voice.language.clone(), name: voice.name.clone() },
+        audio_config: AudioConfig { audio_encoding: "OGG_OPUS", speaking_rate: voice.rate },
+    }
+    let ask = Ask { url: "https://texttospeech.googleapis.com/v1/text:synthesize", headers: authorized(asked)?, body: .Some(std.bytes.of_str(std.json.encode(body))), limit_ms: SPEECH_LIMIT_MS }
+    let Spoken { audio_content } = read<Spoken>(asked, answered_in_full(asked, ask, 200)?)?
+    decoded(asked, audio_content)?
+}
+
+/// Sends data to one phone, as a high-priority message that the app handles itself. False when the phone's token no
+/// longer exists: the app was removed, or its registration ran out.
+pub fn notify(device: str, data: Map<str, str>) -> bool needs { Web } fails { Error } {
+    let asked = "a notification"
+    let body = Send { message: Message { token: device.clone(), data: data.clone(), android: AndroidConfig { priority: "high" } } }
+    let url = "https://fcm.googleapis.com/v1/projects/${in_url(project()?)}/messages:send"
+    answered_in_full(asked, Ask { url, headers: authorized(asked)?, body: .Some(std.bytes.of_str(std.json.encode(body))) }, 404)?.status != 404
+}

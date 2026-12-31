@@ -1,0 +1,19 @@
+namespace text
+
+test "white space is what JavaScript trims, the full-width space included" {
+    assert trimmed("\u{3000} 題 名\n\u{feff}") == "題 名"
+    assert trimmed(" \u{3000}") == ""
+    assert words_of(" a\u{3000}b\n c ") == ["a", "b", "c"]
+}
+
+test "a text is cut between characters" {
+    assert first_chars("日本語です", 3) == "日本語"
+    assert first_chars("a😀b", 2) == "a😀"
+    assert first_chars("ab", 5) == "ab"
+    assert count_chars("a😀題") == 3
+}
+
+test "a long text keeps both of its ends" {
+    assert text.both_ends("あいう", 4) == "あいう"
+    assert text.both_ends("あいうえお", 4) == "あい\n…\nえお"
+}

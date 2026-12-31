@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep the agents' user from the VM's identity
+
+# Before the agents' user has any session or service.
+Before=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /opt/kataru/current/deploy/vm/agent.nft
+
+[Install]
+WantedBy=multi-user.target

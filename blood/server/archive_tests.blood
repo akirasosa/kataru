@@ -1,0 +1,121 @@
+namespace server
+
+priv const DAY_S: i64 = 86_400
+
+priv fn left_ids(app: App) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let ids: Vec<str> = []
+    app.stored() { mut db => try store.each_item(mut db) { item => ids.push(item.id.clone()) } }?
+    ids
+}
+
+test "a finished article and its item are copied once, to the project's bucket or the one told" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, GoogleCloud([]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let making = test_making()?
+        let id = finished(app, "# 記事", "audio.ogg")?
+        let _ = queued(app, "10")?
+        keep_copies(app, making)
+        let put = Asked.seen().split("\n")
+        assert put.len() == 3
+        let at = "https://storage.googleapis.com/upload/storage/v1/b/project-kataru/o?uploadType=media&name=items%2F$id%2F"
+        assert put[0] == "${at}article.md&ifGenerationMatch=0 text/markdown; charset=utf-8 # 記事"
+        let lead = "${at}item.json&ifGenerationMatch=0 application/json "
+        assert put[1].starts_with(lead)
+        keep_copies(app, making)
+        assert Asked.seen() == ""
+        // The copy brings the item back.
+        std.sys.Fs.write("${app.items_dir}/$id/item.json", std.bytes.of_str(put[1][lead.len()..]))?
+        app.stored() { mut db => try store.remove_item(mut db, "/elsewhere", id) }?
+        let made = app.stored() { mut db => .Ok(try restore_items(mut db, app.items_dir)) }?
+        assert made is .Ok(back) && back.restored == 1
+        app.stored() { mut db => try store.remove_item(mut db, app.items_dir, id) }?
+        let _ = finished(app, "# 記事", "audio.ogg")?
+        keep_copies(app, Making { bucket: .Some("other"), ..making })
+        assert Asked.seen().split("/b/other/o").len() == 3
+    }
+}
+
+test "what could not be copied is tried again, and removed only then" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let making = test_making()?
+        let id = finished(app, "# 記事", "audio.ogg")?
+        std.sys.Clock.sleep(std.time.seconds((KEPT_DAYS + 1) * DAY_S))
+        for part in ["storage", "item.json", "project-id"] {
+            provide { GoogleCloud([part.clone()]) } { keep_copies(app, making) }
+            remove_old(app, making)
+            assert "$part ${left_ids(app)?.len()}" == "$part 1"
+        }
+        let told = std.sys.Stdio.Capture.stderr_text()?
+        for line in ["could not archive an article", "message=\"could not archive\"", "kept past its time: not yet in the bucket"] { assert "$line ${told.contains(line)}" == "$line true" }
+        provide { GoogleCloud([]) } { keep_copies(app, making) }
+        remove_old(app, making)
+        assert left_ids(app)?.is_empty() && !std.sys.Fs.exists("${app.items_dir}/$id")?
+    }
+}
+
+test "an article that has no file is neither copied nor removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, GoogleCloud([]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let id = finished(app, "# 記事", "audio.ogg")?
+        std.sys.Fs.remove("${app.items_dir}/$id/article.md")?
+        std.sys.Clock.sleep(std.time.seconds((KEPT_DAYS + 1) * DAY_S))
+        keep_copies(app, test_making()?)
+        remove_old(app, test_making()?)
+        assert Asked.seen() == "" && left_ids(app)? == [id]
+    }
+}
+
+test "an item goes after its time, an article without waiting where there is no bucket" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, GoogleCloud([]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let making = Making { on_vm: false, ..test_making()? }
+        let _ = finished(app, "# 記事", "audio.ogg")?
+        std.sys.Clock.sleep(std.time.seconds((KEPT_DAYS - 1) * DAY_S))
+        let young = queued(app, "2")?
+        keep_copies(app, making)
+        remove_old(app, making)
+        assert left_ids(app)?.len() == 2 && Asked.seen() == ""
+        std.sys.Clock.sleep(std.time.seconds(2 * DAY_S))
+        remove_old(app, making)
+        assert left_ids(app)? == [young]
+    }
+}
+
+test "on the VM an old item that never got its article goes too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let _ = queued(app, "1")?
+        std.sys.Clock.sleep(std.time.seconds((KEPT_DAYS + 1) * DAY_S))
+        remove_old(app, test_making()?)
+        assert left_ids(app)?.is_empty()
+    }
+}
+
+/// A disk that cannot remove the folder of one item.
+priv layer StuckFolder(id: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/$id") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+test "an item that cannot be removed keeps no other from it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let stuck = queued(app, "1")?
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let _ = queued(app, "2")?
+        std.sys.Clock.sleep(std.time.seconds((KEPT_DAYS + 1) * DAY_S))
+        provide { StuckFolder(stuck) } { remove_old(app, test_making()?) }
+        assert left_ids(app)? == [stuck]
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("could not remove an item past its time")
+    }
+}

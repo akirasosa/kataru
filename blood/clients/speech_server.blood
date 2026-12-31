@@ -1,0 +1,39 @@
+/// A server that reads texts aloud with OpenAI's API: OpenAI itself, or one of one's own that answers as it does, such as
+/// Kokoro-FastAPI.
+namespace clients
+
+pub struct SpeechServer {
+    /// What its paths follow, such as `https://api.openai.com/v1`.
+    pub url: str
+    /// None for a server that asks for none.
+    pub key: Option<str>
+    pub model: str
+    pub voice: str
+    /// How fast, where 1 is the voice's own speed.
+    pub rate: f64
+}
+
+/// Who reads the articles aloud.
+pub enum Speaker {
+    Google(Voice)
+    Server(SpeechServer)
+}
+
+@derive(std.Json)
+priv struct ServerSpeak { model: str, voice: str, input: str, response_format: str, speed: f64 }
+
+/// The Ogg Opus file of a text read aloud.
+pub fn Speaker.speak(speaker: Speaker, words: str) -> Vec<u8> needs { Web } fails { Error } {
+    match speaker {
+        .Google(voice) => speak(words, voice)?,
+        .Server(server) => server.speak(words)?,
+    }
+}
+
+priv fn SpeechServer.speak(server: SpeechServer, words: str) -> Vec<u8> needs { Web } fails { Error } {
+    let body = ServerSpeak { model: server.model.clone(), voice: server.voice.clone(), input: words.clone(), response_format: "opus", speed: server.rate }
+    let headers: Vec<(str, str)> = match server.key { .Some(key) => [("authorization", "Bearer $key")], .None => [] }
+    // Who runs kataru names the server, which may be on this machine or beside it.
+    let ask = Ask { url: "${server.url}/audio/speech", headers, body: .Some(std.bytes.of_str(std.json.encode(body))), limit_ms: SPEECH_LIMIT_MS, in_cleartext: true }
+    answered_in_full("speech", ask, 200)?.body
+}

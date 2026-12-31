@@ -1,0 +1,96 @@
+/// A card under a finger: when it goes along to the side, and whether it went far or fast enough to go away.
+namespace app
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Drag {
+    /// Where the finger would be with the card in its place. All places are in pixels.
+    pub from: i64 = 0
+    /// How far the card is from its place.
+    pub by: i64 = 0
+    /// Until then the finger may be about to press, or to move the list.
+    pub is_sideways: bool = false
+    /// When the finger last moved.
+    pub ms: i64 = 0
+    /// How fast it did, in pixels a second.
+    pub speed: i64 = 0
+    /// It was pushed away, and is on its way.
+    pub is_going: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Touch {
+    Down
+    Move
+    Up
+    /// Another view has taken the finger.
+    Lost
+}
+
+/// Where a finger is, along the way that matters, and when.
+@derive(Copy)
+pub struct Finger {
+    pub touch: Touch
+    pub at: i64
+    pub ms: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pushed {
+    /// The finger is not the card's.
+    Not
+    Along
+    Back
+    /// `to` is where the card is out of sight.
+    Away { to: i64 }
+    /// The finger came too late for the card, and is nobody's.
+    Late
+}
+
+/// A card that is let go of glides on for as long as this part of a second takes it.
+priv const GLIDE: i64 = 20
+/// A finger that has not moved for longer than this rests, and has no speed.
+priv const REST_MS: i64 = 80
+
+/// `lies` is how far the card is from its place now, as while it glides back. `slack` is how far a finger may go
+/// before it is more than a press.
+pub fn touched(was: Drag, finger: Finger, lies: i64, slack: i64, width: i64) -> (Drag, Pushed) {
+    let Finger { touch, at, ms } = finger
+    if was.is_going {
+        return (was, .Late)
+    }
+    match touch {
+        .Down => (Drag { from: at, ms }, .Not)
+        .Move => {
+            let by = at - was.from
+            let speed = (by - was.by) * 1000 / std.num.max(ms - was.ms, 1)
+            if was.is_sideways {
+                (Drag { from: was.from, by, is_sideways: true, ms, speed }, .Along)
+            } else if by > slack || by < -slack {
+                // The card starts from where it is, by what the finger went beyond the slack: a quick one may go far
+                // before Android tells of it.
+                let from = was.from - lies + (if by > 0 { slack } else { -slack })
+                (Drag { from, by: at - from, is_sideways: true, ms, speed }, .Along)
+            } else {
+                (was, .Not)
+            }
+        }
+        .Up if was.is_sideways => {
+            let pushed = let_go(was, ms, width)
+            (Drag { is_going: pushed is .Away }, pushed)
+        }
+        .Lost if was.is_sideways => (Drag {}, .Back)
+        _ => (Drag {}, .Not)
+    }
+}
+
+/// Away past a third of the width, there already or by the speed it has.
+priv fn let_go(was: Drag, ms: i64, width: i64) -> Pushed {
+    let end = was.by + (if ms - was.ms > REST_MS { 0 } else { was.speed / GLIDE })
+    if was.by > 0 && end * 3 > width {
+        .Away { to: width }
+    } else if was.by < 0 && end * 3 < -width {
+        .Away { to: -width }
+    } else {
+        .Back
+    }
+}

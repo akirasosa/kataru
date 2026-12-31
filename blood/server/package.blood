@@ -1,0 +1,21 @@
+/// The server: the API the app talks to, and the public pages of the articles shared.
+Package {
+    name: "server"
+    entry: "server.main"
+    // Clock, Env, Fs, Net, Random, Stdio and Scheduler are used here; the rest is what `clients` and `openssl` ask for.
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agents", caps: [.Clock, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "clients", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "contract" }
+        Dep { name: "front", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "openssl", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "outside", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "page" }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "text" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+    ]
+}

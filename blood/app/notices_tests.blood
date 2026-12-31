@@ -1,0 +1,80 @@
+namespace app.tests
+
+priv fn push(status: str) -> app.Push {
+    app.Push { id: A, status: status.clone(), title: "量子計算の話", error: "投稿が見つかりません" }
+}
+
+priv fn presses(tap: str, id: str) -> Vec<app.Press> {
+    app.tapped(app.Opening { tap: tap.clone(), id: id.clone() })
+}
+
+test "a post that is made can be played by a tap, and read by the button" {
+    let .Some(notice) = app.notice_of(push("done")) else { assert false; return }
+    assert notice.words == "量子計算の話"
+    assert presses(notice.tap.name(), notice.id) == [.Show { tab: .Listen }, .Play { id: A }]
+    let .Some((tap, _)) = notice.button else { assert false; return }
+    assert presses(tap.name(), notice.id) == [.Read { id: A }]
+}
+
+test "a post that failed says why, and a tap only opens the app" {
+    let .Some(notice) = app.notice_of(push("failed")) else { assert false; return }
+    assert notice.words == "投稿が見つかりません"
+    assert notice.button == .None
+    assert presses(notice.tap.name(), notice.id).len() == 0
+}
+
+test "a push and a tap that name no post are passed over" {
+    assert app.notice_of(app.Push { id: "../x", ..push("done") }) == .None
+    assert app.notice_of(app.Push { id: "", ..push("done") }) == .None
+    assert presses("play", "../x").len() == 0
+    assert presses("remove", A).len() == 0
+}
+
+test "a notification goes once its post was heard, here or elsewhere" {
+    provide { std.sys.MemFs() } {
+        keep_list([post(A, true, ""), post(B, false, ""), post(C, false, "")])?
+        app.mark("/files", B, true)?
+        assert app.said("/files", [A, B, C, D]) == [A, B]
+    }
+}
+
+test "the server learns where to send" {
+    provide { std.sys.MemFs(), Server(200, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        assert app.register("abc")
+        assert lines() == ["POST /devices {\"token\":\"abc\"}"]
+    }
+    provide { std.sys.MemFs(), Server(0, "") } {
+        std.sys.Fs.make_dir_all("/files")?
+        assert !app.register("abc")
+    }
+}
+
+test "a tap is not followed again when the screen comes back" {
+    assert app.tapped(app.Opening { tap: "play", id: A, is_restored: true }).len() == 0
+    assert app.tapped(app.Opening { tap: "read", id: A, is_from_recents: true }).len() == 0
+}
+
+test "a post tapped before the list has it plays once the list was read for it" {
+    provide { std.sys.MemFs() } {
+        keep_list([post(A, false, ""), post(C, false, "").replace("done", "processing")])?
+        for id in [B, C] {
+            let wanted = app.Wanted { id: id.clone(), instead_of: .None }
+            assert app.pressed("/files", app.Screen {}, .Play { id: id.clone() }).1 == .RefreshAndPlay { wanted: wanted.clone() }
+            assert app.after_refresh("/files", wanted, .Kept) is .Say
+            assert app.after_refresh("/files", wanted, .FromServer) is .Say
+        }
+        keep_list([post(B, false, ""), post(A, false, "")])?
+        assert app.after_refresh("/files", app.Wanted { id: B, instead_of: .None }, .FromServer) == .Play { id: B, scope: .All }
+    }
+}
+
+test "a post tapped does not take over from one chosen while the list was read" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        keep_list([post(A, false, "")])?
+        let .RefreshAndPlay { wanted } = app.pressed("/files", app.Screen {}, .Play { id: B }).1 else { assert false; return }
+        let _ = app.play_post("/files", app.SILENT, A, .All)?
+        keep_list([post(B, false, ""), post(A, false, "")])?
+        assert app.after_refresh("/files", wanted, .FromServer) == .Nothing
+    }
+}

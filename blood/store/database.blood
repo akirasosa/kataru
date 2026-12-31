@@ -1,0 +1,169 @@
+/// The file itself, and how its rows are read and written.
+namespace store
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotFound
+    /// An agent is working on the item, so it cannot be removed.
+    Processing
+    /// The item has no article to share.
+    NotDone
+    /// A row holds what this version cannot read.
+    Unreadable
+    /// The item's folder could not be removed.
+    Disk
+    /// The system had no random digits to give.
+    NoDigits
+    Sqlite(bsqlite.Error)
+}
+
+/// Made only where they are missing: a change here does not reach the tables of a file that is there, such as the VM's.
+priv const TABLES: str = """
+CREATE TABLE IF NOT EXISTS items (
+  id TEXT NOT NULL PRIMARY KEY,
+  url TEXT NOT NULL,
+  status_id TEXT,
+  note TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  listened INTEGER NOT NULL DEFAULT 0,
+  picked TEXT,
+  source TEXT,
+  title TEXT,
+  duration_sec INTEGER,
+  error TEXT,
+  finished_at TEXT,
+  archived INTEGER,
+  share_id TEXT,
+  page_url TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS items_status ON items (status);
+CREATE INDEX IF NOT EXISTS items_picked ON items (picked);
+CREATE UNIQUE INDEX IF NOT EXISTS items_share_id ON items (share_id);
+CREATE TABLE IF NOT EXISTS settings (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS agent_models (
+  position INTEGER NOT NULL PRIMARY KEY,
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  effort TEXT,
+  listed_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS job_runs (
+  job TEXT NOT NULL PRIMARY KEY,
+  ran_on TEXT,
+  at TEXT NOT NULL,
+  error TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS devices (token TEXT NOT NULL PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS embeddings (
+  purpose TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  PRIMARY KEY (purpose, hash)
+) STRICT;
+CREATE TABLE IF NOT EXISTS recent_picks (url TEXT NOT NULL PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS candidates (
+  position INTEGER NOT NULL PRIMARY KEY,
+  url TEXT NOT NULL,
+  title TEXT NOT NULL,
+  author TEXT NOT NULL,
+  text TEXT NOT NULL
+) STRICT;
+"""
+
+/// How long a statement waits for another process, such as a pick run by hand beside the server.
+priv const WAIT_MS: u64 = 5_000
+priv const CACHE_KIB: u64 = 256
+
+/// Opens the file at `path`, and makes it with its tables when there is none.
+pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.exec("PRAGMA busy_timeout = $WAIT_MS")?
+    db.exec("PRAGMA journal_mode = WAL")?
+    // The default keeps megabytes of pages; the whole database is smaller than that.
+    db.exec("PRAGMA cache_size = -$CACHE_KIB")?
+    db.exec("BEGIN IMMEDIATE")?
+    db.exec(TABLES)?
+    db.exec("COMMIT")?
+    db
+}
+
+
+priv fn text_at(st: bsqlite.Statement, column: u32) -> Option<str> {
+    match (try st.column(column)) {
+        .Ok(.Text(b)) => .Some(std.text.from_utf8_lossy(b)),
+        _ => .None,
+    }
+}
+
+priv fn int_at(st: bsqlite.Statement, column: u32) -> Option<i64> {
+    match (try st.column(column)) {
+        .Ok(.Int(n)) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Runs one statement and hands over its rows one at a time, so that a long list is never held whole. `on_row` says
+/// whether it could read the row.
+pub fn each_row(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal], on_row: bsqlite.Statement -> bool)
+    needs { std.sys.Fs } fails { Error }
+{
+    let st = db.prepare(sql) catch { e => fail .Sqlite(e) }
+    let readable = true
+    let outcome: Result<(), bsqlite.Error> = try {
+        let slot: u32 = 1
+        for p in params {
+            st.bind(slot, p)?
+            slot += 1
+        }
+        while st.step(mut db)? is .Row {
+            if !on_row(st) { readable = false }
+        }
+    }
+    let left = unfinished(bsqlite.Statement.finish(move st, mut db), mut db)
+    if outcome is .Err(e) { fail .Sqlite(e) }
+    if left is .Some(e) { fail .Sqlite(e) }
+    if !readable { fail .Unreadable }
+}
+
+/// Why a statement did not end well. One that belongs elsewhere cannot come here, but the type asks.
+priv fn unfinished(move end: bsqlite.StatementEnd, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    match move end {
+        .Closed => .None,
+        .Failed(e) => .Some(e),
+        .WrongOwner(orphan) => match orphan.release_closed() {
+            .Some(again) => unfinished(again.cancel(mut db), mut db),
+            .None => .None,
+        },
+    }
+}
+
+priv fn text_param(s: Option<str>) -> bsqlite.OwnedVal {
+    match s { .Some(v) => .text(v), .None => .Null }
+}
+
+priv fn run_sql(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec_params(sql, params) catch { e => fail .Sqlite(e) }
+}
+
+priv fn begin(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("BEGIN IMMEDIATE") catch { e => fail .Sqlite(e) }
+}
+
+/// Keeps all of what was written since `begin`, or nothing when it failed. A COMMIT that failed may leave a database that
+/// refuses all further work, and has to be opened again.
+priv fn settle<T>(mut db: bsqlite.Database, move made: Result<T, Error>) -> T needs { std.sys.Fs } fails { Error } {
+    match move made {
+        .Ok(value) => {
+            let _ = db.exec("COMMIT") catch { e => fail .Sqlite(e) }
+            value
+        },
+        .Err(e) => {
+            // The failure that ended the work says more than one of the rollback.
+            match (try db.exec("ROLLBACK")) { .Ok(_) | .Err(_) => fail e }
+        },
+    }
+}

@@ -1,0 +1,28 @@
+/// The server as the app calls it.
+namespace app
+
+pub struct Answer {
+    pub status: i64
+    pub body: str
+}
+
+/// No answer came: no network, or no server behind it.
+@derive(Copy, Show)
+pub struct Offline {}
+
+pub service Api {
+    /// `path` is what follows /api, and `body` is JSON or "".
+    fn ask(method: str, path: str, body: str) -> Answer fails { Offline }
+    /// Saves what the server has at `path` in `file`, which is there only once it is whole. False if the server does not
+    /// give it.
+    fn download(path: str, file: str) -> bool fails { Offline }
+}
+
+/// Why the server refused, in its own words when it gave any.
+priv fn reason(answer: Answer) -> str {
+    try {
+        std.json.decode<contract.Failure>(answer.body)?.error
+    } catch {
+        std.json.Bad => "HTTP ${answer.status}"
+    }
+}

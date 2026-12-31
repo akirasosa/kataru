@@ -1,0 +1,374 @@
+/// An article's Markdown as a page. The agent wrote it after reading untrusted pages, so HTML in it comes out as
+/// text, only http(s) links stay links, and an image shows only its alt text.
+namespace page
+
+/// The page loads nothing: its style is in it, and it has no script.
+pub const ARTICLE_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+
+priv struct Page {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Text not yet written: a URL or a ** may lie across two pieces of it.
+    run: str = ""
+    /// For each link the text is in, whether it is kept as one.
+    links: Vec<bool> = []
+    images: u64 = 0
+    notes: Notes = Notes {}
+    /// The bytes written that are not in `out` for now.
+    spent: u64 = 0
+}
+
+/// How long a page may get. A few bytes of Markdown can ask for many: a row of a table is filled up to the width of its
+/// heading, and an address given once is written for each link that names it.
+priv const PAGE_BYTES: u64 = 4_000_000
+
+/// How much of an article is read: some ten times what the longest has. Short ones can ask for work that grows with the
+/// square of their length.
+priv const ARTICLE_BYTES: u64 = 200_000
+
+priv fn is_full(p: Page) -> bool { p.spent + p.out.len() > PAGE_BYTES }
+
+/// Where words are put in the page: a quotation mark would end the value of an attribute.
+@derive(Copy, Eq)
+priv enum Place { Text, Attribute }
+
+priv fn push_escaped(mut out: std.bytes.Bytes, text: str, place: Place) {
+    let from: u64 = 0
+    let bytes: [u8] = text
+    for at in 0..bytes.len() {
+        let name: str = match bytes[at] {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '"' if place == .Attribute => "&quot;",
+            _ => "",
+        }
+        if name.len() > 0 {
+            out.push_bytes(bytes[from..at])
+            out.push_str(name)
+            from = at + 1
+        }
+    }
+    out.push_bytes(bytes[from..])
+}
+
+/// What ends a bare URL: white space, square brackets, and the brackets and marks Japanese puts around one.
+priv fn ends_url(c: u32) -> bool {
+    text.is_blank_char(c) || c == 0x3c || c == 0x3e || c == 0x5b || c == 0x5d || c == 0xff08 || c == 0xff09
+        || c == 0x300c || c == 0x300d || c == 0x300e || c == 0x300f || c == 0x3010 || c == 0x3011 || c == 0x3001 || c == 0x3002
+}
+
+priv fn is_trailing_mark(b: u8) -> bool {
+    b == '.' || b == ',' || b == ':' || b == ';' || b == '!' || b == '?' || b == '\'' || b == '"' || b == '*' || b == '_' || b == '~' || b == '`'
+}
+
+/// Where the URL starting at `from` ends: at the first closing round bracket it did not open, less trailing marks.
+/// `head` is the length of its scheme.
+priv fn url_end(line: str, from: u64, head: u64) -> u64 {
+    let at = from + head
+    let open: u64 = 0
+    for c in line[at..].chars() {
+        if ends_url(c) { break }
+        if c == 0x28 { open += 1 }
+        if c == 0x29 {
+            if open == 0 { break }
+            open -= 1
+        }
+        at += text.char_len(c)
+    }
+    while at > from && is_trailing_mark(line.byte(at - 1)) { at -= 1 }
+    at
+}
+
+/// The length of the scheme that starts at `at`.
+priv fn scheme_at(text: str, at: u64) -> Option<u64> {
+    if std.text.matches_at(text, at, "https://") { .Some(8) } else if std.text.matches_at(text, at, "http://") { .Some(7) } else { .None }
+}
+
+priv fn put_links(mut p: Page, text: str) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while (try std.text.find_from(text, "http", at)) is .Ok(found) {
+        let .Some(head) = scheme_at(text, found) else { at = found + 4; continue }
+        let end = url_end(text, found, head)
+        if end <= found + head { at = found + 4; continue }
+        push_escaped(mut p.out, text[from..found], .Text)
+        p.out.push_str("<a href=\"")
+        push_escaped(mut p.out, text[found..end], .Attribute)
+        p.out.push_str("\">")
+        push_escaped(mut p.out, text[found..end], .Text)
+        p.out.push_str("</a>")
+        from = end
+        at = end
+    }
+    push_escaped(mut p.out, text[from..], .Text)
+}
+
+priv fn put_text(mut p: Page, text: str) {
+    if p.links.contains(true) { push_escaped(mut p.out, text, .Text) } else { put_links(mut p, text) }
+}
+
+/// Writes the text so far.
+priv fn flush(mut p: Page) {
+    let run = std.mem.take(mut p.run)
+    for piece in pieces_of(run) {
+        match piece {
+            .Words(words) => put_text(mut p, words),
+            .Reference(n) => put_reference(mut p, p.notes.references[n].0),
+        }
+    }
+}
+
+priv fn put_tag(mut p: Page, tag: str) {
+    flush(mut p)
+    p.out.push_str(tag)
+}
+
+priv fn is_web(dest: str) -> bool {
+    let lower = std.text.ascii_lower_str(dest)
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// A link's address as an attribute: what a URL may not hold is written in percents.
+priv fn put_address(mut p: Page, dest: str) {
+    let hex: str = "0123456789ABCDEF"
+    for b in std.bytes.of_str(as_written(dest, p.notes)) {
+        let plain = std.text.is_ascii_alnum(b) || (b > 32 && b < 127 && b != '"' && b != '<' && b != '>' && b != '\\' && b != '^' && b != '`' && b != '{' && b != '|' && b != '}' && b != '[' && b != ']')
+        if b == '&' {
+            p.out.push_str("&amp;")
+        } else if plain {
+            p.out.push_byte(b)
+        } else {
+            p.out.push_byte('%')
+            p.out.push_byte(hex.byte((b / 16).to_u64()))
+            p.out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+}
+
+priv fn put_inline(mut p: Page, e: md.Inline) {
+    let quiet = p.images > 0
+    // What was opened is still closed.
+    let full = is_full(p)
+    match e {
+        .Text(_) | .Html(_) | .Code(_) | .Autolink | .Break(_) if full => (),
+        // A picture's words are only words, without references.
+        .Text(text) if quiet => for piece in pieces_of(std.text.from_utf8_lossy(text)) { if piece is .Words(words) { p.run.push(words) } },
+        .Text(text) => p.run.push(std.text.from_utf8_lossy(text)),
+        .Html(text) => p.run.push(as_written(std.text.from_utf8_lossy(text), p.notes)),
+        .Code(text) => {
+            let code = as_written(std.text.from_utf8_lossy(text), p.notes)
+            if quiet { p.run.push(code); return }
+            put_tag(mut p, "<code>")
+            push_escaped(mut p.out, code, .Text)
+            p.out.push_str("</code>")
+        },
+        .Autolink { text, .. } => {
+            let address = as_written(std.text.from_utf8_lossy(text), p.notes)
+            if quiet || p.links.contains(true) || !is_web(address) { p.run.push(address); return }
+            put_tag(mut p, "<a href=\"")
+            put_address(mut p, address)
+            p.out.push_str("\">")
+            push_escaped(mut p.out, address, .Text)
+            p.out.push_str("</a>")
+        },
+        .Open(tag) => if !quiet { put_tag(mut p, match tag { .Em => "<em>", .Strong => "<strong>", .Del => "<del>" }) },
+        .Close(tag) => if !quiet { put_tag(mut p, match tag { .Em => "</em>", .Strong => "</strong>", .Del => "</del>" }) },
+        .Link { dest, title, .. } => {
+            flush(mut p)
+            let address = std.text.from_utf8_lossy(dest)
+            // A link holds no other link.
+            let kept = is_web(address) && !p.links.contains(true) && !quiet && !full
+            if kept {
+                p.out.push_str("<a href=\"")
+                put_address(mut p, address)
+                if title is .Some(t) {
+                    p.out.push_str("\" title=\"")
+                    push_escaped(mut p.out, as_written(std.text.from_utf8_lossy(t), p.notes), .Attribute)
+                }
+                p.out.push_str("\">")
+            }
+            p.links.push(kept)
+        },
+        .EndLink => {
+            flush(mut p)
+            if (p.links.pop() ?? false) { p.out.push_str("</a>") }
+        },
+        .Image => p.images += 1,
+        .EndImage => p.images -= 1,
+        // The agent breaks lines where it means them, and Japanese has no spaces for a joined line to fall on.
+        .Break(_) => if quiet { p.run.push(" ") } else { put_tag(mut p, "<br>\n") },
+    }
+}
+
+priv fn put_cell(mut p: Page, tag: str, cell: [u8], align: md.Align, mut inlines: md.Inlines) {
+    p.out.push_str(match align {
+        .None => "<$tag>",
+        .Left => "<$tag align=\"left\">",
+        .Right => "<$tag align=\"right\">",
+        .Center => "<$tag align=\"center\">",
+    })
+    inlines.parse_cell(marked(cell, mut p.notes)) { e => put_inline(mut p, e) }
+    put_tag(mut p, "</$tag>")
+}
+
+/// Splits a row at each | without a backslash before it, code or not, as GitHub does.
+priv fn split_row(line: [u8], mut cells: Vec<md.Span>) {
+    cells.clear()
+    let end = line.len()
+    while end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\n' || line[end - 1] == '\r') { end -= 1 }
+    let from: u64 = 0
+    while from < end && (line[from] == ' ' || line[from] == '\t') { from += 1 }
+    if from < end && line[from] == '|' { from += 1 }
+    let at = from
+    while at < end {
+        if line[at] == '\\' { at += 2; continue }
+        if line[at] == '|' {
+            cells.push(cell_span(line, from, at))
+            from = at + 1
+        }
+        at += 1
+    }
+    if from < end { cells.push(cell_span(line, from, end)) }
+}
+
+priv fn cell_span(line: [u8], start: u64, end: u64) -> md.Span {
+    let from = start
+    let to = end
+    while from < to && (line[from] == ' ' || line[from] == '\t') { from += 1 }
+    while to > from && (line[to - 1] == ' ' || line[to - 1] == '\t') { to -= 1 }
+    md.Span { start: from, end: to }
+}
+
+priv fn put_table(mut p: Page, text: [u8], body: u64, columns: [md.TableColumn], mut inlines: md.Inlines) {
+    p.out.push_str("<table><thead><tr>")
+    for c in columns { put_cell(mut p, "th", c.cell.slice(text), c.align, mut inlines) }
+    p.out.push_str("</tr></thead>")
+    let at = body
+    let cells: Vec<md.Span> = []
+    let any = false
+    while at < text.len() && !is_full(p) {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = text[start..end]
+        if !any { p.out.push_str("<tbody>") }
+        any = true
+        split_row(line, mut cells)
+        p.out.push_str("<tr>")
+        for i in 0..columns.len() {
+            let cell: [u8] = if i < cells.len() { cells[i].slice(line) } else { b"" }
+            put_cell(mut p, "td", cell, columns[i].align, mut inlines)
+        }
+        p.out.push_str("</tr>")
+    }
+    p.out.push_str(if any { "</tbody></table>" } else { "</table>" })
+}
+
+priv fn put_block(mut p: Page, batch: md.Batch, at: u64, mut inlines: md.Inlines) {
+    let source = batch.text
+    match batch.events[at] {
+        .Quote(count) => for _ in 0..count { p.out.push_str("<blockquote>") },
+        .EndQuote(count) => for _ in 0..count { p.out.push_str("</blockquote>") },
+        .Item { kind, position, task } => {
+            if position is .First {
+                match kind {
+                    .Bullet => p.out.push_str("<ul>"),
+                    .Ordered(start) => p.out.push_str(if start == 1 { "<ol>" } else { "<ol start=\"$start\">" }),
+                }
+            }
+            p.out.push_str("<li>")
+            p.run.push(match task { .None => "", .Unchecked => "[ ] ", .Checked => "[x] " })
+        },
+        .EndItem => put_tag(mut p, "</li>"),
+        .EndList { kind, count } => for _ in 0..count { put_tag(mut p, if kind is .Bullet { "</li></ul>" } else { "</li></ol>" }) },
+        .Heading { level, text: span } => {
+            // # and ## sit just under the page's h1 title; the rest one step below.
+            let tag: str = if level <= 2 { "h3" } else { "h4" }
+            put_tag(mut p, "<$tag>")
+            inlines.parse(marked(span.slice(source), mut p.notes)) { e => put_inline(mut p, e) }
+            put_tag(mut p, "</$tag>")
+        },
+        .Para { text: span, .. } => {
+            let tight = md.is_tight_para(batch.events, at)
+            let task = std.mem.take(mut p.run)
+            if !tight { p.out.push_str("<p>") }
+            p.run = move task
+            inlines.parse(marked(span.slice(source), mut p.notes)) { e => put_inline(mut p, e) }
+            put_tag(mut p, if tight { "" } else { "</p>" })
+        },
+        .Rule => put_tag(mut p, "<hr>"),
+        .Code { info, text: span } => {
+            put_tag(mut p, "<pre><code")
+            let language = text.words_of(std.text.from_utf8_lossy(info.slice(source)))
+            if language.get_view(0) is .Some(name) {
+                p.out.push_str(" class=\"language-")
+                push_escaped(mut p.out, name, .Attribute)
+                p.out.push_str("\"")
+            }
+            p.out.push_str(">")
+            let code = std.text.from_utf8_lossy(span.slice(source))
+            push_escaped(mut p.out, code, .Text)
+            if !code.is_empty() && !code.ends_with("\n") { p.out.push_str("\n") }
+            p.out.push_str("</code></pre>")
+        },
+        .Raw(span) => {
+            put_tag(mut p, "<p>")
+            let first = true
+            for line in std.text.trim_end(std.text.from_utf8_lossy(span.slice(source))).split("\n") {
+                if !first { put_tag(mut p, "<br>") }
+                first = false
+                p.run.push(line)
+            }
+            put_tag(mut p, "</p>")
+        },
+        .Table { text: span, layout } => {
+            flush(mut p)
+            put_table(mut p, span.slice(source), layout.body, batch.columns[layout.start..layout.end], mut inlines)
+        },
+    }
+    p.out.push_str("\n")
+}
+
+/// The article less its opening heading when that repeats the title, which the page shows already.
+priv fn without_title(markdown: str, title: str) -> str {
+    if title.is_empty() { return markdown.clone() }
+    let blank: u64 = 0
+    for c in markdown.chars() { if text.is_blank_char(c) { blank += text.char_len(c) } else { break } }
+    let rest = markdown[blank..]
+    let end = std.text.find(rest, "\n") ?? rest.len()
+    let first = rest[0..end]
+    let marks: u64 = if first.starts_with("##") { 2 } else if first.starts_with("#") { 1 } else { 0 }
+    let spaced = marks > 0 && first.len() > marks && text.is_blank_char(first_char(first[marks..]))
+    if spaced && first.contains(title) { rest[std.num.min(end + 1, rest.len())..].clone() } else { markdown.clone() }
+}
+
+priv fn put_markdown(mut p: Page, markdown: str) {
+    // Its own flavor, since GitHub's takes a bare address up to the next space, with the ** after it, and strikes out
+    // what stands between two ~, which Japanese writes for a range: 3~5日、10~20日.
+    md.parse_events(markdown, .Document) { batch, mut inlines =>
+        for at in 0..batch.events.len() { put_block(mut p, batch, at, mut inlines) }
+    }
+    flush(mut p)
+}
+
+/// The page of an article, for the app's reader and for a shared link. `language` is letters and hyphens alone.
+pub fn article_page(title: str, markdown: str, language: str) -> Vec<u8> {
+    let cut = markdown.len() > ARTICLE_BYTES
+    let end = if cut { std.text.floor_char_boundary(markdown, ARTICLE_BYTES) } else { markdown.len() }
+    let (text, notes) = take_notes(without_title(cleaned(markdown[..end].clone()), title))
+    let p = Page { notes }
+    let name = std.bytes.Bytes.new()
+    push_escaped(mut name, if title.is_empty() { "kataru" } else { title.clone() }, .Attribute)
+    p.out.push_str("<!DOCTYPE html>\n<html lang=\"$language\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")
+    p.out.push_bytes(name)
+    p.out.push_str("</title>\n<meta property=\"og:title\" content=\"")
+    p.out.push_bytes(name)
+    p.out.push_str("\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"$ARTICLE_POLICY\">\n<style>")
+    p.out.push_str(STYLE)
+    p.out.push_str("</style></head>\n<body><article><h1>")
+    p.out.push_bytes(name)
+    p.out.push_str("</h1>")
+    put_markdown(mut p, text)
+    put_notes(mut p)
+    if cut || is_full(p) { p.out.push_str("<p>長すぎるため、ここまでを表示しています。</p>") }
+    p.out.push_str("</article></body></html>\n")
+    p.out.into_vec()
+}

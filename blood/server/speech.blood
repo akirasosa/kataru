@@ -1,0 +1,189 @@
+/// Makes the audio of an article from the script the agent wrote.
+namespace server
+
+/// What a speaker takes.
+@derive(Copy)
+priv struct Limits {
+    /// The most of a script that one request may hold.
+    request_bytes: u64
+    /// How long a sentence may be, in characters: longer ones are divided.
+    sentence: u64
+    /// The same for a script that was refused with the first; none when shorter sentences would not help.
+    refused_sentence: Option<u64>
+}
+
+/// Google refuses sentences that are too long, and how long that is depends on what they say: of those in real scripts,
+/// the shortest refused had 103 characters and the longest taken 121. Divided sentences sound less natural, so the lower
+/// limit is only for a script refused with the first.
+priv const OF_GOOGLE: Limits = Limits { request_bytes: 5_000, sentence: 100, refused_sentence: .Some(80) }
+
+/// As many characters of an alphabet as of Japanese say about a third, so more of them make a sentence. Unlike the limits
+/// for Japanese these are no measured ones.
+priv const OF_GOOGLE_SPACED: Limits = Limits { request_bytes: 5_000, sentence: 250, refused_sentence: .Some(100) }
+
+/// OpenAI takes 4,096 characters, or 2,000 tokens with its newer models: this is 1,000 characters of Japanese.
+priv const OF_SERVER: Limits = Limits { request_bytes: 3_000, sentence: 1_000, refused_sentence: .None }
+
+/// How long the parts of one script may take in all. One that has begun is waited for.
+priv const SPEECH_NS: u64 = 600_000_000_000
+
+/// A place where a sentence may be divided, in characters: what is from `start` to `end` is left out.
+@derive(Copy)
+priv struct Gap { start: u64, end: u64 }
+
+/// What a sentence is divided at, the best first.
+@derive(Copy)
+priv enum Mark {
+    /// The end of a clause, or of a line.
+    Clause
+    /// Any comma, or the end of a line.
+    Pause
+    Space
+}
+
+priv fn is_comma(c: u32) -> bool { c == '、' || c == '，' }
+
+/// Whether what is before `at` ends a clause, so that a comma there is a long pause.
+priv fn ends_clause(chars: [u32], at: u64) -> bool {
+    if at == 0 { return false }
+    let before = text_of(chars[std.u64.saturating_sub(at, 2)..at])
+    for end in ["て", "し", "く", "ば", "ため", "ので", "から", "たら", "いが", "うが", "くが", "すが", "たが", "だが", "つが", "ぬが", "るが", "むが"] {
+        if before.ends_with(end) { return true }
+    }
+    false
+}
+
+/// The place that begins at `at`; none when there is no such mark.
+priv fn gap_at(chars: [u32], at: u64, mark: Mark) -> Option<Gap> {
+    if mark is .Space {
+        let end = at
+        while end < chars.len() && chars[end] == 32 { end += 1 }
+        return if end > at { .Some(Gap { start: at, end }) } else { .None }
+    }
+    if is_comma(chars[at]) { return if mark is .Pause || ends_clause(chars, at) { .Some(Gap { start: at, end: at + 1 }) } else { .None } }
+    // A comma in a number has no space after it.
+    if mark is .Pause && chars[at] == ',' && at + 1 < chars.len() && chars[at + 1] == 32 { return .Some(Gap { start: at, end: at + 2 }) }
+    let end = at
+    let has_break = false
+    while end < chars.len() && text.is_blank_char(chars[end]) {
+        if chars[end] == 10 { has_break = true }
+        end += 1
+    }
+    if has_break { .Some(Gap { start: at, end }) } else { .None }
+}
+
+/// Twice how far a place is from the middle.
+priv fn from_middle(chars: [u32], gap: Gap) -> u64 {
+    if 2 * gap.start > chars.len() { 2 * gap.start - chars.len() } else { chars.len() - 2 * gap.start }
+}
+
+/// The mark nearest the middle of the sentence, with at least a `share`th of it, and a character, on both sides.
+priv fn nearest_middle(chars: [u32], mark: Mark, share: u64) -> Option<Gap> {
+    let best: Option<Gap> = .None
+    let at: u64 = 0
+    while at < chars.len() {
+        let .Some(gap) = gap_at(chars, at, mark) else {
+            // A run of blanks that is no gap is none from its middle either. Looked at from each, a long one takes minutes.
+            let in_blanks = !(mark is .Space) && text.is_blank_char(chars[at])
+            at += 1
+            while in_blanks && at < chars.len() && text.is_blank_char(chars[at]) { at += 1 }
+            continue
+        }
+        at = gap.end
+        let is_apart = gap.start > 0 && gap.end < chars.len() && gap.start * share >= chars.len() && (chars.len() - gap.end) * share >= chars.len()
+        if is_apart && (best is .None || from_middle(chars, gap) < from_middle(chars, best ?? gap)) { best = .Some(gap) }
+    }
+    best
+}
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let number: u32 = c
+        out.push(number)
+    }
+    out
+}
+
+priv fn text_of(chars: [u32]) -> str {
+    let out = ""
+    for c in chars { std.text.push_char(mut out, std.text.Char(c)) }
+    out
+}
+
+/// Whether words stand apart, as in English, and not in one line, as in Japanese.
+priv fn is_spaced(chars: [u32]) -> bool {
+    // From here on are the marks and letters of Japanese and Chinese.
+    for c in chars { if c >= 0x3000 { return false } }
+    true
+}
+
+/// Adds the sentence, as sentences of no more characters than the limit. Each but the last gets the `stop`.
+priv fn push_shortened(mut into: Vec<str>, chars: [u32], limit: u64, stop: str) {
+    if chars.len() <= limit {
+        into.push(text_of(chars))
+        return
+    }
+    let half = chars.len() / 2
+    // Without a pause it sounds odd wherever it is divided, but the article has its audio.
+    let gap = nearest_middle(chars, .Clause, 4) ?? nearest_middle(chars, .Pause, chars.len()) ?? nearest_middle(chars, .Space, chars.len()) ?? Gap { start: half, end: half }
+    push_shortened(mut into, chars_of("${text_of(chars[0..gap.start])}$stop"), limit, stop)
+    push_shortened(mut into, chars[gap.end..], limit, stop)
+}
+
+/// The sentences of a script. A line break does not end one for the API.
+priv fn sentences_of(script: str, limit: u64) -> Vec<str> {
+    let chars = chars_of(text.trimmed(script))
+    let out: Vec<str> = []
+    let stop = if is_spaced(chars) { ". " } else { "。" }
+    let from: u64 = 0
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let is_end = c == '。' || c == '！' || c == '？'
+            || (c == 32 && i > 0 && (chars[i - 1] == '.' || chars[i - 1] == '!' || chars[i - 1] == '?'))
+        if is_end {
+            push_shortened(mut out, chars[from..i + 1], limit, stop)
+            from = i + 1
+        }
+    }
+    if from < chars.len() { push_shortened(mut out, chars[from..], limit, stop) }
+    out
+}
+
+/// The script in parts that the speaker takes.
+priv fn parts_of(script: str, sentence_chars: u64, request_bytes: u64) -> Vec<str> {
+    let parts: Vec<str> = [""]
+    for sentence in sentences_of(script, sentence_chars) {
+        let last = parts.len() - 1
+        if parts[last].len() + sentence.len() > request_bytes { parts.push(sentence.clone()) } else { parts[last].push(sentence) }
+    }
+    parts
+}
+
+priv fn spoken(parts: [str], speaker: clients.Speaker, until: u64) -> Vec<Vec<u8>> needs { clients.Web, std.sys.Clock } fails { clients.Error } {
+    let made: Vec<Vec<u8>> = []
+    for part in parts {
+        if std.sys.Clock.now() > until { fail clients.Error { asked: "speech", why: "took too long" } }
+        made.push(speaker.speak(part)?)
+    }
+    made
+}
+
+/// The script read aloud.
+pub fn make_speech(script: str, speaker: clients.Speaker) -> Audio needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
+    let until = std.sys.Clock.now() + SPEECH_NS
+    let limits = match speaker {
+        .Google(_) => if is_spaced(chars_of(script)) { OF_GOOGLE_SPACED } else { OF_GOOGLE },
+        .Server(_) => OF_SERVER,
+    }
+    let files = match (try spoken(parts_of(script, limits.sentence, limits.request_bytes), speaker, until)) {
+        .Ok(made) => made,
+        .Err(e) => {
+            let .Some(shorter) = limits.refused_sentence else { fail e.clone() }
+            if e.status != .Some(400) { fail e.clone() }
+            log(.Warn, "the script was refused; trying shorter sentences", [("cause", e.words())])
+            spoken(parts_of(script, shorter, limits.request_bytes), speaker, until)?
+        },
+    }
+    joined(files) ?? fail clients.Error { asked: "speech", why: "not Ogg Opus" }
+}

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Usage: scripts/build   (or: mise run build)
+# Builds what the VM gets, build/release.tar.gz: the server's binary, what the server reads, and deploy/vm. Only on
+# Linux on x64: the binary uses the C library and the OpenSSL 3 of the machine, which have to be no newer than the VM's.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ "$(uname -sm)" != "Linux x86_64" ]; then
+  echo "The VM is Linux on x64, and so has to be what builds for it." >&2
+  exit 1
+fi
+
+rm -rf build/release
+mkdir -p build/release/agent build/release/deploy
+# generic: Google Cloud does not say which processor an e2-micro gets.
+(cd blood && BLOOD_CPU=generic blood build server.main --release --opt z -o ../build/release/kataru)
+cp agent/AGENTS.md build/release/agent/
+cp -R deploy/vm build/release/deploy/
+# deploy/vm/admin does not start a release older than the one that runs.
+git log -1 --format=%ct >build/release/committed
+tar -C build/release -czf build/release.tar.gz .

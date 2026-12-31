@@ -1,0 +1,26 @@
+/// Tells the user's phones that an article is ready, or could not be made.
+namespace server
+
+/// Notifies every phone of an item that is done or failed, when the user sent it or asked for it; what the picker chose
+/// ends quietly. A phone that could not be told is only logged.
+pub fn tell_phones(app: App, making: Making, item: contract.Item) needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let is_asked_for = item.picked is .None || item.picked == .Some(.Asked)
+    if !making.on_vm || !is_asked_for { return }
+    let tokens = app.stored() { mut db => try store.device_tokens(mut db) } catch { f => {
+        log(.Warn, "could not read the phones to notify", [("cause", "$f")])
+        return
+    } }
+    let data: Map<str, str> = Map.new()
+    data.insert("id", item.id.clone())
+    data.insert("status", if item.status is .Done { "done" } else { "failed" })
+    data.insert("title", item.title.clone() ?? "")
+    data.insert("error", item.error.clone() ?? "")
+    for token in tokens {
+        let is_there = clients.notify(token, data) catch { e => {
+            log(.Warn, "could not notify a phone", [("id", item.id.clone()), ("cause", e.words())])
+            continue
+        } }
+        if is_there { continue }
+        app.stored() { mut db => try store.remove_device(mut db, token) } catch { f => log(.Warn, "could not forget a phone that is gone", [("cause", "$f")]) }
+    }
+}

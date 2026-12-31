@@ -1,0 +1,14 @@
+namespace clients
+
+test "a post is read, with or without what may be missing" {
+    let asked = Exchange { url: "https://api.fxtwitter.com/2/status/12", answer: "{\"code\":200,\"status\":{\"id\":\"12\",\"text\":\"本文\",\"likes\":3,\"author\":{\"name\":\"名\",\"screen_name\":\"n\"},\"quote\":{\"text\":\"引用\"},\"article\":{\"title\":\"題\"}}}" }
+    provide { Outside(asked.clone()) } {
+        assert post("12")? == Post { id: .Some("12"), text: .Some("本文"), author: Author { name: .Some("名"), screen_name: .Some("n") }, quote: .Some(Quoted { text: .Some("引用") }), article: .Some(LongArticle { title: .Some("題") }) }
+    }
+    asked.answer = "{\"status\":{\"text\":null,\"author\":{},\"quote\":null}}"
+    provide { Outside(asked.clone()) } {
+        assert post("12")? == Post { id: .None, text: .None, author: Author { name: .None, screen_name: .None }, quote: .None, article: .None }
+    }
+    asked.answer = "{\"code\":404}"
+    provide { Outside(asked) } { assert (try post("12")) is .Err(_) }
+}

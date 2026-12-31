@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Usage: scripts/check [package of blood/]...   (or: mise run check)
+# The gate every change passes, run the same way by people, coding agents and Cloud Build. Of what is made in Blood
+# (blood/): types and ownership, the linter, definitions nothing uses, and tests. Of the browser's extension
+# (apps/extension): format, the linter and tests.
+# With packages, it runs the tests of those alone and leaves out the extension: for a build that ships only them.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail=0
+step() { printf '== %s\n' "$1"; }
+
+step "blood check"
+# Nothing of Blood after it can pass when it does not.
+(cd blood && blood check) || exit 1
+
+step "blood lint"
+# It succeeds with advice left, so what it says is read.
+said=$(cd blood && blood lint --dead 2>&1) || fail=1
+printf '%s\n' "$said"
+[[ $said == *"ok: 0 lint findings"* && $said == *"dead: none"* ]] || fail=1
+
+step "blood test"
+(cd blood && blood test "$@") || fail=1
+
+[ $# -eq 0 ] || exit "$fail"
+
+# Bun reads the extension's bunfig.toml only from its own folder.
+cd apps/extension
+
+step "bun install"
+bun install --frozen-lockfile || exit 1
+
+step "bun fmt"
+bun fmt --check || fail=1
+
+step "bun lint"
+bun lint --max-warnings 0 || fail=1
+
+step "bun test"
+bun test || fail=1
+
+exit "$fail"

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Usage: . scripts/build-tools <tool>...
+# In a build's container (cloudbuild/): puts mise and these tools of .mise.toml on the PATH of the script that reads it.
+version=v2026.12.19
+curl -fsSL -o /usr/local/bin/mise "https://github.com/jdx/mise/releases/download/$version/mise-$version-linux-x64"
+echo "0ac81ba56d0b4fbe8830b1baf795ff40f98cde7ee930433d6b377f94dabad238  /usr/local/bin/mise" | sha256sum --check --quiet
+chmod +x /usr/local/bin/mise
+# Every build runs every test itself, whatever Blood remembers of an earlier run.
+export BLOOD_NO_VERDICT_CACHE=1
+# The tasks need only these; the others of .mise.toml are large.
+export MISE_AUTO_INSTALL=false MISE_TASK_RUN_AUTO_INSTALL=false
+mise trust --quiet .mise.toml
+mise install "$@"
+eval "$(mise env --shell bash)"

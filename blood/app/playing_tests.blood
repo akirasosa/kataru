@@ -1,0 +1,330 @@
+namespace app.tests
+
+/// A phone's player that stands at `at` ms, and may or may not take the sound.
+priv layer FakePlayer(at: u64, may: bool): app.Player needs { std.sys.Fs } {
+    fn load(item: contract.Item) {
+        add("load ${item.id}")
+    }
+    fn start(percent: u64) {
+        add("start $percent")
+    }
+    fn pause() {
+        add("pause")
+    }
+    fn seek(ms: u64) {
+        add("seek $ms")
+    }
+    fn position() -> u64 {
+        at
+    }
+    fn claim() -> bool {
+        add("claim")
+        may
+    }
+    fn release() {
+        add("release")
+    }
+    fn show(item: contract.Item, playing: app.Playing, percent: u64) {
+        add("show ${item.id} ${playing.wish} $percent")
+    }
+    fn report_heard(id: str) {
+        add("heard $id")
+    }
+    fn finish() {
+        add("finish")
+    }
+}
+
+priv const PLAYS: app.Playing = app.Playing { loaded: .Ready, wish: .Play, from_ms: 0 }
+priv const RESTS: app.Playing = app.Playing { loaded: .Ready, wish: .Rest, from_ms: 0 }
+priv const LOADS: app.Playing = app.Playing { loaded: .Loading, wish: .Play, from_ms: 0 }
+
+/// Posts A and B of 100 seconds each, neither heard, with A at the head of the queue.
+priv fn two_posts() needs { std.sys.Fs } fails { std.sys.IoError } {
+    keep_list([post(A, false, ",\"duration_sec\":100"), post(B, false, ",\"duration_sec\":100")])?
+    app.keep_queue("/files", app.Queue { ids: [A, B], at: 0 })?
+}
+
+/// What one thing that happens leads to, and what was asked of the phone's player for it.
+priv fn after(was: app.Playing, what: app.Happening) -> (app.Playing, Vec<str>) needs { app.Player, std.sys.Fs } fails { std.sys.IoError } {
+    let playing = app.happen("/files", was, what)?
+    (playing, lines())
+}
+
+test "a post is loaded, and starts once it is" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        keep_list([post(A, false, ""), post(B, false, "")])?
+        let loading = app.play_post("/files", app.SILENT, A, .All)?
+        assert loading == LOADS
+        assert app.happen("/files", loading, .Loaded)? == PLAYS
+        assert lines() == ["load $A", "show $A Wish.Play 100", "claim", "start 100", "show $A Wish.Play 100"]
+        assert app.queue("/files").ids == [A, B]
+    }
+}
+
+test "the post that plays rests at a second press, and another one takes its place" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        two_posts()?
+        assert app.play_post("/files", PLAYS, A, .All)? == RESTS
+        assert app.play_post("/files", RESTS, B, .All)? == LOADS
+        assert lines() == ["pause", "release", "show $A Wish.Rest 100", "load $B", "show $B Wish.Play 100", "claim"]
+    }
+}
+
+test "a post that is not in the list or not finished changes nothing" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        keep_list([post(A, false, "").replace("done", "queued")])?
+        assert app.play_post("/files", app.SILENT, A, .All)? == app.SILENT
+        assert app.play_post("/files", app.SILENT, B, .All)? == app.SILENT
+        assert lines().len() == 0
+    }
+}
+
+test "a post heard to its end is marked, and the next one follows" {
+    provide { std.sys.MemFs(), FakePlayer(99_000, true) } {
+        two_posts()?
+        assert after(PLAYS, .Ended)? == (LOADS, ["heard $A", "load $B", "show $B Wish.Play 100"])
+        assert heard() == [true, false]
+        assert app.queue("/files").current() == .Some(B)
+    }
+}
+
+test "a post started from its article ends alone, though others are not heard" {
+    provide { std.sys.MemFs(), FakePlayer(99_000, true) } {
+        two_posts()?
+        let _ = app.play_post("/files", app.SILENT, B, .Alone)?
+        let asked = lines().len()
+        assert app.now("/files", PLAYS) is .Some(now) && !now.has_next
+        let (playing, all) = after(PLAYS, .Ended)?
+        assert playing == app.SILENT
+        assert all[asked..].to_vec() == ["heard $B", "release", "finish"]
+        assert heard() == [false, true]
+    }
+}
+
+test "a paused post goes on alone from its article, and with the others from the list" {
+    provide { std.sys.MemFs(), FakePlayer(4_000, true) } {
+        two_posts()?
+        // Pausing it from its article leaves what follows.
+        assert app.play_post("/files", PLAYS, A, .Alone)? == RESTS
+        assert app.queue("/files").ids == [A, B]
+        assert app.play_post("/files", RESTS, A, .Alone)? == PLAYS
+        assert app.queue("/files") == app.Queue { ids: [A], at: 0, is_alone: true }
+        assert app.play_post("/files", RESTS, A, .All)? == PLAYS
+        assert app.queue("/files") == app.Queue { ids: [A, B], at: 0 }
+        assert !lines().contains("load $A")
+    }
+}
+
+test "after the last post everything is put away" {
+    provide { std.sys.MemFs(), FakePlayer(99_000, true) } {
+        two_posts()?
+        app.mark("/files", B, true)?
+        assert after(PLAYS, .Ended)? == (app.SILENT, ["heard $A", "release", "finish"])
+        assert heard() == [true, true]
+    }
+}
+
+test "sound that ends far too early broke off: the post is not heard, and goes on from there" {
+    provide { std.sys.MemFs(), FakePlayer(40_000, true) } {
+        two_posts()?
+        let broken = app.happen("/files", PLAYS, .Ended)?
+        assert broken == app.Playing { loaded: .Not, wish: .Rest, from_ms: 40_000 }
+        assert heard() == [false, false]
+        let again = app.happen("/files", broken, .Play)?
+        assert app.happen("/files", again, .Loaded)? == PLAYS
+        assert lines() == [
+            "release"
+            "show $A Wish.Rest 100"
+            "load $A"
+            "show $A Wish.Play 100"
+            "claim"
+            "seek 40000"
+            "start 100"
+            "show $A Wish.Play 100"
+        ]
+    }
+}
+
+test "back and forward go 15 seconds, and not before the start" {
+    provide { std.sys.MemFs() } {
+        two_posts()?
+        provide { FakePlayer(40_000, true) } {
+            let _ = app.happen("/files", PLAYS, .Back)?
+            let _ = app.happen("/files", PLAYS, .Forward)?
+        }
+        provide { FakePlayer(4_000, true) } {
+            let _ = app.happen("/files", RESTS, .Back)?
+            // Not loaded yet: it starts from there.
+            assert app.happen("/files", LOADS, .Forward)? == app.Playing { loaded: .Loading, wish: .Play, from_ms: 15_000 }
+        }
+        let seeks = [line.clone() for line in lines() if line.starts_with("seek")]
+        assert seeks == ["seek 25000", "seek 55000", "seek 0"]
+    }
+}
+
+test "the next post is not taken for heard, and a paused player stays paused" {
+    provide { std.sys.MemFs(), FakePlayer(4_000, true) } {
+        two_posts()?
+        let resting = app.happen("/files", RESTS, .Next)?
+        assert resting == app.Playing { loaded: .Loading, wish: .Rest, from_ms: 0 }
+        assert app.happen("/files", resting, .Loaded)? == RESTS
+        assert lines() == ["load $B", "show $B Wish.Rest 100", "show $B Wish.Rest 100"]
+        assert heard() == [false, false]
+    }
+}
+
+test "the speed goes round, is kept, and does not start a paused player" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        two_posts()?
+        assert app.happen("/files", RESTS, .Speed)? == RESTS
+        assert app.happen("/files", PLAYS, .Speed)? == PLAYS
+        assert lines() == ["show $A Wish.Rest 125", "start 150", "show $A Wish.Play 150"]
+        for _ in 0..3 {
+            let _ = app.happen("/files", RESTS, .Speed)?
+        }
+        assert app.speed("/files") == 100
+    }
+}
+
+test "another app's short sound is waited out, and one that stays is given way to" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        two_posts()?
+        let waits = app.happen("/files", PLAYS, .Borrowed)?
+        assert waits.wish == .Wait
+        assert app.happen("/files", waits, .Returned)? == PLAYS
+        assert app.happen("/files", PLAYS, .Taken)? == RESTS
+        // Paused by hand meanwhile: it stays so.
+        assert app.happen("/files", app.happen("/files", waits, .Pause)?, .Returned)? == RESTS
+        assert app.happen("/files", RESTS, .Borrowed)? == RESTS
+    }
+}
+
+test "the player rests when the headset goes, or when another app keeps the sound" {
+    provide { std.sys.MemFs() } {
+        two_posts()?
+        provide { FakePlayer(0, true) } {
+            assert app.happen("/files", PLAYS, .Unplugged)? == RESTS
+        }
+        provide { FakePlayer(0, false) } {
+            assert app.happen("/files", RESTS, .Play)? == RESTS
+        }
+        assert lines() == ["pause", "release", "show $A Wish.Rest 100", "show $A Wish.Play 100", "claim", "release", "show $A Wish.Rest 100"]
+    }
+}
+
+test "a press when nothing was ever played puts the player away" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        std.sys.Fs.make_dir_all("/files")?
+        assert after(app.SILENT, .Toggle)? == (app.SILENT, ["release", "finish"])
+    }
+}
+
+test "news of a post that was replaced meanwhile changes nothing" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        two_posts()?
+        assert after(PLAYS, .Loaded)?.0 == PLAYS
+        assert lines().len() == 0
+    }
+}
+
+test "play during another app's sound asks for the sound, and lets the phone sleep if it is refused" {
+    provide { std.sys.MemFs(), FakePlayer(0, false) } {
+        two_posts()?
+        let waits = app.Playing { loaded: .Ready, wish: .Wait, from_ms: 0 }
+        assert after(waits, .Toggle)? == (RESTS, ["show $A Wish.Play 100", "claim", "release", "show $A Wish.Rest 100"])
+    }
+}
+
+test "a player told to rest or wait while it loads does not start once loaded" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        two_posts()?
+        assert app.happen("/files", app.happen("/files", LOADS, .Pause)?, .Loaded)? == RESTS
+        let waits = app.happen("/files", app.happen("/files", LOADS, .Borrowed)?, .Loaded)?
+        assert waits.wish == .Wait
+        assert !lines().contains("start 100")
+        assert app.happen("/files", waits, .Returned)? == PLAYS
+        assert lines().contains("start 100")
+    }
+}
+
+test "a post that breaks while it plays or loads keeps its place, and its buttons work" {
+    provide { std.sys.MemFs(), FakePlayer(40_000, true) } {
+        two_posts()?
+        assert app.happen("/files", PLAYS, .Broke)?.from_ms == 40_000
+        let broken = app.happen("/files", LOADS, .Broke)?
+        assert broken == app.Playing { loaded: .Not, wish: .Rest, from_ms: 0 }
+        assert broken != app.SILENT
+        assert app.happen("/files", broken, .Back)? == broken
+        assert app.happen("/files", broken, .Play)? == LOADS
+    }
+}
+
+test "previous goes to the post before when this one has only begun, and to its start otherwise" {
+    provide { std.sys.MemFs() } {
+        two_posts()?
+        app.keep_queue("/files", app.Queue { ids: [A, B], at: 1 })?
+        provide { FakePlayer(3_001, true) } {
+            assert app.happen("/files", PLAYS, .Previous)? == PLAYS
+            assert lines()[0] == "seek 0"
+        }
+        provide { FakePlayer(3_000, true) } {
+            assert app.happen("/files", PLAYS, .Previous)? == LOADS
+            assert app.queue("/files").current() == .Some(A)
+            assert app.happen("/files", PLAYS, .Previous)? == PLAYS
+            assert app.queue("/files").current() == .Some(A)
+        }
+    }
+}
+
+test "a seek goes there, and next does nothing at the last post" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        two_posts()?
+        app.mark("/files", B, true)?
+        assert after(PLAYS, .Seek { ms: 7_000 })? == (PLAYS, ["seek 7000", "show $A Wish.Play 100"])
+        assert app.happen("/files", PLAYS, .Next)? == PLAYS
+        assert lines().len() == 2
+    }
+}
+
+test "a post gone from the list is followed by the next" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        keep_list([post(B, false, "")])?
+        app.keep_queue("/files", app.Queue { ids: [A], at: 0 })?
+        assert app.happen("/files", PLAYS, .Ended)? == LOADS
+        assert app.queue("/files").current() == .Some(B)
+    }
+}
+
+test "the player outlives the app's screen only while it plays" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        two_posts()?
+        assert app.happen("/files", PLAYS, .Left)? == PLAYS
+        assert after(RESTS, .Left)? == (app.SILENT, ["release", "finish"])
+        // A button of the notification that went away with it.
+        assert after(app.SILENT, .Back)? == (app.SILENT, ["release", "finish"])
+    }
+}
+
+test "a player whose place cannot be written down falls silent, and goes on from there" {
+    provide { std.sys.MemFs(), FakePlayer(40_000, true) } {
+        two_posts()?
+        assert app.gave_up("/files", PLAYS) == app.Playing { loaded: .Not, wish: .Rest, from_ms: 40_000 }
+        assert lines() == ["pause", "release", "show $A Wish.Rest 100"]
+    }
+}
+
+test "previous puts the player away when the post before is gone" {
+    provide { std.sys.MemFs(), FakePlayer(0, true) } {
+        keep_list([post(B, false, "")])?
+        app.keep_queue("/files", app.Queue { ids: [A, B], at: 1 })?
+        assert after(PLAYS, .Previous)? == (app.SILENT, ["release", "finish"])
+    }
+}
+
+test "a press reaches the player as it was made" {
+    for what in [app.Happening.Toggle, .Next, .Back, .Speed, .Seek { ms: 7_000 }] {
+        assert app.happening_of(app.order_of(what)) == .Some(what)
+    }
+    assert app.happening_of("play-post") == .None && app.happening_of("") == .None
+}

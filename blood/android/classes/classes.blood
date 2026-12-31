@@ -1,0 +1,270 @@
+/// The app's Java classes: the names by which Android starts it. Each method here is answered by the function
+/// `Java_kataru_<class>_<method>0` of `android`: see `dex` for the 0.
+namespace android.classes
+
+priv const VIEW: str = "Landroid/view/View;"
+priv const SEEK_BAR: str = "Landroid/widget/SeekBar;"
+priv const BUNDLE: str = "Landroid/os/Bundle;"
+priv const INTENT: str = "Landroid/content/Intent;"
+priv const PLAYER: str = "Landroid/media/MediaPlayer;"
+priv const JOB: str = "Landroid/app/job/JobParameters;"
+priv const OBJECT: str = "Ljava/lang/Object;"
+
+priv fn classes() -> Vec<dex.Class> {
+    [
+        // The build names Blood's own functions `Java_kataru_blood_last_trap_code` and `_msg`, so that these are they.
+        dex.Class {
+            name: "Lkataru/blood/last/trap;"
+            above: OBJECT.clone()
+            interfaces: []
+            fields: []
+            methods: [static_method("code", "I", []), static_method("msg", "J", [])]
+        }
+        dex.Class {
+            name: "Lkataru/Failure;"
+            above: OBJECT.clone()
+            interfaces: []
+            fields: []
+            methods: [static_method("failed", "V", ["J"])]
+        }
+        // The app itself, which Android makes before anything else of it that is made here.
+        dex.Class {
+            name: "Lkataru/App;"
+            above: "Landroid/app/Application;"
+            interfaces: []
+            fields: []
+            methods: [method("onCreate", "V", [])]
+        }
+        // What hears of an error that ends the app. `next` is Android's own, which ends it.
+        dex.Class {
+            name: "Lkataru/Crash;"
+            above: OBJECT.clone()
+            interfaces: ["Ljava/lang/Thread$$UncaughtExceptionHandler;"]
+            fields: [field("app", OBJECT), field("next", OBJECT)]
+            methods: [method("uncaughtException", "V", ["Ljava/lang/Thread;", "Ljava/lang/Throwable;"])]
+        }
+        // A screen. `front` is the one that is seen.
+        dex.Class {
+            name: "Lkataru/Page;"
+            above: "Landroid/app/Activity;"
+            interfaces: []
+            fields: [
+                static_field("front", OBJECT)
+                field("state", "Ljava/lang/String;")
+                field("root", OBJECT)
+                field("header", OBJECT)
+                field("search", OBJECT)
+                field("field", OBJECT)
+                field("clear", OBJECT)
+                field("note", OBJECT)
+                field("area", OBJECT)
+                field("list", OBJECT)
+                field("disc", OBJECT)
+                field("arrow", OBJECT)
+                field("spinner", OBJECT)
+                field("pull", "Ljava/lang/String;")
+                field("rows", OBJECT)
+                field("html", "Ljava/lang/String;")
+                field("web", OBJECT)
+                field("footer", OBJECT)
+                field("tick", OBJECT)
+                field("fresh", OBJECT)
+            ]
+            methods: [
+                method("onCreate", "V", [BUNDLE.clone()])
+                method("onNewIntent", "V", [INTENT.clone()])
+                method("onStart", "V", [])
+                method("onStop", "V", [])
+                method("onDestroy", "V", [])
+                method("onSaveInstanceState", "V", [BUNDLE.clone()])
+                method("onRetainNonConfigurationInstance", OBJECT, [])
+            ]
+        }
+        dex.Class { name: "Lkataru/Main;", above: "Lkataru/Page;", interfaces: [], fields: [], methods: [] }
+        dex.Class { name: "Lkataru/Read;", above: "Lkataru/Page;", interfaces: [], fields: [], methods: [] }
+        // The rows of a screen's list.
+        dex.Class {
+            name: "Lkataru/Rows;"
+            above: "Landroid/widget/BaseAdapter;"
+            interfaces: []
+            fields: [field("page", OBJECT), field("rows", OBJECT)]
+            methods: [
+                method("getCount", "I", [])
+                method("getItem", OBJECT, ["I"])
+                method("getItemId", "J", ["I"])
+                method("getView", VIEW, ["I", VIEW.clone(), "Landroid/view/ViewGroup;"])
+            ]
+        }
+        // A press on a view, and what it means.
+        dex.Class {
+            name: "Lkataru/Press;"
+            above: OBJECT.clone()
+            interfaces: ["Landroid/view/View$$OnClickListener;"]
+            fields: [field("page", OBJECT), field("press", "Ljava/lang/String;")]
+            methods: [method("onClick", "V", [VIEW.clone()])]
+        }
+        // Text that the user types: `entry` is the `app.Entry` of its field, or null for the search.
+        dex.Class {
+            name: "Lkataru/Typed;"
+            above: OBJECT.clone()
+            interfaces: ["Landroid/text/TextWatcher;"]
+            fields: [field("page", OBJECT), field("entry", "Ljava/lang/String;")]
+            methods: [
+                method("beforeTextChanged", "V", ["Ljava/lang/CharSequence;", "I", "I", "I"])
+                method("onTextChanged", "V", ["Ljava/lang/CharSequence;", "I", "I", "I"])
+                method("afterTextChanged", "V", ["Landroid/text/Editable;"])
+            ]
+        }
+        // A card that a finger can push away: `away` is the press that this is, and `drag` how far it is.
+        dex.Class {
+            name: "Lkataru/Drag;"
+            above: OBJECT.clone()
+            interfaces: ["Landroid/view/View$$OnTouchListener;"]
+            fields: [field("page", OBJECT), field("card", OBJECT), field("away", "Ljava/lang/String;"), field("drag", "Ljava/lang/String;")]
+            methods: [method("onTouch", "Z", [VIEW.clone(), "Landroid/view/MotionEvent;"])]
+        }
+        // A list that a finger can pull down at its top.
+        dex.Class {
+            name: "Lkataru/Pull;"
+            above: OBJECT.clone()
+            interfaces: ["Landroid/view/View$$OnTouchListener;"]
+            fields: [field("page", OBJECT)]
+            methods: [method("onTouch", "Z", [VIEW.clone(), "Landroid/view/MotionEvent;"])]
+        }
+        // The thumb that shows and moves the player's place.
+        dex.Class {
+            name: "Lkataru/Slide;"
+            above: OBJECT.clone()
+            interfaces: ["Landroid/widget/SeekBar$$OnSeekBarChangeListener;"]
+            fields: [field("page", OBJECT)]
+            methods: [
+                method("onProgressChanged", "V", [SEEK_BAR.clone(), "I", "Z"])
+                method("onStartTrackingTouch", "V", [SEEK_BAR.clone()])
+                method("onStopTrackingTouch", "V", [SEEK_BAR.clone()])
+            ]
+        }
+        // The links of an article.
+        dex.Class {
+            name: "Lkataru/Links;"
+            above: "Landroid/webkit/WebViewClient;"
+            interfaces: []
+            fields: [field("page", OBJECT)]
+            methods: [
+                method("shouldOverrideUrlLoading", "Z", ["Landroid/webkit/WebView;", "Landroid/webkit/WebResourceRequest;"])
+                method("onRenderProcessGone", "Z", ["Landroid/webkit/WebView;", "Landroid/webkit/RenderProcessGoneDetail;"])
+            ]
+        }
+        dex.Class {
+            name: "Lkataru/Share;"
+            above: "Landroid/app/Activity;"
+            interfaces: []
+            fields: []
+            methods: [method("onCreate", "V", [BUNDLE.clone()])]
+        }
+        dex.Class {
+            name: "Lkataru/Jobs;"
+            above: "Landroid/app/job/JobService;"
+            interfaces: []
+            fields: []
+            methods: [method("onStartJob", "Z", [JOB.clone()]), method("onStopJob", "Z", [JOB.clone()])]
+        }
+        // What Google's library tells of its pushes.
+        dex.Class {
+            name: "Lkataru/Push;"
+            above: "Lcom/google/firebase/messaging/FirebaseMessagingService;"
+            interfaces: []
+            fields: []
+            methods: [
+                method("onNewToken", "V", ["Ljava/lang/String;"])
+                method("onMessageReceived", "V", ["Lcom/google/firebase/messaging/RemoteMessage;"])
+            ]
+        }
+        // The player, which also hears from the parts of Android that it uses.
+        dex.Class {
+            name: "Lkataru/Play;"
+            above: "Landroid/app/Service;"
+            interfaces: [
+                "Landroid/media/MediaPlayer$$OnPreparedListener;"
+                "Landroid/media/MediaPlayer$$OnCompletionListener;"
+                "Landroid/media/MediaPlayer$$OnErrorListener;"
+                "Landroid/media/AudioManager$$OnAudioFocusChangeListener;"
+            ]
+            fields: [
+                static_field("now", OBJECT)
+                field("player", OBJECT)
+                field("session", OBJECT)
+                field("focus", OBJECT)
+                field("lock", OBJECT)
+                field("unplugged", OBJECT)
+                field("state", "Ljava/lang/String;")
+            ]
+            methods: [
+                method("onCreate", "V", [])
+                method("onDestroy", "V", [])
+                method("onBind", "Landroid/os/IBinder;", [INTENT.clone()])
+                method("onStartCommand", "I", [INTENT.clone(), "I", "I"])
+                method("onTaskRemoved", "V", [INTENT.clone()])
+                method("onPrepared", "V", [PLAYER.clone()])
+                method("onCompletion", "V", [PLAYER.clone()])
+                method("onError", "Z", [PLAYER.clone(), "I", "I"])
+                method("onAudioFocusChange", "V", ["I"])
+            ]
+        }
+        // The buttons of the lock screen and of headsets.
+        dex.Class {
+            name: "Lkataru/Keys;"
+            above: "Landroid/media/session/MediaSession$$Callback;"
+            interfaces: []
+            fields: [field("play", OBJECT)]
+            methods: [
+                method("onPlay", "V", [])
+                method("onPause", "V", [])
+                method("onStop", "V", [])
+                method("onSkipToNext", "V", [])
+                method("onSkipToPrevious", "V", [])
+                method("onRewind", "V", [])
+                method("onFastForward", "V", [])
+                method("onSeekTo", "V", ["J"])
+                method("onCustomAction", "V", ["Ljava/lang/String;", BUNDLE.clone()])
+            ]
+        }
+        dex.Class {
+            name: "Lkataru/Unplugged;"
+            above: "Landroid/content/BroadcastReceiver;"
+            interfaces: []
+            fields: [field("play", OBJECT)]
+            methods: [method("onReceive", "V", ["Landroid/content/Context;", INTENT.clone()])]
+        }
+        // What to do on another thread: `kind` says what, with `a` and `b`.
+        dex.Class {
+            name: "Lkataru/Task;"
+            above: OBJECT.clone()
+            interfaces: ["Ljava/lang/Runnable;"]
+            fields: [field("kind", "Ljava/lang/String;"), field("a", OBJECT), field("b", OBJECT)]
+            methods: [method("run", "V", [])]
+        }
+    ]
+}
+
+priv fn method(name: str, gives: str, takes: Vec<str>) -> dex.Method {
+    dex.Method { name: name.clone(), gives: gives.clone(), takes: takes.clone(), is_static: false }
+}
+
+priv fn static_method(name: str, gives: str, takes: Vec<str>) -> dex.Method {
+    dex.Method { name: name.clone(), gives: gives.clone(), takes: takes.clone(), is_static: true }
+}
+
+priv fn field(name: str, kind: str) -> dex.Field {
+    dex.Field { name: name.clone(), kind: kind.clone(), is_static: false }
+}
+
+priv fn static_field(name: str, kind: str) -> dex.Field {
+    dex.Field { name: name.clone(), kind: kind.clone(), is_static: true }
+}
+
+/// Writes them to the file it is given: a step of `scripts/build-blood-app`, run on the machine that builds.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Fs.write(std.os.args()[0], dex.write(classes(), "app", dex.Guard { trap: "Lkataru/blood/last/trap;", report: "Lkataru/Failure;" }).into_vec())?
+    }
+}

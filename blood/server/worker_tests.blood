@@ -1,0 +1,75 @@
+namespace server
+
+/// Whether each item is done or why it failed, the oldest first.
+priv fn how_all_went(app: App) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let went: Vec<str> = []
+    app.stored() { mut db => try store.each_item(mut db) { item => went.push("${item.status_id.clone() ?? ""} ${item.status} ${item.error.clone() ?? ""}") } }?
+    went.sort()
+    went
+}
+
+/// An agent that stops the server while it runs its `last`th time.
+priv layer LastRun(app: App, last: u64): agents.Commands needs { agents.Commands } {
+    let count: Atomic<u64> = Atomic.new<u64>(0)
+    fn run(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> agents.Ended fails { agents.Error } {
+        if count.fetch_add(1, .AcqRel) + 1 == last { app.stopping.cancel() }
+        agents.Commands.run(command, folder, limit_s, stop)?
+    }
+    ..
+}
+
+test "what is sent is made one by one, on after a failure, and the search is told of what is done" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, GoogleCloud([]), Acting([Act { files: [("result.json", "{\"error\":\"投稿が消えていました\"}")] }, writes("題")]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let making = test_making()?
+        app.stored() { mut db => try store.add_device(mut db, "phone") }?
+        let old = finished(app, "# 前の記事", "audio.ogg")?
+        std.sys.Clock.sleep(std.time.seconds((KEPT_DAYS + 1) * DAY_S))
+        for id in ["1", "2"] {
+            let _ = queued(app, id)?
+            std.sys.Clock.sleep(std.time.seconds(1))
+        }
+        std.sys.Fs.make_dir_all("${making.runs}/old")?
+        std.sys.Clock.sleep(std.time.seconds((RUN_KEPT_DAYS + 1) * 86_400))
+        provide { LastRun(app, 2) } { make_articles(app, making) }
+        assert how_all_went(app)? == ["1 Status.Failed 投稿が消えていました", "2 Status.Done "]
+        assert app.finished.recv_timeout(0) is .Ok(_)
+        // Each is told of as it ends. The old one was copied before it went.
+        let told = Asked.seen()
+        assert told.contains("items%2F$old%2Farticle.md")
+        assert told.contains("\"status\":\"failed\"") && told.contains("\"title\":\"題\"")
+        assert !std.sys.Fs.exists("${making.runs}/old")?
+    }
+}
+
+test "an item whose agent is called off is put back in line, not failed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([Act { files: [], ended: .CalledOff }]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let making = test_making()?
+        let _ = queued(app, "1")?
+        provide { LastRun(app, 1) } { make_articles(app, making) }
+        assert how_all_went(app)? == ["1 Status.Processing "]
+        take_up(app, making)?
+        assert how_all_went(app)? == ["1 Status.Queued "]
+    }
+}
+
+test "an idle worker is woken by what is sent, tried again or asked for, and ends with the server" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let (_, sent) = ask_api(app, post("/api/items", "{\"text\":\"https://x.com/a/status/1\"}"))
+        assert app.queued.recv_timeout(0) is .Ok(_)
+        let id = std.json.decode<contract.Item>(sent)?.id.clone()
+        let _ = ask_api(app, post("/api/items/$id/retry", ""))
+        assert app.queued.recv_timeout(0) is .Ok(_)
+        let _ = app.stored() { mut db => try store.fail_item(mut db, id, "") }?
+        app.stored() { mut db => try store.record_picks(mut db, [], [store.Candidate { url: "https://a.example/1", title: "One", author: "a", text: "" }]) }?
+        assert ask_api(app, post("/api/candidates", "{\"url\":\"https://a.example/1\"}")).0 == 201
+        assert app.queued.recv_timeout(0) is .Ok(_)
+        app.queued.close()
+        provide { Speaking([]), Acting([]) } { make_articles(app, test_making()?) }
+    }
+}

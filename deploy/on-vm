@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Usage: deploy/on-vm [--project <id>] [--zone <zone>] [--vm <name>] '<command>'
+# Runs a command on the VM. sudo /opt/kataru/current/deploy/vm/admin has those that manage it.
+set -euo pipefail
+
+project=$(gcloud config get-value project 2>/dev/null)
+zone=us-west1-b
+host=kataru
+while [ $# -gt 1 ]; do
+  case "$1" in
+  --project) project=$2; shift 2 ;;
+  --zone) zone=$2; shift 2 ;;
+  --vm) host=$2; shift 2 ;;
+  *) break ;;
+  esac
+done
+[ $# -eq 1 ] || { sed -n '2,3p' "$0" >&2; exit 2; }
+# Each build (cloudbuild/) makes a key of its own, which must not stay good after it.
+# It runs as root, which the VM may not let in.
+key=()
+if [ -n "${BUILD_ID:-}" ]; then
+  key=(--ssh-key-expire-after 30m)
+  host=builder@$host
+fi
+exec gcloud compute ssh "$host" --project "$project" --zone "$zone" --tunnel-through-iap -q ${key[@]+"${key[@]}"} \
+  --command "$1"

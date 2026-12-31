@@ -1,0 +1,88 @@
+namespace openssl
+
+/// Asks what comes of a step until it comes to something else than a wait.
+priv fn settled(step: () -> Went) -> Went needs { std.sys.Clock } {
+    for _ in 0..500 {
+        match step() {
+            .WaitsToRead | .WaitsToWrite => std.sys.Clock.sleep(std.time.millis(10)),
+            came => return came,
+        }
+    }
+    .WaitsToRead
+}
+
+/// What a command prints, or nothing when it cannot run.
+priv fn said_by(folder: str, line: str) -> str needs { std.sys.Process } {
+    let said: Option<str> = try sh(folder, line)
+    said ?? ""
+}
+
+/// Takes in the next to connect, answers its line of 5 letters with the same, and says that this was all.
+priv fn answered(listener: std.os.Fd, shown: Shown) -> (Went, Option<str>) needs { Guests, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let own = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close(move own) ?? ()
+    let .Some(guest) = shown.greet(own.borrow().raw_fd()) else { return (.Broken, .None) }
+    defer guest.close()
+    let went = settled() { guest.shake() }
+    if went is .Done {
+        let words: Vec<u8> = []
+        let heard = settled() { guest.read(mut words) }
+        let said = settled() { guest.write(words) }
+        if heard == (.Done { n: 6 }) && said == (.Done { n: 6 }) { guest.say_end() }
+    }
+    (went, guest.host())
+}
+
+/// What `openssl s_client`, started with `flags`, prints when it says a line to that server.
+priv fn visit(folder: str, pem: str, flags: str) -> (Went, Option<str>, str)
+    needs { Guests, Keys, std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let .Some(shown) = show(pem) else { return (.Broken, .None, "nothing to show") }
+    defer shown.close()
+    let (served, said) = scope {
+        let client = fork { said_by(folder, "(echo hello; sleep 1) | timeout 10 openssl s_client -connect 127.0.0.1:$port $flags 2>&1 || true") }
+        let served = try answered(listener, shown)
+        (served, client.join_ok())
+    }
+    let (went, host) = served?
+    (went, host, said)
+}
+
+test "whoever connects is shown the certificate, and heard and answered" {
+    provide { std.sys.Host, Keys, Guests, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let pem = certificate(folder.path(), "DNS:wiki.test", 90)?
+        std.sys.Fs.write("${folder.path()}/all.pem", std.bytes.of_str(pem).clone())?
+        for version in ["-tls1_2", "-tls1_3"] {
+            let (went, host, said) = visit(folder.path(), pem, "-CAfile all.pem -servername wiki.test -verify_hostname wiki.test $version")?
+            assert went == .Done { n: 0 } && host == .Some("wiki.test")
+            assert said.contains("Verify return code: 0 (ok)") && said.contains("hello") && !said.contains("unexpected eof")
+            assert said.contains("New Session Ticket arrived") == (version == "-tls1_3")
+        }
+        let (unnamed, none, _) = visit(folder.path(), pem, "-noservername")?
+        assert unnamed == .Done { n: 0 } && none is .None
+        // Neither an old version nor a key exchange that lets who finds the key later read it all.
+        for refused in ["-tls1_1 -cipher ALL:@SECLEVEL=0", "-tls1_2 -cipher AES128-GCM-SHA256", "-tls1_2 -cipher ECDHE-ECDSA-AES128-SHA"] {
+            let (went, _, _) = visit(folder.path(), pem, refused)?
+            assert "$refused $went" == "$refused ${Went.Broken}"
+        }
+    }
+}
+
+test "the whole chain is shown, and nothing when the parts do not go together" {
+    provide { std.sys.Host, Keys, Guests, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let own = certificate(folder.path(), "DNS:wiki.test", 90)?
+        let other = certificate(folder.path(), "DNS:other.test", 90)?
+        let start = std.text.find(other, "-----BEGIN CERT")?
+        let (_, _, said) = visit(folder.path(), "$own${other[start..]}", "-showcerts -servername wiki.test")?
+        assert said.split("BEGIN CERTIFICATE").len() >= 3
+        for wrong in ["", new_key()?, own[std.text.find(own, "-----BEGIN CERT")?..].clone(), "${new_key()?}${other[start..]}"] {
+            match show(wrong) { .Some(shown) => { shown.close(); assert false }, .None => () }
+        }
+    }
+}

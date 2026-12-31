@@ -1,0 +1,264 @@
+/// The way to a certificate, against an authority of the tests' own whose certificates the `openssl` command makes.
+namespace front
+
+/// What an order of the tests' authority does wrong.
+@derive(Eq, Copy)
+priv enum Fault { Nothing, HostNotShown, OrderRefused, OtherKey, NoDirectory, TooSlow, NeverTakesNonces }
+
+/// What the authority knows and was asked.
+priv struct Desk { nonce: u64 = 0, looks: u64 = 0, asked: Vec<str> = [], csr: str = "", refused: bool = false, was_processing: bool = false }
+
+priv service Asked { fn seen() -> Vec<str> }
+
+priv fn sh(folder: str, line: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command("sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, line)
+    std.sys.in_dir(mut command, folder)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if ran is .Some(out) { std.text.from_utf8_lossy(out.stdout) } else { "" }
+}
+
+/// Makes a certificate for the host of a request.
+priv fn issued(folder: str, csr: str) -> str needs { std.sys.Process } {
+    sh(folder, "printf %s '$csr' | base64 -d >r.der && printf 'subjectAltName=DNS:wiki.test\\n' >e && { [ -e ca.pem ] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -subj /CN=ca 2>/dev/null; } && openssl x509 -req -inform DER -in r.der -CA ca.pem -CAkey ca.key -CAcreateserial -days 90 -extfile e 2>/dev/null && cat ca.pem")
+}
+
+priv fn unwrapped(encoded: str) -> str {
+    std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(encoded), .UrlNoPad) ?? [])
+}
+
+@derive(std.Json)
+priv struct Envelope { r#protected: str, payload: str, signature: str }
+
+@derive(std.Json)
+priv struct Finalize { csr: str }
+
+priv layer Authority(folder: str, fault: Fault): clients.Web, Asked needs { std.sys.Process } {
+    let desk: Shared<Mutex<Desk>> = Shared.new_mutex(Desk {})
+
+    fn seen() -> Vec<str> { desk.with_mutex { mut d => std.mem.take(mut d.asked) } }
+
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        let name = ask.url.split("/")[3].clone()
+        assert ask.url.starts_with("https://ca.test/")
+        let next = desk.with_mutex { mut d => { d.nonce += 1; "n${d.nonce}" } }
+        let headers: Vec<(str, str)> = [("replay-nonce", next.clone())]
+        if name == "directory" {
+            if fault == .NoDirectory { fail .NotReached }
+            return clients.Answer { status: 200, body: std.bytes.of_str("{\"newNonce\":\"https://ca.test/nonce\",\"newAccount\":\"https://ca.test/account\",\"newOrder\":\"https://ca.test/new\",\"meta\":{}}") }
+        }
+        if name == "nonce" { return clients.Answer { status: 204, body: [], headers } }
+        assert ask.body_type == "application/jose+json"
+        let sent = std.json.decode_bytes<Envelope>(ask.body ?? []) catch { _ => fail .Unreadable }
+        let head = unwrapped(sent.r#protected)
+        let payload = unwrapped(sent.payload)
+        assert sent.signature.len() == 86 && head.contains("\"url\":\"${ask.url}\"")
+        assert head.contains(if name == "account" { "\"jwk\":{\"crv\":\"P-256\"" } else { "\"kid\":\"https://ca.test/account/1\"" })
+        // Only the nonce of the last answer is taken, and the first one is refused all the same.
+        let refuses = desk.with_mutex { mut d => {
+            let first = !d.refused
+            d.refused = true
+            first || fault == .NeverTakesNonces || !head.contains("\"nonce\":\"n${d.nonce - 1}\"")
+        } }
+        if refuses { return clients.Answer { status: 400, body: std.bytes.of_str("{\"type\":\"urn:ietf:params:acme:error:badNonce\",\"detail\":\"old\"}"), headers } }
+        desk.with_mutex { mut d => d.asked.push("$name $payload") }
+        let looks = desk.with_mutex { mut d => { d.looks += 1; d.looks } }
+        let status: u16 = 200
+        let body = match name {
+            "account" => { headers.push(("location", "https://ca.test/account/1")); "{}" },
+            "new" => {
+                status = 201
+                headers.push(("location", "https://ca.test/order"))
+                "{\"status\":\"pending\",\"authorizations\":[\"https://ca.test/authz\"],\"finalize\":\"https://ca.test/finalize\"}"
+            },
+            "authz" => {
+                headers.push(("retry-after", "7"))
+                let state = if fault == .TooSlow || looks < 5 { "pending" } else if fault == .HostNotShown { "invalid" } else { "valid" }
+                "{\"status\":\"$state\",\"challenges\":[{\"type\":\"dns-01\",\"url\":\"https://ca.test/dns\"},{\"type\":\"http-01\",\"url\":\"https://ca.test/challenge\",\"token\":\"t\"${if state == "invalid" { ",\"error\":{\"type\":\"urn:x:connection\",\"detail\":\"no\\nroute\"}" } else { "" }}}]}"
+            },
+            "challenge" => "{}",
+            "finalize" => {
+                let csr = std.enc.base64_str(std.enc.base64_decode_vec(std.bytes.of_str((std.json.decode<Finalize>(payload) ?? Finalize { csr: "" }).csr), .UrlNoPad) ?? [], .Standard)
+                desk.with_mutex { mut d => d.csr = csr.clone() }
+                "{\"status\":\"processing\"}"
+            },
+            "order" => {
+                headers.push(("retry-after", "3"))
+                // Once finalized, the certificate is there at the second look.
+                let (is_finalized, was_processing) = desk.with_mutex { mut d => (!d.csr.is_empty(), std.mem.replace(mut d.was_processing, !d.csr.is_empty())) }
+                if fault == .OrderRefused { "{\"status\":\"invalid\",\"error\":{\"type\":\"urn:x:caa\",\"detail\":\"not allowed\"}}" }
+                else if was_processing { "{\"status\":\"valid\",\"certificate\":\"https://ca.test/cert\"}" }
+                else if is_finalized { "{\"status\":\"processing\"}" }
+                else { "{\"status\":\"ready\",\"finalize\":\"https://ca.test/finalize\"}" }
+            },
+            _ => {
+                let csr = desk.with_mutex { mut d => d.csr.clone() }
+                if fault == .OtherKey { csr = sh(folder, "openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout /dev/null -subj /CN=x -outform DER 2>/dev/null | base64 -w0") }
+                issued(folder, csr)
+            },
+        }
+        clients.Answer { status, body: std.bytes.of_str(body), headers }
+    }
+}
+
+/// A clock that starts at some second since 1970 and moves only when someone sleeps.
+priv layer From(start_s: i64): std.sys.Clock {
+    fn zone_offset(_at: std.time.Timestamp) -> i64 { 0 }
+    let slept: Atomic<u64> = Atomic.new<u64>(0)
+    fn now() -> u64 { slept.load(.SeqCst) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: start_s * 1_000_000_000 + slept.load(.SeqCst).to_i64() } }
+    fn sleep(d: std.time.Duration) { let _ = slept.fetch_add(d.ns.to_u64(), .SeqCst) }
+}
+
+priv service Told { fn told() -> Vec<str> }
+
+priv layer Notes: Journal, Told {
+    let all: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    fn told() -> Vec<str> { all.with_mutex { mut a => std.mem.take(mut a) } }
+    fn not_kept(why: str) { all.with_mutex { mut a => a.push("not kept: $why") } }
+    fn renewed(until: i64) { all.with_mutex { mut a => a.push("renewed") } }
+    fn not_renewed(why: str, left_s: i64) { all.with_mutex { mut a => a.push("$left_s $why") } }
+}
+
+test "a certificate is ordered, the host shown to be ours, and the certificate fetched with its key" {
+    provide { std.sys.Host, openssl.Keys, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let key = openssl.new_key()?
+        provide { Authority(folder.path(), .Nothing), From(0) } {
+            let pem = obtain("https://ca.test/directory", "wiki.test", key, stop.token())?
+            assert openssl.validity(pem, "wiki.test") is .Some(_)
+            assert pem.split("BEGIN CERTIFICATE").len() == 3 && pem.split("BEGIN PRIVATE KEY").len() == 2
+            // The account's key is not the certificate's.
+            assert !pem.contains(key.split("\n")[1])
+            let asked = Asked.seen()
+            assert [one.split(" ")[0].clone() for one in asked] == ["account", "new", "authz", "challenge", "authz", "order", "finalize", "order", "order", "cert"]
+            assert asked[0] == "account {\"termsOfServiceAgreed\":true}" && asked[1] == "new {\"identifiers\":[{\"type\":\"dns\",\"value\":\"wiki.test\"}]}"
+            assert asked[2] == "authz " && asked[3] == "challenge {}"
+            // As long as the authority asked for: 7 seconds for the host, and 3 for the certificate.
+            assert std.sys.Clock.now() == 10_000_000_000
+        }
+    }
+}
+
+test "what keeps an authority from giving a certificate is told, and ends the order" {
+    provide { std.sys.Host, openssl.Keys, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let key = openssl.new_key()?
+        let cases = [
+            (Fault.HostNotShown, "the authority does not take the host for ours: urn:x:connection: no?route"),
+            (.OrderRefused, "the order was refused: urn:x:caa: not allowed"),
+            (.OtherKey, "the authority's certificate is not the one asked for"),
+            (.NoDirectory, "the authority's directory: not reached"),
+            (.TooSlow, "the authority took too long"),
+            (.NeverTakesNonces, "the authority's account: HTTP 400 urn:ietf:params:acme:error:badNonce: old"),
+        ]
+        for (fault, why) in cases {
+            provide { Authority(folder.path(), fault), From(0) } {
+                assert (try obtain("https://ca.test/directory", "wiki.test", key, stop.token())) == .Err(AuthorityError { why: why.clone() })
+                assert std.sys.Clock.now() <= ORDER_NS
+            }
+        }
+    }
+}
+
+test "a certificate is renewed when a third of its time is left, and a short one when half is" {
+    let day: i64 = 86_400
+    let long = openssl.Validity { from: 100 * day, until: 190 * day }
+    assert !is_due(long, 160 * day - 1) && is_due(long, 160 * day) && is_due(long, 500 * day)
+    let short = openssl.Validity { from: 100 * day, until: 106 * day }
+    assert !is_due(short, 103 * day - 1) && is_due(short, 103 * day)
+}
+
+test "the certificate is kept over restarts, renewed when it is time, and tried again after a failure" {
+    provide { std.sys.Host, openssl.Keys, std.tasks.PoolTasks, Notes } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let front = Front { host: "wiki.test", server_port: 1, folder: "${folder.path()}/front", authority: "https://ca.test/directory" }
+        let account = account_key(front.folder)?
+        assert account_key(front.folder)? == account
+        let path = certificate_path(front)?
+        assert path == "${front.folder}/wiki.test@ca.test.pem"
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let current = Mutex.new<Current>(Current {})
+        defer { let _ = Mutex.into_inner(move current) }
+
+        let k = take_up(front, path, current)
+        assert k.holds is .None && Mutex.with<Current, u64>(current) { mut c => c.changes } == 0
+        provide { Authority(folder.path(), .NoDirectory), From(now) } {
+            for wait in [60i64, 600, 6_000, 21_600, 21_600] { assert look(front, path, account, current, mut k, stop.token()) == wait }
+        }
+        let told = Told.told()
+        assert told.len() == 5 && told[0] == "0 the authority's directory: not reached"
+        provide { Authority(folder.path(), .Nothing), From(now) } {
+            assert look(front, path, account, current, mut k, stop.token()) == LOOK_S && k.failures == 0
+            assert look(front, path, account, current, mut k, stop.token()) == LOOK_S
+        }
+        assert Told.told() == ["renewed"]
+        let first = std.sys.Fs.read_text(path)?
+        assert Mutex.with<Current, bool>(current) { mut c => c.pem == first && c.changes == 1 }
+        for file in [path.clone(), "${front.folder}/account.pem"] { assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600 }
+        assert std.sys.Fs.stat(front.folder)?.mode & 0o777 == 0o700
+
+        // After a restart it is there without the authority.
+        let again = take_up(front, path, current)
+        assert again.holds == k.holds && again.holds is .Some(_)
+        let day: i64 = 86_400
+        provide { Authority(folder.path(), .NoDirectory), From(now + 59 * day) } { assert look(front, path, account, current, mut again, stop.token()) == LOOK_S }
+        assert Told.told() == []
+        provide { Authority(folder.path(), .NoDirectory), From(now + 61 * day) } { assert look(front, path, account, current, mut again, stop.token()) == 60 }
+        let left = Told.told()[0].split(" ")[0].clone()
+        assert std.num.parse_i64(left)? / day == 29
+        provide { Authority(folder.path(), .Nothing), From(now + 61 * day) } { assert look(front, path, account, current, mut again, stop.token()) == LOOK_S }
+        assert std.sys.Fs.read_text(path)? != first
+
+        // One that is no longer wanted is no failure.
+        stop.cancel()
+        let _ = Told.told()
+        provide { Authority(folder.path(), .Nothing), From(now + 200 * day) } { assert look(front, path, account, current, mut again, stop.token()) == LOOK_S }
+        assert Told.told() == [] && again.failures == 0
+    }
+}
+
+test "a certificate that cannot be written is shown all the same, and written once it can be" {
+    provide { std.sys.Host, openssl.Keys, std.tasks.PoolTasks, Notes } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let front = Front { host: "wiki.test", server_port: 1, folder: "${folder.path()}/front", authority: "https://ca.test/directory" }
+        let path = certificate_path(front)?
+        let account = openssl.new_key()?
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let current = Mutex.new<Current>(Current {})
+        defer { let _ = Mutex.into_inner(move current) }
+        let k = Keeping {}
+        provide { Authority(folder.path(), .Nothing), From(now) } {
+            assert look(front, path, account, current, mut k, stop.token()) == LOOK_S
+            let told = Told.told()
+            assert told.len() == 2 && told[0] == "renewed" && told[1].starts_with("not kept: ")
+            std.sys.Fs.create_dir_mode(front.folder, 0o700)?
+            // Without asking for another.
+            let _ = Asked.seen()
+            assert look(front, path, account, current, mut k, stop.token()) == LOOK_S
+            assert Asked.seen() == [] && Told.told() == []
+        }
+        let kept = std.sys.Fs.read_text(path)?
+        assert Mutex.with<Current, bool>(current) { mut c => c.pem == kept && c.changes == 1 }
+    }
+}
+
+test "an account's key that cannot be kept, or an authority with no address, is told of" {
+    provide { std.sys.Host, openssl.Keys } {
+        assert (try account_key("/dev/null/front")) is .Err(_)
+        assert (try certificate_path(Front { host: "wiki.test", server_port: 1, folder: "/f", authority: "ca" })) is .Err(_)
+    }
+}

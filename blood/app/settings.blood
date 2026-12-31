@@ -1,0 +1,135 @@
+/// The settings: which model writes the articles that are made from now on.
+namespace app
+
+/// The subscription each agent runs on, as the user knows it; an agent not here goes by its own name.
+priv fn agent_name(agent: str) -> str {
+    match agent {
+        "agy" => "Google"
+        "codex" => "ChatGPT"
+        "claude" => "Claude"
+        _ => agent.clone()
+    }
+}
+
+/// The agent a model's id names before its slash; agy's own ids name none.
+priv fn agent_of(id: str) -> str {
+    let parts = std.text.split(id, "/")
+    if parts.len() > 1 { parts[0].clone() } else { "agy" }
+}
+
+/// The agents list a model's efforts in no particular order.
+priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+priv fn rank(effort: str) -> u64 {
+    for i in 0..EFFORTS.len() {
+        if EFFORTS[i] == effort.lower() {
+            return i
+        }
+    }
+    0
+}
+
+/// `id` is the model that a press on it chooses.
+@derive(Eq, Show)
+pub struct Offer {
+    pub id: str
+    pub name: str
+    pub chosen: bool
+}
+
+/// The choice as the screen shows it: agents, then one agent's models by name, then the chosen model's efforts.
+@derive(Eq, Show)
+pub struct Choices {
+    pub agents: Vec<str>
+    pub agent: str
+    /// Whether an agent still offers the chosen model.
+    pub is_listed: bool
+    pub models: Vec<Offer>
+    pub efforts: Vec<Offer>
+}
+
+/// `looked_at` is the agent whose models the user looks at, if not the chosen one's.
+pub fn choices(settings: contract.Settings, looked_at: Option<str>) -> Choices {
+    let agents: Vec<str> = []
+    let chosen: Option<contract.Model> = .None
+    for one in settings.models {
+        if !agents.contains(one.agent) {
+            agents.push(one.agent.clone())
+        }
+        if one.id == settings.model {
+            chosen = .Some(one.clone())
+        }
+    }
+    let agent = if looked_at is .Some(name) { name.clone() } else { agent_of(settings.model) }
+    if !agents.contains(agent) && !agents.is_empty() {
+        agent = agents[0].clone()
+    }
+    let effort = effort_of(settings.model, chosen)
+    let models: Vec<Offer> = []
+    let efforts: Vec<Offer> = []
+    for one in settings.models {
+        if one.agent != agent {
+            continue
+        }
+        let is_current = chosen is .Some(it) && it.agent == one.agent && it.name == one.name
+        if is_current && one.effort is .Some(name) {
+            efforts.push(Offer { id: one.id.clone(), name: name.clone(), chosen: one.id == settings.model })
+        }
+        // Moving to another model keeps the effort when that model offers it.
+        let fits = one.effort is .Some(name) && name.lower() == effort.lower()
+        let is_new = true
+        for i in 0..models.len() {
+            if models[i].name == one.name {
+                is_new = false
+                if fits {
+                    models[i].id = one.id.clone()
+                }
+            }
+        }
+        if is_new {
+            models.push(Offer { id: one.id.clone(), name: one.name.clone(), chosen: is_current })
+        }
+    }
+    efforts.sort_by { a, b => rank(a.name).cmp(rank(b.name)) }
+    Choices { agents: move agents, agent: move agent, is_listed: chosen is .Some(_), models: move models, efforts: move efforts }
+}
+
+/// From the id when the chosen model is no longer listed, as once a newer one took its place: the ids of agy's and
+/// codex's models both end in the effort.
+priv fn effort_of(id: str, chosen: Option<contract.Model>) -> str {
+    if chosen is .Some(model) && model.effort is .Some(effort) {
+        return effort.clone()
+    }
+    let parts = std.text.split(id.replace("/", "-"), "-")
+    parts[parts.len() - 1].clone()
+}
+
+/// `on` is whether the choice can be changed now.
+priv fn settings_rows(settings: contract.Settings, looked_at: Option<str>, on: bool, zone_sec: i64) -> Vec<Node> {
+    let all = choices(settings, looked_at)
+    let rows: Vec<Node> = [words("記事を作るモデル", .Title, .Normal, 1)]
+    if all.agents.len() > 1 {
+        let of = [Chip { name: agent_name(agent), chosen: agent == all.agent, press: .LookAt { agent: agent.clone() } } for agent in all.agents]
+        rows.push(.Choice { of: move of, on: true })
+    }
+    if !all.is_listed {
+        rows.push(words("今のモデルは一覧にありません: ${settings.model}", .Small, .Error, 1))
+    }
+    for one in all.models {
+        rows.push(.Radio { name: one.name.clone(), chosen: one.chosen, on, press: .Choose { model: one.id.clone() } })
+    }
+    if all.efforts.len() > 1 {
+        rows.push(words("effort", .Title, .Normal, 1))
+        let of = [Chip { name: one.name.clone(), chosen: one.chosen, press: .Choose { model: one.id.clone() } } for one in all.efforts]
+        rows.push(.Choice { of: move of, on })
+    }
+    if settings.agy_version is .Some(version) {
+        let checked: Option<str> = if settings.agy_checked_at is .Some(at) { moment(at, zone_sec) } else { .None }
+        let more = if checked is .Some(time) { " · $time に更新を確認" } else { "" }
+        rows.push(words("agy $version$more", .Small, .Muted, 0))
+    }
+    if settings.agy_update_error is .Some(why) {
+        rows.push(words("更新できませんでした: $why", .Small, .Error, 3))
+    }
+    rows
+}

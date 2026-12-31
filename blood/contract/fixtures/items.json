@@ -1,0 +1,56 @@
+{
+  "items": [
+    {
+      "id": "20261226-063012-9f3a",
+      "url": "https://x.com/b/status/2004123456789012345",
+      "status_id": "2004123456789012345",
+      "note": "ベンチの条件が知りたい",
+      "created_at": "2026-12-26T06:30:12+00:00",
+      "status": "queued",
+      "listened": false,
+      "error": null
+    },
+    {
+      "id": "20261226-060104-0b7c",
+      "url": "https://example.com/post?a=1&b=<2>",
+      "status_id": null,
+      "note": "",
+      "created_at": "2026-12-26T06:01:04+00:00",
+      "status": "processing",
+      "listened": false,
+      "picked": "similar",
+      "source": { "author": "example.com", "text": "A page the daily pick chose" },
+      "error": null
+    },
+    {
+      "id": "20261225-221500-51de",
+      "url": "https://x.com/a/status/2003987654321098765",
+      "status_id": "2003987654321098765",
+      "note": "",
+      "created_at": "2026-12-25T22:15:00+00:00",
+      "status": "done",
+      "listened": true,
+      "source": { "author": "a", "text": "元の投稿の本文" },
+      "title": "題名に <b> と「かぎ」がある解説",
+      "duration_sec": 184,
+      "error": null,
+      "finished_at": "2026-12-25T22:17:41+00:00",
+      "archived": true,
+      "share_id": "q0Zt3nq3Q1m7m0yB2k1XbA",
+      "page_url": "https://203-0-113-1.sslip.io/p/q0Zt3nq3Q1m7m0yB2k1XbA"
+    },
+    {
+      "id": "20261225-060233-c411",
+      "url": "https://news.example.com/item",
+      "status_id": null,
+      "note": "",
+      "created_at": "2026-12-25T06:02:33+00:00",
+      "status": "failed",
+      "listened": false,
+      "picked": "asked",
+      "source": { "author": "Hacker News", "text": "A candidate the user asked for" },
+      "error": "時間切れです",
+      "finished_at": "2026-12-25T06:22:33+00:00"
+    }
+  ]
+}

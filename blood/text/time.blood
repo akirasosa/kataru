@@ -1,0 +1,22 @@
+/// Times as the tables and the API hold them.
+namespace text
+
+priv const SECOND_NS: i64 = 1_000_000_000
+priv const DAY_NS: i64 = 86_400 * SECOND_NS
+
+/// Like 2026-12-15T10:00:00+00:00, always in UTC and to the second, so that times sort as text.
+pub fn stamp_of(ns: i64) -> str {
+    let full = std.time.format_rfc3339(std.time.Timestamp { ns: ns / SECOND_NS * SECOND_NS })
+    "${full[0..19]}+00:00"
+}
+
+pub fn timestamp() -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall().ns) }
+
+pub fn days_ago(days: i64) -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall().ns - days * DAY_NS) }
+
+/// The day a stored time falls on where clocks are so far ahead of UTC, like 2026-12-15; the text itself when it is no
+/// time.
+pub fn day_at(at: str, ahead_ns: i64) -> str {
+    let time = std.time.parse_rfc3339(at) catch { std.Malformed => return at.clone() }
+    stamp_of(std.i64.saturating_add(time.ns, ahead_ns))[0..10].clone()
+}

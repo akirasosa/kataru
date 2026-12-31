@@ -1,0 +1,123 @@
+/// What it takes to run a command of an agent.
+namespace agents
+
+/// What a shell says of a command it does not find.
+priv const NOT_FOUND: i64 = 127
+
+/// How a command ended.
+@derive(Eq, Show)
+pub enum Ended {
+    Code(i64)
+    Signal(str)
+    /// It was stopped at its limit.
+    TimedOut
+    /// It was stopped as the server is about to end.
+    CalledOff
+}
+
+/// A command that did not run.
+@derive(Eq, Show)
+pub enum Error {
+    /// This machine does not have it.
+    Missing { command: str }
+    Failed { command: str, why: str }
+    /// The server is about to stop.
+    CalledOff
+}
+
+pub fn Error.words(e: Error) -> str {
+    match e {
+        .Missing { command } => "$command: not on this machine",
+        .Failed { command, why } => "$command: $why",
+        .CalledOff => "called off",
+    }
+}
+
+/// Runs the agents' commands. They read untrusted pages, so they get an environment without the server's keys.
+pub shareable service Commands {
+    /// Runs a command in `folder`, its output going to `<name>.log` there, and tells how it ended. It is stopped at
+    /// `limit_s`, or when `stop` is cancelled, and what it started is stopped with it.
+    fn run(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> Ended from {} fails { Error };
+    /// Runs one for what it prints, which goes to `out` and `err` in `folder`. What it leaves running when it ends well,
+    /// such as a daemon, is not stopped here.
+    fn print(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> Ended from {} fails { Error };
+    /// Restarts a service of the agents' own user, if it is running. `folder` takes what that prints.
+    fn restart(service: str, folder: str, stop: std.tasks.CancelToken) -> Ended from {} fails { Error };
+}
+
+/// How long a service has to be restarted.
+priv const RESTART_S: u64 = 60
+
+/// How often a command that runs is looked after, for whether the server is to stop.
+priv const LOOK_NS: u64 = 200_000_000
+
+/// The command without its arguments, which may hold the prompt.
+priv fn briefly(command: [str]) -> str { if command.len() > 1 { "${command[0]} ${command[1]}" } else { command[0].clone() } }
+
+/// Where the command of a name is. Looked for here, as the library looks where the server's own PATH says.
+priv fn found_in(path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in path.split(":") {
+        // A shell passes over a folder it cannot read.
+        if (try std.sys.Fs.exists("$folder/$name")) is .Ok(true) { return .Some("$folder/$name") }
+    }
+    .None
+}
+
+/// Tells the kind of the failure alone: a path or a message could hold the prompt.
+priv fn not_run(command: [str], e: std.sys.IoError) -> Error { .Failed { command: briefly(command), why: "could not be run: ${e.kind}" } }
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        24 => "SIGXCPU",
+        31 => "SIGSYS",
+        _ => "signal $n",
+    }
+}
+
+/// Why a child is no longer waited for.
+@derive(Copy)
+priv enum Waited {
+    Exit(std.sys.Exit)
+    TimedOut
+    CalledOff
+}
+
+priv fn wait_for(mut child: std.sys.IoChild, limit_s: u64, stop: std.tasks.CancelToken) -> Waited needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + limit_s * 1_000_000_000
+    loop {
+        if child.wait_within(LOOK_NS)? is .Some(exit) { return .Exit(exit) }
+        if stop.is_cancelled() { return .CalledOff }
+        if std.sys.Clock.now() >= until { return .TimedOut }
+    }
+}
+
+/// What a file an agent left says. None when there is none, or when it is anything but a file of at most `most` bytes: a
+/// link could lead out of the folder, and a pipe would never end.
+pub fn read_left(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    let made: Option<str> = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .File || st.len > most { return .None }
+        let out = std.bytes.Bytes.new()
+        // What the agent left running may still write to the file, so no more than the size is read.
+        while out.len() < st.len {
+            let at = out.len()
+            if std.sys.Fs.read_at(fd, at, st.len - at, mut out)? == 0 { break }
+        }
+        std.text.from_utf8_lossy(out)
+    }
+    made
+}

@@ -1,0 +1,211 @@
+namespace server
+
+/// What an agent does when it is run: the files it leaves, and how it ends.
+priv struct Act {
+    files: Vec<(str, str)>
+    ended: agents.Ended = .Code(0)
+}
+
+priv fn writes(title: str) -> Act {
+    Act { files: [("result.json", "{\"title\": \"$title\"}"), ("article.md", "# 記事\n"), ("narration.txt", "原稿。\n")] }
+}
+
+/// An agent that does one act after another, the last over and over. It notes what it was run with.
+priv layer Acting(acts: Vec<Act>): agents.Commands needs { std.sys.Fs, Asked } {
+    let count: Atomic<u64> = Atomic.new<u64>(0)
+    fn run(command: [str], folder: str, limit_s: u64, _stop: std.tasks.CancelToken) -> agents.Ended fails { agents.Error } {
+        let input = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/input.json") ?? [])
+        let told = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/AGENTS.md") ?? [])
+        let more = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/docs/more.md") ?? [])
+        Asked.note("${command[0]} ${command[2]} $limit_s $input $told $more")
+        if acts.is_empty() { fail .Missing { command: command[0].clone() } }
+        let act = acts[std.num.min<u64>(count.fetch_add(1, .AcqRel), acts.len() - 1)].clone()
+        for (name, words) in act.files {
+            std.sys.Fs.write("$folder/$name", std.bytes.of_str(words)) catch { _ => fail .Failed { command: "agy", why: "no disk" } }
+        }
+        act.ended.clone()
+    }
+    fn print(command: [str], _folder: str, _limit_s: u64, _stop: std.tasks.CancelToken) -> agents.Ended fails { agents.Error } { fail .Missing { command: command[0].clone() } }
+    fn restart(_service: str, _folder: str, _stop: std.tasks.CancelToken) -> agents.Ended fails { agents.Error } { .Code(1) }
+}
+
+/// What the articles are made with.
+priv fn a_making() -> Making {
+    Making { repo: "/repo", runs: "/state/kataru", limit_s: 60, speaker: .Some(a_voice()), on_vm: true, bucket: .None, in_units: false, agent: agents.AgentEnv { path: "", others: [] } }
+}
+
+/// What the articles are made with, over a folder of instructions.
+priv fn test_making() -> Making needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/agent/docs")?
+    std.sys.Fs.write("/repo/agent/AGENTS.md", std.bytes.of_str("指示"))?
+    std.sys.Fs.write("/repo/agent/docs/more.md", std.bytes.of_str("続き"))?
+    a_making()
+}
+
+priv fn an_item(app: App) -> contract.Item needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
+    let new = store.NewItem { url: "https://x.com/a/status/1", status_id: .Some("1"), note: "メモ" }
+    app.stored() { mut db => try store.submit(mut db, new) }?.item.clone()
+}
+
+/// The files but for one of them.
+priv fn without(files: [(str, str)], name: str) -> Vec<(str, str)> {
+    let kept: Vec<(str, str)> = []
+    for f in files { if f.0 != name { kept.push(f.clone()) } }
+    kept
+}
+
+/// The title made, or why there is none.
+priv fn told_of(made: Result<Made, MakeError>) -> str {
+    match made {
+        .Ok(m) => "${m.title} ${m.seconds}",
+        .Err(.Failed { why }) => why.clone(),
+        .Err(.CalledOff) => "called off",
+    }
+}
+
+test "the article and the audio of its narration go to the item's folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([writes("題")]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let item = an_item(app)?
+        assert told_of(try make(app, test_making()?, item)) == "題 1"
+        assert store.read_article(app.items_dir, item.id)? == .Some("# 記事\n")
+        assert words_in(std.sys.Fs.read("${app.items_dir}/${item.id}/audio.ogg")?) == ["原稿。"]
+        assert Asked.seen() == "agy gemini-4-hydrogen-high 60 {\"url\":\"https://x.com/a/status/1\",\"note\":\"メモ\"} 指示 続き\nV [原稿。]\n"
+    }
+}
+
+test "the agent is told who reads the article, and in which language" {
+    for (reader, told) in [(Reader { name: "Kim", language: "en" }, "Kim に分かる英語の文章\n解説・原稿・タイトルは、すべて英語で書く。\n 続き"), (Reader { name: "Lee" }, "Lee に分かる日本語の文章 続き")] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([writes("題")]) } {
+            let app = open_app(Config { port: 1, data: "/data", reader: reader.clone() }, test_keys())?
+            defer app_closed(move app)
+            let making = test_making()?
+            std.sys.Fs.write("/repo/agent/AGENTS.md", std.bytes.of_str("{{reader}} に分かる{{language}}の文章"))?
+            assert told_of(try make(app, making, an_item(app)?)) == "題 1"
+            assert Asked.seen().contains("$told\n")
+        }
+    }
+}
+
+test "only the audio is made again after only the audio failed, and all of it after that failed twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([500, 500]), Acting([writes("題"), writes("2 回目")]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let item = an_item(app)?
+        let making = test_making()?
+        assert told_of(try make(app, making, item)) == "音声ができませんでした。「もう一度」を押すと、音声だけを作り直します"
+        assert told_of(try make(app, making, item)) == "音声ができませんでした。「もう一度」を押すと、記事から作り直します"
+        assert told_of(try make(app, making, item)) == "2 回目 1"
+        assert told_of(try make(app, making, item)) == "2 回目 1"
+    }
+}
+
+test "why there is no article is told in words" {
+    let whole = writes("題").files
+    let cases: Vec<(Act, str)> = [
+        (Act { files: without(whole, "article.md") }, "解説ができませんでした（agy の終了コード 0）"),
+        (Act { files: without(whole, "result.json"), ended: .Code(2) }, "解説ができませんでした（agy の終了コード 2）"),
+        (Act { files: [], ended: .Signal("SIGKILL") }, "解説ができませんでした（agy が SIGKILL で止まりました）"),
+        (Act { files: [], ended: .TimedOut }, "解説ができませんでした（agy が時間の上限で止まりました）"),
+        (Act { files: whole.clone(), ended: .TimedOut }, "題 1"),
+        (Act { files: whole.clone(), ended: .CalledOff }, "called off"),
+    ]
+    for (name, words) in [("narration.txt", " \n"), ("result.json", "{"), ("result.json", "[]"), ("result.json", "{\"title\": 1}"), ("result.json", "{\"title\": \"\"}"), ("article.md", std.text.repeat("a", FILE_BYTES + 1))] {
+        let files = without(whole, name)
+        files.push((name.clone(), words.clone()))
+        cases.push((Act { files }, "解説ができませんでした（agy の終了コード 0）"))
+    }
+    for (error, why) in [("\"投稿が消えていました\"", "投稿が消えていました"), ("{\"a\": 1}", "{\"a\":1}"), ("\"${std.text.repeat("あ", 501)}\"", std.text.repeat("あ", 500))] {
+        let files = whole.clone()
+        files.push(("result.json", "{\"title\": \"題\", \"error\": $error}"))
+        cases.push((Act { files }, why.clone()))
+    }
+    for nothing in ["null", "\"\"", "false"] {
+        let files = whole.clone()
+        files.push(("result.json", "{\"title\": \"題\", \"error\": $nothing}"))
+        cases.push((Act { files }, "題 1"))
+    }
+    for (act, why) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([act.clone()]) } {
+            let app = new_app()?
+            defer app_closed(move app)
+            assert told_of(try make(app, test_making()?, an_item(app)?)) == why
+        }
+    }
+}
+
+test "an agent that cannot be run and a broken disk are told of, and with no one to read aloud there is the article alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let item = an_item(app)?
+        let making = test_making()?
+        app.stored() { mut db => try store.choose_model(mut db, "codex/m/low") }?
+        assert told_of(try make(app, making, item)) == "解説ができませんでした（codex を動かせませんでした）"
+        making.repo = "/nowhere"
+        assert told_of(try make(app, making, item)) == "処理中にエラーが起きました"
+        provide { Acting([writes("題")]) } {
+            making = Making { speaker: .None, ..test_making()? }
+            assert told_of(try make(app, making, item)) == "題 0"
+            assert store.read_article(app.items_dir, item.id)? is .Some(_) && store.audio_name(app.items_dir, item.id) is .None
+        }
+    }
+}
+
+/// Agents that note how many of them the server counts as running.
+priv layer Counted(app: App): agents.Commands needs { agents.Commands, Asked } {
+    fn run(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> agents.Ended fails { agents.Error } {
+        Asked.note("running ${app.running.with_mutex({ mut n => n })}")
+        agents.Commands.run(command, folder, limit_s, stop)?
+    }
+    ..
+}
+
+test "an agent is counted while it runs, and none is started once the server is to stop" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([Act { files: [] }]) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let item = an_item(app)?
+        let making = test_making()?
+        provide { Counted(app) } {
+            let _ = try make(app, making, item)
+            assert Asked.seen().starts_with("running 1\n") && app.running.with_mutex({ mut n => n }) == 0
+            app.stopping.cancel()
+            assert told_of(try make(app, making, item)) == "called off"
+            assert Asked.seen() == "" && app.running.with_mutex({ mut n => n }) == 0
+        }
+    }
+}
+
+test "the agents' group reads what is put in the folder of a run, which it cannot enter yet" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder) ?? ()
+        let at = folder.path()
+        std.sys.Fs.make_dir_all("$at/repo/agent")?
+        agents.write_shared("$at/repo/agent/AGENTS.md", "")?
+        let making = Making { repo: "$at/repo", runs: "$at/runs", limit_s: 1, speaker: .Some(a_voice()), on_vm: false, bucket: .None, in_units: true, agent: agents.AgentEnv { path: "", others: [] } }
+        let item = std.json.decode<contract.Item>("{\"id\":\"a\",\"url\":\"u\",\"note\":\"\",\"status\":\"queued\",\"created_at\":\"\",\"listened\":false}")?
+        prepare(making, Reader {}, "$at/runs/a", item)?
+        assert (std.sys.Fs.stat("$at/runs/a")?.mode.to_u32() & 0o777) == 0o700
+        for name in ["input.json", "AGENTS.md"] { assert (std.sys.Fs.stat("$at/runs/a/$name")?.mode.to_u32() & 0o040) == 0o040 }
+    }
+}
+
+test "the folder of a run goes after two weeks, and nothing else does" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let making = test_making()?
+        forget_old_runs(making)
+        std.sys.Fs.make_dir_all("${making.runs}/old")?
+        std.sys.Fs.write("${making.runs}/note", [])?
+        std.sys.Clock.Test.reset()
+        let made = std.sys.Fs.stat("${making.runs}/old")?.modified.ns
+        std.sys.Clock.Test.advance(std.time.nanos((made + 13 * 86_400 * 1_000_000_000).to_u64()))
+        forget_old_runs(making)
+        assert std.sys.Fs.exists("${making.runs}/old")?
+        std.sys.Clock.Test.advance(std.time.seconds(172_800))
+        forget_old_runs(making)
+        assert !std.sys.Fs.exists("${making.runs}/old")? && std.sys.Fs.exists("${making.runs}/note")?
+    }
+}

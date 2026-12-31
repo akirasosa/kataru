@@ -1,0 +1,7 @@
+*
+!.mise.toml
+!agent
+!blood
+!deploy/docker
+!scripts/build-tools
+**/.env

@@ -1,0 +1,58 @@
+/// Makes ready for the search each article that is finished, and at the start those that are not ready. Apart from the
+/// search itself: there may be hundreds to make, more than Gemini's quota lets through while the user waits.
+namespace server
+
+/// The pause between two articles: some hundred are ready within minutes. Gemini does not publish its quota by the
+/// minute, so this is a guess that leaves room for a search meanwhile.
+priv const PACE_S: i64 = 1
+
+/// Gemini counts its quota by the minute.
+priv const AFTER_FAILURE_S: i64 = 60
+
+/// Why not every article could be made ready.
+priv struct IndexError { why: str }
+
+priv fn stored_or_not<T>(app: App, work: (mut bsqlite.Database) -> Result<T, store.Error>) -> T needs { std.sys.Fs } fails { IndexError } {
+    app.stored(work) catch { f => fail IndexError { why: "$f" } }
+}
+
+priv fn article_of(app: App, id: str) -> Option<str> needs { std.sys.Fs } fails { IndexError } {
+    store.read_article(app.items_dir, id) catch { f => fail IndexError { why: "$f" } }
+}
+
+/// Makes the vectors that are missing, one article at a time, and keeps each at once: when the quota runs out midway,
+/// the next try goes on from there. Those of articles that are gone are forgotten.
+priv fn index(app: App) needs { clients.Web, std.sys.Fs, std.sys.Clock } fails { IndexError } {
+    let items = stored_or_not(app) { mut db => try store.done_items(mut db) }?
+    let known = stored_or_not(app) { mut db => try store.embedded_hashes(mut db, SEARCH) }?
+    let used: Set<str> = Set.new()
+    let lacking: Vec<(str, str)> = []
+    for item in items {
+        let .Some(article) = article_of(app, item.id)? else { continue }
+        let hash = hash_of(embedded_of(item.title ?? "", article))
+        if !known.contains(hash) && !used.contains(hash) { lacking.push((item.id.clone(), item.title.clone() ?? "")) }
+        let _ = used.insert(hash)
+    }
+    stored_or_not(app) { mut db => try store.forget_vectors(mut db, SEARCH, used) }?
+    for (id, title) in lacking {
+        // Removed since.
+        let .Some(article) = article_of(app, id)? else { continue }
+        let words = embedded_of(title, article)
+        let made = clients.embed(app.keys.gemini, [words.clone()]) catch { e => fail IndexError { why: e.words() } }
+        stored_or_not(app) { mut db => try store.add_vectors(mut db, SEARCH, [(hash_of(words), made[0].clone())]) }?
+        std.sys.Clock.sleep(std.time.seconds(PACE_S))
+    }
+}
+
+/// Keeps the search ready until the server stops.
+pub fn keep_search_ready(app: App) needs { clients.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        match (try index(app)) {
+            .Err(IndexError { why }) => {
+                log(.Warn, "the search is not ready", [("cause", why)])
+                std.sys.Clock.sleep(std.time.seconds(AFTER_FAILURE_S))
+            },
+            .Ok(_) => if (try app.finished.recv()) is .Err(_) { return },
+        }
+    }
+}

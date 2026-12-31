@@ -1,0 +1,241 @@
+/// Asks an authority for a certificate, as ACME (RFC 8555) has it: orders one for a host, shows that the host is ours by
+/// what port 80 answers, and fetches it. The parts of ACME that a single host has no use for are left out.
+namespace front
+
+/// Why there is no certificate, in words that may be logged.
+@derive(Eq, Show)
+pub struct AuthorityError { pub why: str }
+
+/// How long an order may take, from its start to its certificate.
+priv const ORDER_NS: u64 = 300_000_000_000
+
+/// The wait before an order is looked at again, unless the authority names one, and the longest it may name.
+priv const LOOK_AGAIN_S: u64 = 2
+priv const LONGEST_WAIT_S: u64 = 60
+
+/// How often a request is sent whose nonce was refused: the authority forgets nonces when it likes.
+priv const NONCES: u64 = 4
+
+/// The most of an answer that is read. A chain of certificates is a few KB.
+priv const ANSWER_BYTES: u64 = 262_144
+
+/// How long one answer may take. With the wait for it, a server that is told to stop is still gone before systemd kills it.
+priv const ANSWER_MS: u64 = 20_000
+
+/// How much is told of what an authority says went wrong.
+priv const REASON_BYTES: u64 = 400
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Directory { new_nonce: str, new_account: str, new_order: str }
+
+@derive(std.Json)
+priv struct Problem { r#type: str = "", detail: str = "" }
+
+/// The states RFC 8555 knows (7.1.6). An answer with any other cannot be read.
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+priv enum OrderState { Pending, Ready, Processing, Valid, Invalid }
+
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+priv enum ProofState { Pending, Valid, Invalid, Deactivated, Expired, Revoked }
+
+@derive(std.Json)
+priv struct Order { status: OrderState, authorizations: Vec<str> = [], finalize: str = "", certificate: Option<str> = .None, error: Option<Problem> = .None }
+
+@derive(std.Json)
+priv struct Challenge { r#type: str, url: str = "", token: str = "", error: Option<Problem> = .None }
+
+@derive(std.Json)
+priv struct Authorization { status: ProofState, challenges: Vec<Challenge> = [] }
+
+/// What is sent to the authority: for an account, for an order, for the certificate of an order, and around each of them.
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct AskAccount { terms_of_service_agreed: bool }
+
+@derive(std.Json)
+priv struct Name { r#type: str, value: str }
+
+@derive(std.Json)
+priv struct AskOrder { identifiers: Vec<Name> }
+
+@derive(std.Json)
+priv struct AskCertificate { csr: str }
+
+@derive(std.Json)
+priv struct Signed { r#protected: str, payload: str, signature: str }
+
+/// The authority as one account talks to it.
+priv struct Talk {
+    directory: Directory
+    /// The account's key, as PEM.
+    key: str
+    /// The account's address, once it is known. Until then the key itself is sent.
+    account: str = ""
+    /// For the next request, from the last answer; empty when it gave none.
+    nonce: str = ""
+    until: u64
+    /// Ends the order early.
+    stop: std.tasks.CancelToken
+}
+
+priv fn url_safe(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// The public half of the account's key. The order of the fields and the lack of spaces are part of its thumbprint.
+priv fn public_key(key: str) -> str needs { openssl.Keys } fails { openssl.Error } {
+    let (x, y) = openssl.public_point(key)?
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${url_safe(x)}\",\"y\":\"${url_safe(y)}\"}"
+}
+
+/// What an authority that looks at port 80 has to find after a token of its own: it tells which account answers there.
+priv fn thumbprint(key: str) -> str needs { openssl.Keys } fails { openssl.Error } {
+    url_safe(std.crypto.sha256(std.bytes.of_str(public_key(key)?)))
+}
+
+priv fn no_key(_e: openssl.Error) -> AuthorityError { AuthorityError { why: "OpenSSL could not use the key" } }
+
+/// A text of the authority's, cut, and with nothing in it that could not be printed.
+priv fn plain(said: str) -> str {
+    let out = ""
+    for c in said.chars() {
+        if out.len() >= REASON_BYTES { break }
+        if c >= 32 && c < 127 { out.push_byte(c.to_u8()) } else { out.push("?") }
+    }
+    out
+}
+
+priv fn Problem.words(p: Problem) -> str { plain("${p.r#type}: ${p.detail}") }
+
+priv fn read_as<T: std.Json>(answer: clients.Answer, what: str) -> T fails { AuthorityError } {
+    std.json.decode_bytes<T>(answer.body) catch { _ => fail AuthorityError { why: "the authority's $what cannot be read" } }
+}
+
+priv fn not_stopped(stop: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { AuthorityError } {
+    if stop.is_cancelled() { fail AuthorityError { why: "stopped" } }
+}
+
+priv fn asked(stop: std.tasks.CancelToken, what: str, move ask: clients.Ask) -> clients.Answer needs { clients.Web, std.tasks.Tasks } fails { AuthorityError } {
+    not_stopped(stop)?
+    clients.Web.ask(clients.Ask { limit_ms: ANSWER_MS, most_bytes: ANSWER_BYTES, ..move ask }) catch { e => fail AuthorityError { why: "the authority's $what: ${e.words()}" } }
+}
+
+priv fn fresh_nonce(talk: Talk) -> str needs { clients.Web, std.tasks.Tasks } fails { AuthorityError } {
+    let answer = asked(talk.stop, "nonce", clients.Ask { url: talk.directory.new_nonce.clone(), reads: ["replay-nonce"] })?
+    answer.header("replay-nonce") ?? fail AuthorityError { why: "the authority gave no nonce" }
+}
+
+/// A payload with the account's signature, as the authority takes everything.
+priv fn signed(talk: Talk, url: str, nonce: str, payload: str) -> str needs { openssl.Keys } fails { openssl.Error } {
+    // By hand: the key's half goes in as `thumbprint` has it, and only one of the two names is there.
+    let who = if talk.account.is_empty() { "\"jwk\":${public_key(talk.key)?}" } else { "\"kid\":${std.json.encode(talk.account)}" }
+    let head = url_safe(std.bytes.of_str("{\"alg\":\"ES256\",$who,\"nonce\":${std.json.encode(nonce)},\"url\":${std.json.encode(url)}}"))
+    let body = url_safe(std.bytes.of_str(payload))
+    let signature = openssl.sign(talk.key, std.bytes.of_str("$head.$body"))?
+    std.json.encode(Signed { r#protected: head, payload: body, signature: url_safe(signature) })
+}
+
+/// Sends a payload, or with an empty one asks for what is at `url`: the authority takes no question without a signature.
+/// Gives only an answer that says yes.
+priv fn post(mut talk: Talk, what: str, url: str, payload: str) -> clients.Answer needs { clients.Web, openssl.Keys, std.tasks.Tasks } fails { AuthorityError } {
+    for left in 0..NONCES {
+        let nonce = std.mem.take(mut talk.nonce)
+        if nonce.is_empty() { nonce = fresh_nonce(talk)? }
+        let body = signed(talk, url, nonce, payload) catch { e => fail no_key(e) }
+        let answer = asked(talk.stop, what, clients.Ask {
+            url: url.clone(), body: .Some(std.bytes.of_str(body).clone()), body_type: "application/jose+json",
+            reads: ["replay-nonce", "location", "retry-after"],
+        })?
+        talk.nonce = answer.header("replay-nonce") ?? ""
+        if answer.status >= 200 && answer.status <= 299 { return answer }
+        let problem = std.json.decode_bytes<Problem>(answer.body) catch { std.json.Bad => Problem {} }
+        if problem.r#type != "urn:ietf:params:acme:error:badNonce" || left + 1 == NONCES {
+            fail AuthorityError { why: "the authority's $what: HTTP ${answer.status} ${problem.words()}" }
+        }
+    }
+    fail AuthorityError { why: "the authority's $what: no nonce was taken" }
+}
+
+/// Waits as long as the last answer asks for, or fails when the order has taken too long.
+priv fn wait_after(talk: Talk, answer: clients.Answer) needs { std.sys.Clock, std.tasks.Tasks } fails { AuthorityError } {
+    // A date, which it may also be, counts as no wait named.
+    let named = std.num.parse_u64(answer.header("retry-after") ?? "") ?? LOOK_AGAIN_S
+    let wait = std.num.clamp(named, 1, LONGEST_WAIT_S)
+    if std.sys.Clock.now() + wait * 1_000_000_000 > talk.until { fail AuthorityError { why: "the authority took too long" } }
+    // A second at a time, to see whether to stop.
+    for _ in 0..wait {
+        not_stopped(talk.stop)?
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// Has the authority look at port 80, unless it still knows the host to be ours.
+priv fn prove(mut talk: Talk, url: str) needs { clients.Web, openssl.Keys, std.sys.Clock, std.tasks.Tasks } fails { AuthorityError } {
+    let answer = post(mut talk, "authorization", url, "")?
+    let told = false
+    loop {
+        let state = read_as<Authorization>(answer, "authorization")?
+        let found: Option<u64> = state.challenges.find_index({ c => c.r#type == "http-01" })
+        match state.status {
+            .Valid => return,
+            .Pending => {
+                let .Some(i) = found else { fail AuthorityError { why: "the authority does not look at port 80" } }
+                if !told { let _ = post(mut talk, "challenge", state.challenges[i].url, "{}")? }
+                told = true
+            },
+            _ => {
+                let why = if found is .Some(i) && state.challenges[i].error is .Some(p) { p.words() } else { "${state.status}" }
+                fail AuthorityError { why: "the authority does not take the host for ours: $why" }
+            },
+        }
+        wait_after(talk, answer)?
+        answer = post(mut talk, "authorization", url, "")?
+    }
+}
+
+/// Looks at the order until it is in none of the states of `passing`.
+priv fn settled_order(mut talk: Talk, url: str, passing: Vec<OrderState>) -> Order needs { clients.Web, openssl.Keys, std.sys.Clock, std.tasks.Tasks } fails { AuthorityError } {
+    loop {
+        let answer = post(mut talk, "order", url, "")?
+        let order = read_as<Order>(answer, "order")?
+        if order.status == .Invalid {
+            let why = if order.error is .Some(p) { p.words() } else { "no reason given" }
+            fail AuthorityError { why: "the order was refused: $why" }
+        }
+        if !passing.contains(order.status) { return order }
+        wait_after(talk, answer)?
+    }
+}
+
+/// A certificate for `host` from the authority whose directory is at `directory`, with those that lead to it, after a new
+/// key of its own: all in one PEM. Port 80 of the host has to answer with the `thumbprint` of `account_key` meanwhile. To
+/// ask is to agree to the authority's terms, as it is with Caddy. It gives up soon after `stop`.
+priv fn obtain(directory: str, host: str, account_key: str, stop: std.tasks.CancelToken) -> str needs { clients.Web, openssl.Keys, std.sys.Clock, std.tasks.Tasks } fails { AuthorityError } {
+    let listed = asked(stop, "directory", clients.Ask { url: directory.clone() })?
+    if listed.status != 200 { fail AuthorityError { why: "the authority's directory: HTTP ${listed.status}" } }
+    let talk = Talk { directory: read_as<Directory>(listed, "directory")?, key: account_key.clone(), until: std.sys.Clock.now() + ORDER_NS, stop }
+
+    // Gives the account of this key, which it makes only when there is none.
+    let url = talk.directory.new_account.clone()
+    let account = post(mut talk, "account", url, std.json.encode(AskAccount { terms_of_service_agreed: true }))?
+    talk.account = account.header("location") ?? fail AuthorityError { why: "the authority names no account" }
+
+    url = talk.directory.new_order.clone()
+    let ordered = post(mut talk, "order", url, std.json.encode(AskOrder { identifiers: [Name { r#type: "dns", value: host.clone() }] }))?
+    let at = ordered.header("location") ?? fail AuthorityError { why: "the authority does not say where the order is" }
+    for one in read_as<Order>(ordered, "order")?.authorizations { prove(mut talk, one)? }
+
+    let key = openssl.new_key() catch { e => fail no_key(e) }
+    let request = openssl.certificate_request(key, host) catch { e => fail no_key(e) }
+    let order = settled_order(mut talk, at, [.Pending])?
+    if order.status == .Ready {
+        let _ = post(mut talk, "certificate's order", order.finalize, std.json.encode(AskCertificate { csr: url_safe(request) }))?
+        order = settled_order(mut talk, at, [.Ready, .Processing])?
+    }
+    let from = order.certificate ?? fail AuthorityError { why: "the order is done and has no certificate" }
+    let chain = std.text.from_utf8_lossy(post(mut talk, "certificate", from, "")?.body)
+    let pem = "$key$chain"
+    if openssl.validity(pem, host) is .None { fail AuthorityError { why: "the authority's certificate is not the one asked for" } }
+    pem
+}

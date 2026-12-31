@@ -1,0 +1,333 @@
+/// The player: what each press, and each thing that happens to the sound, leads to. The phone's own player only does
+/// what `Player` asks of it. All of it runs on one thread, the phone's main one.
+namespace app
+
+/// How far the post that plays is loaded.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Loaded {
+    /// No post was chosen.
+    Nothing
+    /// Its loading broke off, and the next press of play starts it again.
+    Not
+    Loading
+    Ready
+}
+
+/// What the user wants of the sound.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Wish {
+    Rest
+    Play
+    /// To play, once another app has ended its own short sound.
+    Wait
+}
+
+/// The player between two events. Which post it is stands in the queue.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Playing {
+    pub loaded: Loaded
+    pub wish: Wish
+    /// Where to start once loaded.
+    pub from_ms: u64
+}
+
+/// The player when the app starts, and after the last post.
+pub const SILENT: Playing = Playing { loaded: .Nothing, wish: .Rest, from_ms: 0 }
+
+/// In C's form, as `android` hands it from one exported function to another.
+@repr(C, u32)
+@derive(std.Json, Copy, Eq, Show)
+pub enum Happening {
+    // The user's presses, on the screen, the notification, the lock screen or a headset.
+    Play
+    Pause
+    Toggle
+    Next
+    /// To the start of the post, or to the one before when it has only begun.
+    Previous
+    Back
+    Forward
+    Seek { ms: u64 }
+    Speed
+    // From the player.
+    Loaded
+    Ended
+    Broke
+    // From the rest of the phone.
+    /// Another app plays from now on.
+    Taken
+    /// Another app plays something short.
+    Borrowed
+    /// The short sound is over.
+    Returned
+    /// The headset went away, and the sound would come out loud.
+    Unplugged
+    /// The app was swiped away. What plays goes on, and what rests ends.
+    Left
+}
+
+/// A press on a screen or on the notification, in the words in which it goes to the player.
+pub fn order_of(what: Happening) -> str {
+    std.json.encode(what)
+}
+
+/// None for words that are no press.
+pub fn happening_of(order: str) -> Option<Happening> {
+    try { .Some(std.json.decode<Happening>(order)?) } catch { std.json.Bad => .None }
+}
+
+pub service Player {
+    /// Loads the post in place of any other. `Loaded` or `Broke` follows.
+    fn load(item: contract.Item)
+    /// Plays what is loaded, at so many percent of its own speed.
+    fn start(percent: u64)
+    fn pause()
+    fn seek(ms: u64)
+    fn position() -> u64
+    /// Takes the phone's sound from other apps and keeps the phone awake. False if it may not.
+    fn claim() -> bool
+    fn release()
+    /// Shows on the notification and the lock screen what plays, and whether it does.
+    fn show(item: contract.Item, playing: Playing, percent: u64)
+    /// Has the server learn that a post was heard.
+    fn report_heard(id: str)
+    /// Nothing is left to play: puts everything away.
+    fn finish()
+}
+
+/// Up to here a post has only begun.
+priv const BEGUN_MS: u64 = 3000
+
+/// How far Back and Forward go.
+priv const STEP_MS: u64 = 15000
+
+/// Sound that ends this far before its end broke off.
+priv const SLACK_MS: u64 = 5000
+
+priv const SPEEDS: [u64; 5] = [100, 125, 150, 175, 200]
+
+priv fn speed_file(files: str) -> str {
+    "$files/speed.json"
+}
+
+/// In percent.
+pub fn speed(files: str) -> u64 needs { std.sys.Fs } {
+    let percent = kept(speed_file(files), 100u64)
+    if (SPEEDS.find_index { one => one == percent }) is .Some(_) { percent } else { 100 }
+}
+
+priv fn faster(files: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = SPEEDS.find_index { one => one == speed(files) } ?? 0
+    let percent = SPEEDS[(at + 1) % SPEEDS.len()]
+    std.sys.Fs.write(speed_file(files), std.bytes.of_str(std.json.encode(percent)))?
+    percent
+}
+
+/// The post that plays, or that played last.
+pub fn current_item(files: str) -> Option<contract.Item> needs { std.sys.Fs } {
+    let .Some(id) = queue(files).current() else { return .None }
+    item_of(items(files), id)
+}
+
+pub fn item_of(items: Vec<contract.Item>, id: str) -> Option<contract.Item> {
+    for item in items {
+        if item.id == id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// Plays a post and then the rest of its scope. The post that plays already is paused instead, and goes on at the
+/// next press, which also says anew whether others follow.
+pub fn play_post(files: str, was: Playing, id: str, scope: Scope) -> Playing needs { Player, std.sys.Fs } fails { std.sys.IoError } {
+    let all = items(files)
+    let q = queue(files)
+    if was != SILENT && q.current() == .Some(id.clone()) {
+        if was.wish != .Play && q.is_alone != (scope == .Alone) {
+            keep_queue(files, queue_from(all, id, scope))?
+        }
+        return happen(files, was, .Toggle)?
+    }
+    let can_play = if item_of(all, id) is .Some(item) { item.status == .Done } else { false }
+    if !can_play {
+        return was
+    }
+    keep_queue(files, queue_from(all, id, scope))?
+    play_on(files, reload(files, Playing { loaded: .Not, wish: .Play, from_ms: 0 }))
+}
+
+/// What the player is after `what` happened to it.
+pub fn happen(files: str, was: Playing, what: Happening) -> Playing needs { Player, std.sys.Fs } fails { std.sys.IoError } {
+    // A button of a notification that was already going away.
+    if was == SILENT && !(what is .Play || what is .Toggle) {
+        return was
+    }
+    match what {
+        .Play => play_on(files, was)
+        .Pause => rest(files, was)
+        .Toggle => if was.wish == .Play { rest(files, was) } else { play_on(files, was) }
+        .Next => next(files, was)?
+        .Previous => previous(files, was)?
+        .Back => seek(files, was, minus(position(was), STEP_MS))
+        .Forward => seek(files, was, position(was) + STEP_MS)
+        .Seek { ms } => seek(files, was, ms)
+        .Speed => {
+            let percent = faster(files)?
+            // Setting the speed of a paused player would start it.
+            if was.loaded == .Ready && was.wish == .Play {
+                Player.start(percent)
+            }
+            shown(files, was)
+        }
+        .Loaded => {
+            if was.loaded != .Loading {
+                return was
+            }
+            if was.from_ms > 0 {
+                Player.seek(was.from_ms)
+            }
+            if was.wish == .Play {
+                Player.start(speed(files))
+            }
+            shown(files, Playing { loaded: .Ready, wish: was.wish, from_ms: 0 })
+        }
+        .Ended => ended(files, was)?
+        .Broke => broke(files, was)
+        .Taken => rest(files, was)
+        .Borrowed => {
+            if was.wish != .Play {
+                return was
+            }
+            hush(was)
+            shown(files, Playing { loaded: was.loaded, wish: .Wait, from_ms: was.from_ms })
+        }
+        .Returned => if was.wish == .Wait { play_on(files, was) } else { was }
+        .Unplugged => rest(files, was)
+        .Left => if was.wish == .Rest { over() } else { was }
+    }
+}
+
+priv fn minus(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+priv fn shown(files: str, playing: Playing) -> Playing needs { Player, std.sys.Fs } {
+    if current_item(files) is .Some(item) {
+        Player.show(item, playing, speed(files))
+    }
+    playing
+}
+
+priv fn position(was: Playing) -> u64 needs { Player } {
+    if was.loaded == .Ready { Player.position() } else { was.from_ms }
+}
+
+/// Loads the post at which the queue stands.
+priv fn reload(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } {
+    let .Some(item) = current_item(files) else { return SILENT }
+    Player.load(item)
+    Playing { loaded: .Loading, wish: was.wish, from_ms: was.from_ms }
+}
+
+/// Puts the player away.
+priv fn over() -> Playing needs { Player } {
+    Player.release()
+    Player.finish()
+    SILENT
+}
+
+priv fn play_on(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } {
+    let ready = if was.loaded == .Nothing || was.loaded == .Not { reload(files, was) } else { was }
+    if ready.loaded == .Nothing {
+        // The post it stood at is gone from the list.
+        return over()
+    }
+    // Shown first: Android gives the sound only to an app that is seen to play.
+    let playing = shown(files, Playing { loaded: ready.loaded, wish: .Play, from_ms: ready.from_ms })
+    if !Player.claim() {
+        Player.release()
+        return shown(files, Playing { loaded: ready.loaded, wish: .Rest, from_ms: ready.from_ms })
+    }
+    if ready.loaded == .Ready {
+        Player.start(speed(files))
+    }
+    playing
+}
+
+priv fn hush(was: Playing) needs { Player } {
+    if was.loaded == .Ready && was.wish == .Play {
+        Player.pause()
+    }
+}
+
+priv fn rest(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } {
+    if was.wish == .Rest {
+        return was
+    }
+    hush(was)
+    Player.release()
+    shown(files, Playing { loaded: was.loaded, wish: .Rest, from_ms: was.from_ms })
+}
+
+priv fn seek(files: str, was: Playing, ms: u64) -> Playing needs { Player, std.sys.Fs } {
+    if was.loaded == .Ready {
+        Player.seek(ms)
+        return shown(files, was)
+    }
+    shown(files, Playing { loaded: was.loaded, wish: was.wish, from_ms: ms })
+}
+
+/// Goes to the post at which `q` stands, and plays it if one plays now.
+priv fn go_to(files: str, was: Playing, q: Queue) -> Playing needs { Player, std.sys.Fs } fails { std.sys.IoError } {
+    keep_queue(files, q)?
+    let playing = reload(files, Playing { loaded: .Not, wish: was.wish, from_ms: 0 })
+    // The post before may be gone from the list.
+    if playing == SILENT { over() } else { shown(files, playing) }
+}
+
+/// The post after this one, which is not marked as heard. Nothing happens after the last.
+priv fn next(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(q) = queue(files).with_unheard(items(files)).next() else { return was }
+    go_to(files, was, q)?
+}
+
+priv fn previous(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } fails { std.sys.IoError } {
+    if position(was) <= BEGUN_MS && queue(files).previous() is .Some(q) {
+        return go_to(files, was, q)?
+    }
+    seek(files, was, 0)
+}
+
+priv fn ended(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } fails { std.sys.IoError } {
+    // The post may be gone from the list by now.
+    if current_item(files) is .Some(item) {
+        // When the network goes away, the player may say that the sound ended.
+        let whole_sec = item.duration_sec ?? 0
+        if (position(was) + SLACK_MS).to_i64() / 1000 < whole_sec {
+            return broke(files, was)
+        }
+        mark(files, item.id, true)?
+        Player.report_heard(item.id)
+    }
+    let .Some(q) = queue(files).with_unheard(items(files)).next() else { return over() }
+    go_to(files, was, q)?
+}
+
+/// Rests after something could not be written down, whatever the player was at.
+pub fn gave_up(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } {
+    hush(was)
+    broke(files, was)
+}
+
+/// Rests where it broke. The next press of play loads the post again and goes on from there.
+priv fn broke(files: str, was: Playing) -> Playing needs { Player, std.sys.Fs } {
+    let from_ms = position(was)
+    Player.release()
+    shown(files, Playing { loaded: .Not, wish: .Rest, from_ms })
+}
+
+/// How long the post is that plays, or 0 if that is not known.
+pub fn whole_sec(files: str) -> i64 needs { std.sys.Fs } {
+    if current_item(files) is .Some(item) { item.duration_sec ?? 0 } else { 0 }
+}

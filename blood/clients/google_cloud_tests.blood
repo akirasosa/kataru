@@ -1,0 +1,53 @@
+namespace clients
+
+priv fn authorization() -> Vec<(str, str)> { [("authorization", "Bearer tok")] }
+
+test "a secret of the VM's project is read as the VM" {
+    let asked = Exchange { url: "https://secretmanager.googleapis.com/v1/projects/proj/secrets/A%2FB/versions/latest:access", headers: authorization(), answer: "{\"name\":\"n\",\"payload\":{\"data\":\"c2VjcmV0\"}}" }
+    provide { Outside(asked) } { assert secret("A/B")? == "secret" }
+}
+
+test "an object is added only where there is none, and one already there is taken as added" {
+    let asked = Exchange {
+        url: "https://storage.googleapis.com/upload/storage/v1/b/b/o?uploadType=media&name=items%2Fa%2Farticle.md&ifGenerationMatch=0",
+        headers: authorization(), body: "本文", body_type: "text/markdown", answer: "{\"error\":\"no permission\"}",
+    }
+    for (status, added) in [(200u16, true), (412u16, true), (403u16, false)] {
+        asked.status = status
+        provide { Outside(asked.clone()) } {
+            let made = try add_object("b", "items/a/article.md", std.bytes.of_str("本文"), "text/markdown")
+            assert (made is .Ok(_)) == added
+            if made is .Err(e) { assert e.words() == "to keep items/a/article.md: HTTP 403: {\"error\":\"no permission\"}" }
+        }
+    }
+}
+
+test "a text is read aloud as the VM" {
+    let asked = Exchange {
+        url: "https://texttospeech.googleapis.com/v1/text:synthesize", headers: authorization(),
+        body: "{\"input\":{\"text\":\"原稿\"},\"voice\":{\"languageCode\":\"ja-JP\",\"name\":\"ja-JP-Chirp3-HD-Puck\"},\"audioConfig\":{\"audioEncoding\":\"OGG_OPUS\",\"speakingRate\":1.23}}",
+        answer: "{\"audioContent\":\"b2dn\"}", limit_ms: 180_000,
+    }
+    let voice = Voice { name: "ja-JP-Chirp3-HD-Puck", language: "ja-JP", rate: 1.23 }
+    provide { Outside(asked.clone()) } { assert speak("原稿", voice)? == std.bytes.of_str("ogg") }
+    for wrong in ["{}", "{\"audioContent\":\"?\"}", "{\"audioContent\":\"d2F2"] {
+        asked.answer = wrong.clone()
+        provide { Outside(asked.clone()) } { assert (try speak("原稿", voice)) == .Err(unread("speech")) }
+    }
+    asked.status = 400
+    provide { Outside(asked) } { assert (try speak("原稿", voice)) is .Err(_) }
+}
+
+test "a message goes to a phone, and tells when the phone is gone" {
+    let asked = Exchange {
+        url: "https://fcm.googleapis.com/v1/projects/proj/messages:send", headers: authorization(),
+        body: "{\"message\":{\"token\":\"device\",\"data\":{\"id\":\"x\"},\"android\":{\"priority\":\"high\"}}}",
+    }
+    let data: Map<str, str> = Map.new()
+    data.insert("id", "x")
+    provide { Outside(asked.clone()) } { assert notify("device", data)? }
+    asked.status = 404
+    provide { Outside(asked.clone()) } { assert !notify("device", data)? }
+    asked.status = 500
+    provide { Outside(asked) } { assert (try notify("device", data)) is .Err(_) }
+}

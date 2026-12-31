@@ -1,0 +1,351 @@
+namespace server
+
+priv const RUST: str = "https://www.rust-lang.org/news"
+priv const VERGE: str = "https://www.theverge.com/agent?a=1&b=2"
+priv const PASTA: str = "https://cooking.example/pasta"
+priv const CLAY: str = "https://lab.example/clay"
+priv const LAUNCH: str = "https://space.example/launch"
+/// The best-scoring, from before the evening.
+priv const AGENT: str = "https://agent.example/"
+
+/// An app at the time of the news, with two examples of what the user sent.
+priv fn picking_app() -> App needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/pick")?
+    std.sys.Fs.write("/repo/pick/examples.json", std.bytes.of_str("[{\"url\":\"e1\",\"author\":\"x\",\"text\":\"a coding agent\"},{\"url\":\"e2\",\"author\":\"y\",\"text\":\"rust compiler news\"}]"))?
+    clock_at(PICK_NOW_NS)
+    open_app(Config { port: 1, data: "/data" }, test_keys())?
+}
+
+priv fn counts(similar: u64, surprise: u64) -> Picking { Picking { examples: .Some("/repo/pick/examples.json"), similar, surprise, hour: 6 } }
+
+/// Puts what the user sent in the app, so many hours ago.
+priv fn has(app: App, texts: [str], hours: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { store.Error } {
+    clock_at(PICK_NOW_NS - hours * HOUR_NS)
+    for i in 0..texts.len() {
+        let id = queued(app, "$i")?
+        app.stored() { mut db => try store.set_source(mut db, id, contract.Source { author: "x", text: texts[i].clone() }) }?
+    }
+    clock_at(PICK_NOW_NS)
+}
+
+priv fn chosen_urls(choice: Choice) -> Vec<str> { choice.chosen.map { c => c.url.clone() } }
+
+/// The items picked, the URL of each and why.
+priv fn picked_items(app: App) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let all: Vec<str> = []
+    app.stored() { mut db => try store.each_item(mut db) { item => if item.picked is .Some(why) { all.push("${item.url} $why") } } }?
+    all.sort()
+    all
+}
+
+priv fn left_urls(app: App) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    app.stored() { mut db => try store.candidates(mut db) }?.map { c => c.url.clone() }
+}
+
+test "the best of what the user has not seen is queued, and a surprise, and none of it again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        pick(app, counts(2, 1))?
+        // The day before's agent story scores best, but the user has likely seen it.
+        let first: Vec<str> = ["$PASTA Pick.Surprise", "$RUST Pick.Similar", "$VERGE Pick.Similar"]
+        assert picked_items(app)? == first
+        assert app.queued.recv_timeout(0) is .Ok(_)
+        let ids: Vec<str> = []
+        app.stored() { mut db => try store.each_item(mut db) { item =>
+            ids.push(item.id.clone())
+            if item.url == VERGE { assert item.source == .Some(contract.Source { author: "theverge.com", text: "Startup ships a coding agent for teams (Jane Doe/The Verge) (theverge.com) — It reviews its own pull requests." }) }
+        } }?
+        // Deleted from the app, they are remembered all the same.
+        for id in ids { app.stored() { mut db => try store.remove_item(mut db, app.items_dir, id) }? }
+        let before = Asked.seen()
+        assert before.contains("embed @a: $ON_X\n") && before.contains("embed x: a coding agent\n")
+        pick(app, counts(2, 1))?
+        for one in picked_items(app)? { assert !first.contains(one) }
+        // A text that is met again keeps its vector.
+        let after = Asked.seen()
+        assert !after.contains("embed @a: $ON_X\n") && !after.contains("embed x: a coding agent\n")
+    }
+}
+
+test "what else came out overnight is left as candidates, best first, whenever the user last sent something" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        has(app, [""], 0)?
+        pick(app, counts(1, 0))?
+        assert picked_items(app)? == ["$AGENT Pick.Similar"]
+        assert left_urls(app)? == [RUST, VERGE, PASTA, CLAY, LAUNCH]
+        let second = app.stored() { mut db => try store.candidates(mut db) }?[1].clone()
+        assert second.title == "Startup ships a coding agent for teams (Jane Doe/The Verge)" && second.author == "theverge.com"
+    }
+}
+
+test "the candidates are neither what was queued nor what repeats a story, and go when nothing comes out" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        provide { Outside("rust 2.0 is out", [], .ByName) } {
+            pick(app, counts(2, 1))?
+            let left = left_urls(app)?
+            assert !left.is_empty() && !left.contains(RUST)
+            for item in picked_items(app)? { assert !left.contains(item.split(" ")[0]) }
+        }
+        let down: Vec<(str, str)> = [("hn.algolia.com", ""), ("www.techmeme.com", ""), ("openai.com", "")]
+        provide { Outside(ON_X, down, .ByName) } {
+            assert trial(app, counts(2, 1))? == "" && !left_urls(app)?.is_empty()
+            pick(app, counts(2, 1))?
+            assert picked_items(app)?.len() == 3 && left_urls(app)?.is_empty()
+        }
+    }
+}
+
+test "what the user has likely seen fills up the picks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        let all = chosen_urls(choose(app, counts(10, 0))?)
+        assert all.len() == 6 && all[5] == AGENT
+        // Tried again later the same day, it reaches back to the same evening.
+        clock_at(PICK_NOW_NS + 3 * HOUR_NS)
+        assert chosen_urls(choose(app, counts(10, 0))?)[4..] == [LAUNCH, AGENT]
+        // The space launch came out an hour before the user last sent something.
+        has(app, [""], 11)?
+        assert chosen_urls(choose(app, counts(10, 0))?)[4..] == [AGENT, LAUNCH]
+    }
+}
+
+test "the evening is the last one with a night after it" {
+    // In UTC, 9 hours behind Japan.
+    for (now, evening) in [("2026-12-15T21:00:00Z", "2026-12-15T12:00:00"), ("2026-12-15T20:59:59Z", "2026-12-14T12:00:00"), ("2026-12-16T06:00:00Z", "2026-12-15T12:00:00"), ("2026-12-16T20:59:59Z", "2026-12-15T12:00:00")] {
+        assert "$now ${text.stamp_of(evening_before(std.time.parse_rfc3339(now)?.ns, 6, 9 * HOUR_NS))}" == "$now $evening+00:00"
+    }
+    // A pick at 5:00 in New York's winter.
+    assert text.stamp_of(evening_before(std.time.parse_rfc3339("2026-12-15T10:00:00Z")?.ns, 5, -5 * HOUR_NS)) == "2026-12-15T01:00:00+00:00"
+}
+
+test "without examples and before anything was sent, the pick goes by popularity" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        let choice = choose(app, Picking { examples: .None, ..counts(2, 1) })?
+        assert choice.chosen.len() == 2 && choice.weighed.all({ w => w.likeness == 0.0 })
+    }
+}
+
+test "a post in the app is known however it is linked" {
+    let hits = "{\"hits\":[${story("one", "\"https://twitter.com/a/status/0\"", 100, 1)},${story("two", "\"https://x.com/b/status/78\"", 100, 1)}]}"
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [("hn.algolia.com", hits)], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        has(app, ["a post the user sent"], 72)?
+        let posts: Vec<str> = []
+        for c in choose(app, counts(10, 0))?.chosen { if c.status_id is .Some(id) { posts.push(id.clone()) } }
+        assert posts == ["78"]
+    }
+}
+
+test "a story told before is passed over, but not one that is only near" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        provide { Outside("rust 2.0 is out", [], .ByName) } {
+            let chosen = chosen_urls(choose(app, counts(2, 1))?)
+            assert chosen.len() == 3 && !chosen.contains(RUST)
+        }
+        provide { Outside(ON_X, [], .ByName) } {
+            has(app, ["rust borrow checker tips"], 72)?
+            assert chosen_urls(choose(app, counts(2, 1))?).contains(RUST)
+            // By the title of its article too.
+            let first: Vec<str> = []
+            app.stored() { mut db => try store.each_item(mut db) { item => first.push(item.id.clone()) } }?
+            let _ = app.stored() { mut db => try store.complete(mut db, first[0], "rust 2.0 の新機能", .None) }?
+            assert !chosen_urls(choose(app, counts(2, 1))?).contains(RUST)
+        }
+    }
+}
+
+test "the judge is asked about each pair once, and closeness decides alone when it fails or was asked enough" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        has(app, ["cooking in a clay pot"], 72)?
+        provide { Outside(ON_X, [], .ByName) } {
+            assert !chosen_urls(choose(app, counts(10, 1))?).contains(CLAY)
+            // The clay pot post, the pasta, and the two agent stories.
+            assert Asked.seen().split("judge ").len() - 1 == 3
+        }
+        provide { Outside(ON_X, [], .Fails) } {
+            let chosen = chosen_urls(choose(app, counts(2, 1))?)
+            assert !chosen.is_empty() && !chosen.contains(PASTA) && !chosen.contains(CLAY)
+            assert Asked.seen().split("judge ").len() - 1 == 1
+        }
+        for (likely, same) in [(0.7f64, true), (0.69, false)] {
+            provide { Outside(ON_X, [], .Always(likely)) } { assert was_told(mut Judge {}, "g", "a", [Near { closeness: 0.7, words: "b" }]) == same }
+        }
+        provide { Outside(ON_X, [], .Always(0.0)) } {
+            let judge = Judge {}
+            let near = [Near { closeness: SAME_WITHOUT_JUDGE, words: "b" }]
+            for i in 0..JUDGEMENTS { assert !was_told(mut judge, "g", "$i", near) }
+            assert was_told(mut judge, "g", "one more", near) && !was_told(mut judge, "g", "0", near)
+            assert !was_told(mut judge, "g", "one more", [Near { closeness: 0.74, words: "b" }])
+        }
+    }
+}
+
+test "a trial tells what it weighed and changes nothing, and what the user sent from the app counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        let told = trial(app, counts(2, 1))?.split("\n")
+        assert told.len() == 6 + 3 + 1
+        for i in 0..5 { assert told[i].starts_with("* ") }
+        assert told[5].starts_with("  ") && told[5].ends_with(" hn A coding agent that runs its own tests (agent.example)")
+        assert told[8] == "surprise: $PASTA"
+        assert picked_items(app)?.is_empty() && left_urls(app)?.is_empty() && (app.stored() { mut db => try store.recent_picks(mut db) })?.is_empty()
+        has(app, ["space telescopes", "space probes", "space stations", "space food", "space suits"], 72)?
+        let likeness: Map<str, f64> = Map.new()
+        for w in choose(app, counts(2, 1))?.weighed { likeness.insert(w.news.page.url.clone(), w.likeness) }
+        assert (likeness.lookup(LAUNCH) ?? 0.0) > (likeness.lookup(AGENT) ?? 9.0)
+    }
+}
+
+test "a pick that takes too long, or lacks its examples or Gemini, queues nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        provide { Quota(0) } { assert (try pick(app, counts(2, 1))) is .Err(_) }
+        assert (try pick(app, Picking { examples: .Some("/nowhere"), ..counts(2, 1) })) is .Err(_)
+        std.sys.Fs.write("/repo/pick/examples.json", std.bytes.of_str("{"))?
+        assert (try pick(app, counts(2, 1))) == .Err(PickError { why: "the examples could not be read" })
+        assert picked_items(app)?.is_empty() && left_urls(app)?.is_empty()
+    }
+}
+
+/// The outside where what has `part` in its URL takes so many seconds more.
+priv layer SlowAt(part: str, seconds: i64): clients.Web needs { clients.Web, std.sys.Clock } {
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        if ask.url.contains(part) { std.sys.Clock.sleep(std.time.seconds(seconds)) }
+        clients.Web.ask(ask)?
+    }
+}
+
+/// The outside where Gemini embeds so many more times, and then says why it does not in many words.
+priv layer Quota(times: u64): clients.Web needs { clients.Web } {
+    let left: Shared<Mutex<u64>> = Shared.new_mutex(times)
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        if ask.url.contains("batchEmbed") {
+            let is_used = left.with_mutex { mut n => if n == 0 { true } else { n -= 1; false } }
+            if is_used { return clients.Answer { status: 429, body: std.bytes.of_str("{\"error\":{\"message\":\"${std.text.repeat("x", 400)}\"}}") } }
+        }
+        clients.Web.ask(ask)?
+    }
+}
+
+test "a pick stops at its time wherever it hangs" {
+    let days = ""
+    for i in 0..5 { days.push("<time datetime=\"${ago(1)}\">x</time><a href=\"/p/ainews-$i\">") }
+    let many = [("www.latent.space", links_to_posts(MOST_POSTS)), ("news.smol.ai", days)]
+    for (part, seconds) in [("fxtwitter", 60i64), ("rss", 700), ("latent.space", 700), ("batchEmbed", 1_900), ("decisions", 1_900)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, many.to_vec(), .ByName) } {
+            let app = picking_app()?
+            defer app_closed(move app)
+            has(app, ["cooking in a clay pot"], 72)?
+            provide { SlowAt(part, seconds) } { assert "$part ${(try pick(app, counts(10, 1))) == .Err(PickError { why: "took too long" })}" == "$part true" }
+            // No more than an answer or two past its half hour.
+            let took = (std.sys.Clock.wall().ns - PICK_NOW_NS) / 1_000_000_000
+            assert "$part ${took >= 1_800 && took <= 1_800 + 2 * seconds}" == "$part true"
+            assert picked_items(app)?.is_empty() && left_urls(app)?.is_empty()
+        }
+    }
+}
+
+test "many texts are embedded in parts, and a pick that fails between them keeps what it has" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        let kept: Vec<str> = []
+        for i in 0..250 { kept.push("{\"url\":\"e$i\",\"author\":\"x\",\"text\":\"coding agent $i\"}") }
+        std.sys.Fs.write("/repo/pick/examples.json", std.bytes.of_str("[${std.text.join(kept, ",")}]"))?
+        provide { Quota(2) } { assert (try pick(app, counts(2, 1))) is .Err(_) }
+        assert Asked.seen().split("embed x: coding agent").len() - 1 == 200
+        pick(app, counts(2, 1))?
+        assert Asked.seen().split("embed x: coding agent").len() - 1 == 50
+        assert picked_items(app)?.len() == 3
+    }
+}
+
+test "the surprise is the most popular of what is unlike what the user sends" {
+    let hits: Vec<str> = [
+        story("Rust one", "\"https://a.example/1\"", 5_000, 1), story("Rust two", "\"https://a.example/2\"", 40, 1), story("Rust three", "\"https://a.example/3\"", 40, 1),
+        story("Cooking", "\"https://a.example/cooking\"", 1_000, 1), story("Cooking in space with rust", "\"https://a.example/near\"", 900, 1),
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [("hn.algolia.com", "{\"hits\":[${std.text.join(hits, ",")}]}"), ("www.techmeme.com", ""), ("openai.com", "")], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        let choice = choose(app, counts(0, 1))?
+        assert chosen_urls(choice) == ["https://a.example/cooking"]
+        // The one that scores better is unlike it too, but less popular.
+        assert choice.weighed[4].likeness < 0.0 && choice.weighed[4].score > choice.weighed[3].score
+    }
+}
+
+test "a pick deleted from the app is still told, and picks are not what the user sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        provide { Outside(ON_X, [], .ByName) } {
+            pick(app, counts(2, 1))?
+            // Queued only now, they do not make the night's news seen.
+            assert choose(app, counts(2, 1))?.weighed.any { w => w.unseen }
+        }
+        let ids: Vec<str> = []
+        app.stored() { mut db => try store.each_item(mut db) { item => ids.push(item.id.clone()) } }?
+        for id in ids { app.stored() { mut db => try store.remove_item(mut db, app.items_dir, id) }? }
+        let again = "{\"hits\":[${story("Rust 2.0 is here", "\"https://other.example/rust\"", 900, 1)},${story("Space food", "\"https://other.example/food\"", 90, 1)}]}"
+        provide { Outside(ON_X, [("hn.algolia.com", again)], .ByName) } {
+            let chosen = chosen_urls(choose(app, counts(10, 0))?)
+            assert chosen.contains("https://other.example/food") && !chosen.contains("https://other.example/rust")
+        }
+    }
+}
+
+test "the vectors kept are those the next pick needs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        for _ in 0..2 {
+            pick(app, counts(1, 0))?
+            let kept = app.stored() { mut db => try store.embedded_hashes(mut db, PICKS) }?
+            assert kept.contains(hash_of("x: a coding agent")) && kept.contains(hash_of("@a: $ON_X"))
+            let recent = app.stored() { mut db => try store.recent_picks(mut db) }?
+            for r in recent { assert kept.contains(hash_of(r.1)) }
+            let left = app.stored() { mut db => try store.candidates(mut db) }?
+            for c in left { assert !kept.contains(hash_of(c.text)) }
+        }
+        assert (app.stored() { mut db => try store.recent_picks(mut db) })?.len() == 2
+    }
+}
+
+test "a trial shows no control characters" {
+    let hits = "{\"hits\":[${story("Rust\\u001b[2J\\u009b", "\"https://a.example/\"", 100, 1)}]}"
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [("hn.algolia.com", hits)], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        let told = trial(app, counts(2, 1))?
+        assert told.contains(" hn Rust [2J  (a.example)\n") && !told.contains("\u{1b}")
+    }
+}
+
+test "a text the user sent twice counts twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        assert choose(app, counts(1, 0))?.weighed[0].nearest.len() == 2
+        has(app, ["space food"], 72)?
+        assert choose(app, counts(1, 0))?.weighed[0].nearest.len() == 3
+        let again = queued(app, "900")?
+        app.stored() { mut db => try store.set_source(mut db, again, contract.Source { author: "x", text: "space food" }) }?
+        assert choose(app, counts(1, 0))?.weighed[0].nearest.len() == 4
+    }
+}

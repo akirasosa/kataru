@@ -1,0 +1,151 @@
+/// One question to the outside and its answer. All that goes out goes through here: to addresses of this machine and
+/// its network nothing goes but what says it is meant for them, and nothing goes in cleartext.
+namespace clients
+
+pub struct Ask {
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    /// Sent with POST when there is one.
+    pub body: Option<Vec<u8>> = .None
+    pub body_type: str = "application/json"
+    pub limit_ms: u64 = 60_000
+    /// The largest answer read: the VM has 1 GB of memory.
+    pub most_bytes: u64 = 8_388_608
+    /// Lets the question go to a private address, and in cleartext: to Google's metadata server, and to a speech server.
+    pub in_cleartext: bool = false
+    /// The headers of the answer that are read, in small letters. No other is told.
+    pub reads: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Answer {
+    pub status: u16
+    pub body: Vec<u8>
+    pub headers: Vec<(str, str)> = []
+}
+
+/// A header the question said it reads.
+pub fn Answer.header(answer: Answer, name: str) -> Option<str> {
+    for h in answer.headers { if h.0 == name { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// Why there was no answer. It never quotes what was asked, which may hold a search or a key.
+@derive(Eq, Show, Copy)
+pub enum Web.Error {
+    NotReached
+    TookTooLong
+    TooLarge
+    /// What was asked may not be sent: a URL or a header that is none, or cleartext.
+    NotSent
+    Unreadable
+}
+
+pub fn Web.Error.words(why: Web.Error) -> str {
+    match why {
+        .NotReached => "not reached",
+        .TookTooLong => "took too long",
+        .TooLarge => "the answer is too large",
+        .NotSent => "may not be sent",
+        .Unreadable => "the answer could not be read",
+    }
+}
+
+/// Shareable, for a search asks its judge about several articles at once.
+pub shareable service Web {
+    /// Answers with any status. A page that has moved is followed.
+    fn ask(ask: Ask) -> Answer from {} fails { Web.Error }
+}
+
+/// What the free APIs read here are told of who asks.
+priv const USER_AGENT: str = "kataru (personal reading list)"
+
+/// How often a page may have moved.
+priv const HOPS: u64 = 5
+
+priv fn no_answer(e: http.ClientError) -> Web.Error {
+    match e {
+        .Request { kind: .Timeout, .. } => .TookTooLong,
+        .Request { kind: .InvalidUrl, .. } | .Request { kind: .InvalidHeader, .. } | .Request { kind: .Insecure, .. } => .NotSent,
+        .Response { kind: .BodyTooLarge, .. } => .TooLarge,
+        .Response => .Unreadable,
+        _ => .NotReached,
+    }
+}
+
+priv enum Step {
+    Answered(Answer)
+    /// To where the page has moved.
+    Moved(str)
+}
+
+priv fn step(ask: Ask, url: str, left_ms: u64) -> Step from {}
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Web.Error }
+{
+    let request = http.ClientRequest.get(url)
+    if ask.body is .Some(bytes) { request = http.ClientRequest.post(url).with_bytes_body(bytes.clone()) }
+    let headers = ask.headers.clone()
+    headers.push(("user-agent", USER_AGENT))
+    if ask.body is .Some(_) { headers.push(("content-type", ask.body_type.clone())) }
+    for h in headers { request = request.with_header(h.0, h.1) catch { _ => fail .NotSent } }
+    request = request.with_timeout(http.ClientTimeout { connect_ms: std.num.min<u64>(left_ms, 10_000), headers_ms: left_ms, total_ms: left_ms, idle_ms: left_ms })
+    let config = http.StreamConfig { allow_http: ask.in_cleartext, allow_private_ips: ask.in_cleartext, max_body_bytes: .Some(ask.most_bytes) }
+    let answer = http.HttpStream.open(request, config) catch {
+        // Told at once when the answer says it is larger than wanted.
+        http.ClientError.Response { status, kind: .BodyTooLarge, .. } if !is_success(status) => return .Answered(Answer { status, body: [] }),
+        e => fail no_answer(e),
+    }
+    defer http.HttpStream.close(move answer)
+    // Only a bare question is asked anew elsewhere: a key goes to nobody but whom it is for.
+    if answer.is_redirect() && ask.body is .None && ask.headers.is_empty() {
+        if answer.header("location") is .Some(to) { return .Moved(to) }
+    }
+    let status = answer.status()
+    let headers: Vec<(str, str)> = []
+    for name in ask.reads { if answer.header(name) is .Some(value) { headers.push((name.clone(), value)) } }
+    let body: Vec<u8> = match (try answer.read_all_bytes()) {
+        .Ok(all) => all,
+        .Err(e) => {
+            // A refusal is one whatever comes of its body.
+            if !is_success(status) { return .Answered(Answer { status, body: [], headers }) }
+            let why = no_answer(e)
+            // Who has answered so far was reached.
+            fail if why == .NotReached { Web.Error.Unreadable } else { why }
+        },
+    }
+    .Answered(Answer { status, body, headers })
+}
+
+priv fn is_success(status: u16) -> bool { status >= 200 && status <= 299 }
+
+/// `url` with what only a browser's address bar takes, such as Japanese, written as a URL has it.
+priv fn escaped(url: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in url.chars() {
+        let one = url[at..at + text.char_len(c)]
+        at += one.len()
+        if c == 32 || c >= 128 || "\"<>\\^`{|}".contains(one) { std.enc.push_percent(mut out, one, .Component) } else { out.push(one) }
+    }
+    out
+}
+
+/// Asks over the network, with the TLS that is provided. No layer of `Web`, for those are shared between threads, and
+/// `http.Tls` cannot be: who provides `Web` provides a TLS for each question.
+pub fn ask_network(ask: Ask) -> Answer from {} needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Web.Error } {
+    let until = http.read_deadline(std.sys.Clock.now(), ask.limit_ms)
+    let url = escaped(ask.url)
+    for _ in 0..=HOPS {
+        let left_ms = std.u64.saturating_sub(until, std.sys.Clock.now()) / 1_000_000
+        if left_ms == 0 { fail .TookTooLong }
+        match step(ask, url, left_ms)? {
+            .Answered(answer) => return answer,
+            .Moved(to) => {
+                let base = http.parse_url(url) catch { _ => fail .NotSent }
+                let next = http.resolve_location(base, escaped(to)) catch { _ => fail .Unreadable }
+                url = http.url_text(next)
+            },
+        }
+    }
+    fail .NotReached
+}

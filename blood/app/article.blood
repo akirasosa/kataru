@@ -1,0 +1,26 @@
+/// The page of an article, as the server drew it, in the colours of the app around it.
+namespace app
+
+/// `colors` are the page's own names for its colours, each with the red, green and blue to show it in. They come
+/// after what the page says itself, and so take the place of its light and its dark ones.
+pub fn in_colors(html: str, colors: Vec<(str, u64)>) -> str {
+    let end = "</head>"
+    let .Ok(at) = (try std.text.find(html, end)) else { return html.clone() }
+    let rules = ""
+    for (name, rgb) in colors {
+        rules.push("--$name: #${hex(rgb)}; ")
+    }
+    "${html[..at]}<style>:root { $rules}</style>${html[at..]}"
+}
+
+priv const DIGITS: str = "0123456789abcdef"
+
+/// The last six digits: Android puts how opaque the colour is before them.
+priv fn hex(rgb: u64) -> str {
+    let out = ""
+    for i in 0..6u64 {
+        let digit = (rgb >> (20 - 4 * i)) & 15
+        out.push(DIGITS[digit..digit + 1])
+    }
+    out
+}

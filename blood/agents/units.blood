@@ -1,0 +1,143 @@
+/// Commands as a user of their own, each in the systemd unit deploy/vm/kataru-agent@.service, named after its folder.
+/// systemd ends what a command started when it ends, or when this server does, but not what the command had its user's
+/// own systemd start.
+namespace agents
+
+/// How much is read of what a unit says of its end.
+priv const ENDED_BYTES: u64 = 1_024
+
+/// How long systemd has to stop a unit; it kills what is left after 30 s itself.
+priv const STOP_S: u64 = 120
+
+/// How long systemd has to take the word that a unit is to be stopped.
+priv const ASK_S: u64 = 5
+
+/// While its command runs, a folder is shared with the agents' group, which its files go to.
+priv const SHARED: u32 = 0o2770
+
+/// Before and after, it is the server's alone. A process of the agents' user may outlive its unit, in a login or a
+/// service of that user, and could swap a file for a link between the server's look at it and its use.
+priv const CLOSED: u32 = 0o2700
+
+priv fn set_mode(folder: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(folder, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Closes the folders of the runs in `runs`: a server that stopped in the middle of a run left its folder open. systemd
+/// has ended that run before this one. Gives those that could not be closed.
+pub fn close_folders(runs: str) -> Vec<str> needs { std.sys.Fs } {
+    let open: Vec<str> = []
+    let there: Vec<std.sys.DirEntry> = std.sys.Fs.list(runs) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return open,
+        std.sys.IoError => return [runs.clone()],
+    }
+    for entry in there {
+        if entry.kind == .Dir && (try set_mode("$runs/${entry.name}", CLOSED)) is .Err(_) { open.push(entry.name.clone()) }
+    }
+    open
+}
+
+/// Has systemd do one thing, and waits for it.
+priv fn systemctl(path: str, args: [str], limit_s: u64, stop: std.tasks.CancelToken) -> Waited needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let words: Vec<str> = [found_in(path, "systemctl") ?? fail std.sys.io(.NotFound, "systemctl"), "--no-ask-password"]
+    for a in args { words.push(a.clone()) }
+    let cmd = std.sys.argv_command(words)
+    cmd.env = .Some(["PATH=$path"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, options)?
+    defer child.abort()
+    wait_for(mut child, limit_s, stop)?
+}
+
+/// How the unit's command ended, as systemd tells its last step: "exited 0" or "killed TERM".
+priv fn read_ended(text: str) -> Option<Ended> {
+    let words = text.trim().split(" ")
+    if words.len() != 2 { return .None }
+    match words[0] {
+        "exited" => {
+            let code: Option<i64> = try std.num.parse_i64(words[1])
+            if code is .Some(n) { .Some(.Code(n)) } else { .None }
+        },
+        "killed" | "dumped" => {
+            // The agent can write this file too, so only a name that is a signal's goes on to be told.
+            for n in 1u8..32 { if signal_name(n) == "SIG${words[1]}" { return .Some(.Signal(signal_name(n))) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Leaves the command in the folder for deploy/vm/run-agent: the files that take its output, then its words.
+priv fn leave_command(folder: str, command: [str], out: str, err: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for left in [".ended", ".command"] { if std.sys.Fs.exists("$folder/$left")? { std.sys.Fs.remove_tree("$folder/$left")? } }
+    let words = "$out\0$err\0"
+    for word in command { words.push("$word\0") }
+    write_shared("$folder/.command", words)?
+}
+
+/// Writes a file that the agents' group may read: `std.sys.Fs.write` makes it for the server alone.
+pub fn write_shared(path: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(words))?
+}
+
+/// Runs the unit to its end with the folder open to it. None when its command is to be told by what the unit left.
+priv fn run_unit(path: str, unit: str, folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> Option<Ended> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    set_mode(folder, SHARED)?
+    let waited = try systemctl(path, ["start", unit.clone()], limit_s, stop)
+    if waited is .Ok(.CalledOff) {
+        // Not waited for: while this server stops, systemd holds the unit's stop back until it has. The folder stays open,
+        // for the unit still has to hand over what the agent made.
+        // The unit of the server stops what this fails to.
+        systemctl(path, ["stop", "--no-block", unit.clone()], ASK_S, never.token()) catch { std.sys.IoError => .TimedOut }
+        return .Some(.CalledOff)
+    }
+    let ended = if waited is .Ok(.TimedOut) { try systemctl(path, ["stop", unit.clone()], STOP_S, never.token()) } else { waited }
+    set_mode(folder, CLOSED)?
+    let _ = ended?
+    if waited is .Ok(.TimedOut) { .Some(.TimedOut) } else { .None }
+}
+
+priv fn run_as_unit(path: str, command: [str], folder: str, out: str, err: str, limit_s: u64, stop: std.tasks.CancelToken) -> Ended needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let name = folder[(std.text.rfind(folder, "/") catch { NotFound {} => 0 }) + 1..]
+    let unit = "kataru-agent@$name.service"
+    let stopped: Option<Ended> = {
+        set_mode(folder, CLOSED)?
+        leave_command(folder, command, out, err)?
+        run_unit(path, unit, folder, limit_s, stop)?
+    } catch { e => fail not_run(command, e) }
+    if stopped is .Some(how) { return how.clone() }
+    let ended = read_ended(read_left("$folder/.ended", ENDED_BYTES) ?? "") ?? fail .Failed { command: briefly(command), why: "$unit did not run" }
+    if ended == .Code(NOT_FOUND) { fail .Missing { command: command[0].clone() } }
+    ended
+}
+
+pub layer Commands.Units(path: str): Commands needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn run(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> Ended fails { Error } {
+        let log = "$folder/${command[0]}.log"
+        run_as_unit(path, command, folder, log, log, limit_s, stop)?
+    }
+    fn print(command: [str], folder: str, limit_s: u64, stop: std.tasks.CancelToken) -> Ended fails { Error } {
+        run_as_unit(path, command, folder, "$folder/out", "$folder/err", limit_s, stop)?
+    }
+    /// By a unit of its own, deploy/vm/kataru-agent-restart@.service: the server may start that and not reach the services
+    /// of another user.
+    fn restart(service: str, _folder: str, stop: std.tasks.CancelToken) -> Ended fails { Error } {
+        let command = ["systemctl", "start", "kataru-agent-restart@$service"]
+        let waited = systemctl(path, command[1..], RESTART_S, stop) catch { e => fail not_run(command, e) }
+        match waited {
+            .Exit(.Code { code }) => .Code(code.to_i64()),
+            .Exit(_) => .Signal("a signal"),
+            .TimedOut => .TimedOut,
+            .CalledOff => .CalledOff,
+        }
+    }
+}

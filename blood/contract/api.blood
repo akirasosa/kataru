@@ -1,0 +1,82 @@
+/// The bodies of the API's requests and answers. A phone may have an older app, so what it reads stays.
+namespace contract
+
+/// The answer to GET /api/items: newest first.
+@derive(std.Json, Eq, Show)
+pub struct Items { pub items: Vec<Item> }
+
+/// What the daily pick found and did not choose.
+@derive(std.Json, Eq, Show)
+pub struct Candidate {
+    pub url: str
+    pub title: str
+    pub author: str
+}
+
+/// The answer to GET /api/candidates: best first, less what is an item by now.
+@derive(std.Json, Eq, Show)
+pub struct Candidates { pub candidates: Vec<Candidate> }
+
+@derive(std.Json, Eq, Show)
+pub struct Hit {
+    pub id: str
+    pub score: f64
+}
+
+/// The answer to GET /api/search: best first.
+@derive(std.Json, Eq, Show)
+pub struct Hits { pub results: Vec<Hit> }
+
+/// `agent` is who runs the model, agy or codex, which the app groups the models by.
+@derive(std.Json, Eq, Show)
+pub struct Model {
+    pub id: str
+    pub agent: str
+    pub name: str
+    pub effort: Option<str>
+}
+
+/// The answer to GET /api/settings.
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    pub model: str
+    pub models: Vec<Model>
+    pub agy_version: Option<str>
+    pub agy_checked_at: Option<str>
+    pub agy_update_error: Option<str>
+}
+
+/// The body of POST /api/items: any text that holds the URL of an X post.
+@derive(std.Json, Eq, Show)
+pub struct Submission { pub text: str }
+
+/// The body of POST /api/items/<id>.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Update {
+    @std.Json(omit_empty: true)
+    pub listened: Option<bool>
+}
+
+/// The body of POST /api/candidates.
+@derive(std.Json, Eq, Show)
+pub struct Ask { pub url: str }
+
+/// The body of POST /api/settings, and its answer.
+@derive(std.Json, Eq, Show)
+pub struct Choice { pub model: str }
+
+/// The body of POST /api/devices: the phone's FCM token.
+@derive(std.Json, Eq, Show)
+pub struct Device { pub token: str }
+
+/// The body of POST /api/events: what the app saw, for the server's log. An entry that is not an object is passed over.
+@derive(std.Json, Show)
+pub struct Events { pub events: Vec<std.json.Value> }
+
+/// The answer when there is nothing to say but that it was done: {}.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Done {}
+
+/// The body of every answer that is not a success.
+@derive(std.Json, Eq, Show)
+pub struct Failure { pub error: str }

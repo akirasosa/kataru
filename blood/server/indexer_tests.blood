@@ -1,0 +1,44 @@
+namespace server
+
+/// Gemini with a quota that is used up the first time.
+priv layer SmallQuota: clients.Web needs { clients.Web, Asked } {
+    let left: Atomic<u8> = Atomic.new<u8>(1)
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        if left.load(.Acquire) == 1 {
+            left.store(0, .Release)
+            Asked.note("refused")
+            return clients.Answer { status: 429, body: [] }
+        }
+        clients.Web.ask(ask)?
+    }
+}
+
+test "the search is made ready at the start, a minute after it could not be, and for each finished item" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Topics([], 1.0), SmallQuota } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let _ = write(app, "1", "数式", "話")?
+        // The one told of, and then the server stops.
+        assert app.finished.try_send(()) is .Ok(_)
+        app.finished.close()
+        let before = std.sys.Clock.now()
+        keep_search_ready(app)
+        assert Asked.seen() == "refused\ntitle: 数式 | text: 話\n"
+        assert std.sys.Clock.now() - before == 61_000_000_000
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("message=\"the search is not ready\" cause=\"embeddings: HTTP 429")
+    }
+}
+
+test "the vector of a removed article is forgotten, and made again when it comes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Topics([], 1.0) } {
+        let app = new_app()?
+        defer app_closed(move app)
+        let id = write(app, "1", "", "話")?
+        index(app)?
+        app.stored() { mut db => try store.remove_item(mut db, app.items_dir, id) }?
+        index(app)?
+        let _ = write(app, "1", "", "話")?
+        index(app)?
+        assert Asked.seen() == "title: none | text: 話\ntitle: none | text: 話\n"
+    }
+}

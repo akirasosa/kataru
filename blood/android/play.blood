@@ -1,0 +1,332 @@
+/// The service that plays, `kataru.Play`: Android's MediaPlayer, and the media session by which the lock screen and
+/// headsets show it and press its buttons. It stays while something plays or rests, with its notification.
+///
+/// All it knows between two calls stands in the Java object's own fields. All its methods run on the main thread.
+namespace android
+
+priv const PLAY: std.ffi.CStr = c"kataru/Play"
+priv const SERVICE: std.ffi.CStr = c"android/app/Service"
+priv const MEDIA_PLAYER: std.ffi.CStr = c"android/media/MediaPlayer"
+priv const AUDIO: std.ffi.CStr = c"android/media/AudioManager"
+priv const FOCUS: std.ffi.CStr = c"android/media/AudioFocusRequest$$Builder"
+priv const WAKE_LOCK: std.ffi.CStr = c"android/os/PowerManager$$WakeLock"
+priv const ANY: std.ffi.CStr = c"Ljava/lang/Object;"
+
+/// AudioManager.AUDIOFOCUS_GAIN, for a request and for the news of it, and AUDIOFOCUS_REQUEST_GRANTED.
+priv const GAIN: i32 = 1
+/// AudioManager.AUDIOFOCUS_LOSS
+priv const LOSS: i32 = -1
+/// AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, and _CAN_DUCK, which for speech is no better.
+priv const SHORT_LOSS: i32 = -2
+priv const DUCK: i32 = -3
+/// PowerManager.PARTIAL_WAKE_LOCK
+priv const STAY_AWAKE: u64 = 1
+/// Service.START_NOT_STICKY
+priv const NOT_STICKY: i32 = 2
+/// Service.STOP_FOREGROUND_REMOVE
+priv const REMOVE: u64 = 1
+priv const PLAYING_NOTICE: u64 = 1
+
+/// What the service is started with, as the intent's action, by `startService` from an open screen: it may find nothing
+/// to play, and `startForegroundService` does not allow that. A press on the notification comes in the same way.
+pub const PLAY_POST: str = "play-post"
+pub const EXTRA_ID: str = "id"
+pub const EXTRA_SCOPE: str = "scope"
+/// Asks a screen for the settings.
+priv const EXTRA_SETTINGS: str = "settings"
+/// Asks a screen for the fields of the connection.
+priv const EXTRA_CONNECT: str = "connect"
+
+priv fn own(name: std.ffi.CStr) -> jni.Method {
+    jni.method(PLAY, name, ANY)
+}
+
+priv fn state_of(j: jni.Jni, me: u64) -> app.Playing needs { jni.Vm, std.Unsafe } {
+    let kept = j.read(j.field(me, jni.method(PLAY, c"state", c"Ljava/lang/String;")))
+    std.json.decode<app.Playing>(kept) ?? app.SILENT
+}
+
+priv fn keep_state(j: jni.Jni, me: u64, state: app.Playing) needs { jni.Vm, std.Unsafe } {
+    j.put_field(me, jni.method(PLAY, c"state", c"Ljava/lang/String;"), j.text(std.json.encode(state)))
+}
+
+/// Tells `app` what happened to the player of a service, and keeps what the player is from then on. Every call from
+/// Android on the player comes here. It is exported only because no other kind of function may open the layers; Java
+/// does not call it.
+@export("kataru_player_happens")
+pub fn happens(env: u64, me: u64, what: app.Happening) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            provide { std.sys.SystemFs, Player(j, me) } {
+                let files = files_of(j, me)
+                let was = state_of(j, me)
+                let playing = try {
+                    app.happen(files, was, what)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        jni.note("the player could not keep where it is, at $what: $kind")
+                        app.gave_up(files, was)
+                    }
+                }
+                keep_state(j, me, playing)
+                let item = if app.current_item(files) is .Some(one) { one.id.clone() } else { "" }
+                saw(j, me, "player", [("what", "$what"), ("item", move item), ("was", "$was"), ("is", "$playing")])
+            }
+        }
+    }
+}
+
+/// The same from an object that has the service in its field `play`.
+@export("kataru_player_happens_from")
+pub fn happens_from(env: u64, me: u64, class: std.ffi.CStr, what: app.Happening) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            happens(env, jni.Jni { env }.field(me, jni.method(class, c"play", ANY)), what)
+        }
+    }
+}
+
+@export("Java_kataru_Play_onCreate0")
+pub fn play_on_create(env: u64, me: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            j.above(me, jni.method(SERVICE, c"onCreate", c"()V"), [])
+            j.put_static_field(own(c"now"), me)
+            j.put_field(me, own(c"player"), new_player(j, me))
+            j.put_field(me, own(c"session"), new_session(j, me))
+            j.put_field(me, own(c"focus"), new_focus(j, me))
+            let sig = c"(ILjava/lang/String;)Landroid/os/PowerManager$$WakeLock;"
+            let lock = j.object(system_service(j, me, "power"), jni.method(c"android/os/PowerManager", c"newWakeLock", sig), [STAY_AWAKE, j.text("kataru:play")])
+            j.do(lock, jni.method(WAKE_LOCK, c"setReferenceCounted", c"(Z)V"), [0])
+            j.put_field(me, own(c"lock"), lock)
+            let unplugged = j.make(c"kataru/Unplugged", c"()V", [])
+            j.put_field(unplugged, jni.method(c"kataru/Unplugged", c"play", ANY), me)
+            let news = j.make(c"android/content/IntentFilter", c"(Ljava/lang/String;)V", [j.text("android.media.AUDIO_BECOMING_NOISY")])
+            let listen = c"(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"
+            let _ = j.object(me, jni.method(CONTEXT, c"registerReceiver", listen), [unplugged, news])
+            j.put_field(me, own(c"unplugged"), unplugged)
+        }
+    }
+}
+
+@export("Java_kataru_Play_onDestroy0")
+pub fn play_on_destroy(env: u64, me: u64) {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            provide { std.sys.SystemFs, Player(j, me) } {
+                app.Player.release()
+            }
+            j.put_static_field(own(c"now"), 0)
+            on_main(j, .Redraw, 0, 0)
+            j.do(me, jni.method(CONTEXT, c"unregisterReceiver", c"(Landroid/content/BroadcastReceiver;)V"), [j.field(me, own(c"unplugged"))])
+            j.do(j.field(me, own(c"player")), jni.method(MEDIA_PLAYER, c"release", c"()V"), [])
+            j.do(j.field(me, own(c"session")), jni.method(SESSION, c"release", c"()V"), [])
+            j.above(me, jni.method(SERVICE, c"onDestroy", c"()V"), [])
+            jni.note("the player is put away")
+        }
+    }
+}
+
+/// Nothing binds to it.
+@export("Java_kataru_Play_onBind0")
+pub fn play_on_bind(_env: u64, _me: u64, _intent: u64) -> u64 {
+    0
+}
+
+@export("Java_kataru_Play_onStartCommand0")
+pub fn play_on_start(env: u64, me: u64, intent: u64, _flags: i32, _start: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            let j = jni.Jni { env }
+            provide { std.sys.SystemFs, Player(j, me) } {
+                let action = j.read(j.object(intent, jni.method(INTENT, c"getAction", c"()Ljava/lang/String;"), []))
+                if action == PLAY_POST {
+                    play_asked(j, me, words_of(j, intent, EXTRA_ID), app.scope_of(words_of(j, intent, EXTRA_SCOPE)))
+                } else if app.happening_of(action) is .Some(press) {
+                    happens(env, me, press)
+                }
+                if state_of(j, me) == app.SILENT {
+                    j.do(me, jni.method(SERVICE, c"stopSelf", c"()V"), [])
+                }
+            }
+        }
+    }
+    NOT_STICKY
+}
+
+priv fn play_asked(j: jni.Jni, me: u64, id: str, scope: app.Scope) needs { app.Player, jni.Vm, std.Unsafe, std.sys.Fs } {
+    try {
+        let was = state_of(j, me)
+        let playing = app.play_post(files_of(j, me), was, id, scope)?
+        keep_state(j, me, playing)
+        saw(j, me, "play", [("item", id.clone()), ("was", "$was"), ("is", "$playing")])
+    } catch {
+        std.sys.IoError { kind, .. } => jni.note("the queue was not kept: $kind")
+    }
+}
+
+/// The app was swiped away.
+@export("Java_kataru_Play_onTaskRemoved0")
+pub fn play_on_task_removed(env: u64, me: u64, _intent: u64) {
+    happens(env, me, .Left)
+}
+
+@export("Java_kataru_Play_onPrepared0")
+pub fn play_on_prepared(env: u64, me: u64, _player: u64) {
+    happens(env, me, .Loaded)
+}
+
+@export("Java_kataru_Play_onCompletion0")
+pub fn play_on_completion(env: u64, me: u64, _player: u64) {
+    happens(env, me, .Ended)
+}
+
+/// The answer says that it is dealt with: otherwise Android calls it an end as well.
+@export("Java_kataru_Play_onError0")
+pub fn play_on_error(env: u64, me: u64, _player: u64, what: i32, more: i32) -> u8 {
+    provide { std.Unsafe } {
+        provide { jni.Vm } {
+            // MediaPlayer's own numbers, which say more than the .Broke that follows.
+            provide { std.sys.SystemFs } {
+                saw(jni.Jni { env }, me, "player_error", [("detail", "$what $more")])
+            }
+        }
+    }
+    happens(env, me, .Broke)
+    1
+}
+
+@export("Java_kataru_Play_onAudioFocusChange0")
+pub fn play_on_focus(env: u64, me: u64, change: i32) {
+    if change == GAIN {
+        happens(env, me, .Returned)
+    } else if change == LOSS {
+        happens(env, me, .Taken)
+    } else if change == SHORT_LOSS || change == DUCK {
+        happens(env, me, .Borrowed)
+    }
+}
+
+@export("Java_kataru_Unplugged_onReceive0")
+pub fn unplugged_on_receive(env: u64, me: u64, _context: u64, _intent: u64) {
+    happens_from(env, me, c"kataru/Unplugged", .Unplugged)
+}
+
+priv fn new_player(j: jni.Jni, me: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let p = j.make(MEDIA_PLAYER, c"()V", [])
+    j.do(p, jni.method(MEDIA_PLAYER, c"setOnPreparedListener", c"(Landroid/media/MediaPlayer$$OnPreparedListener;)V"), [me])
+    j.do(p, jni.method(MEDIA_PLAYER, c"setOnCompletionListener", c"(Landroid/media/MediaPlayer$$OnCompletionListener;)V"), [me])
+    j.do(p, jni.method(MEDIA_PLAYER, c"setOnErrorListener", c"(Landroid/media/MediaPlayer$$OnErrorListener;)V"), [me])
+    p
+}
+
+/// Says that the sound is speech, for listening.
+priv fn speech(j: jni.Jni) -> u64 needs { jni.Vm, std.Unsafe } {
+    let class = c"android/media/AudioAttributes$$Builder"
+    let b = j.make(class, c"()V", [])
+    // USAGE_MEDIA and CONTENT_TYPE_SPEECH.
+    let _ = j.object(b, jni.method(class, c"setUsage", c"(I)Landroid/media/AudioAttributes$$Builder;"), [1])
+    let _ = j.object(b, jni.method(class, c"setContentType", c"(I)Landroid/media/AudioAttributes$$Builder;"), [1])
+    j.object(b, jni.method(class, c"build", c"()Landroid/media/AudioAttributes;"), [])
+}
+
+priv fn new_focus(j: jni.Jni, me: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let b = j.make(FOCUS, c"(I)V", [GAIN.to_u32().to_u64()])
+    let _ = j.object(b, jni.method(FOCUS, c"setAudioAttributes", c"(Landroid/media/AudioAttributes;)Landroid/media/AudioFocusRequest$$Builder;"), [speech(j)])
+    let _ = j.object(b, jni.method(FOCUS, c"setWillPauseWhenDucked", c"(Z)Landroid/media/AudioFocusRequest$$Builder;"), [1])
+    let sig = c"(Landroid/media/AudioManager$$OnAudioFocusChangeListener;)Landroid/media/AudioFocusRequest$$Builder;"
+    let _ = j.object(b, jni.method(FOCUS, c"setOnAudioFocusChangeListener", sig), [me])
+    j.object(b, jni.method(FOCUS, c"build", c"()Landroid/media/AudioFocusRequest;"), [])
+}
+
+/// How long the sound is that the player has, or 0 if it does not know.
+priv fn length_of(j: jni.Jni, me: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let ms = j.int(j.field(me, own(c"player")), jni.method(MEDIA_PLAYER, c"getDuration", c"()I"), [])
+    if ms > 0 { ms.to_u64() } else { 0 }
+}
+
+priv fn position_of(j: jni.Jni, me: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+    let ms = j.int(j.field(me, own(c"player")), jni.method(MEDIA_PLAYER, c"getCurrentPosition", c"()I"), [])
+    if ms > 0 { ms.to_u64() } else { 0 }
+}
+
+/// The player of the service `me`.
+priv layer Player(j: jni.Jni, me: u64): app.Player needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+    fn load(item: contract.Item) {
+        let p = j.field(me, own(c"player"))
+        j.do(p, jni.method(MEDIA_PLAYER, c"reset", c"()V"), [])
+        j.do(p, jni.method(MEDIA_PLAYER, c"setAudioAttributes", c"(Landroid/media/AudioAttributes;)V"), [speech(j)])
+        let file = app.audio_file(files_of(j, me), item.id)
+        if j.yes(java_file(j, file), jni.method(c"java/io/File", c"exists", c"()Z"), []) {
+            jni.note("loads ${item.id} from the phone")
+            j.do(p, jni.method(MEDIA_PLAYER, c"setDataSource", c"(Ljava/lang/String;)V"), [j.text(file)])
+        } else {
+            jni.note("loads ${item.id} from the server")
+            let server = connection_of(j, me)
+            let headers = j.make(c"java/util/HashMap", c"()V", [])
+            let put = jni.method(c"java/util/HashMap", c"put", c"(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+            let _ = j.object(headers, put, [j.text("Authorization"), j.text(pass_of(server))])
+            let address = j.text(address_of(server, "/items/${item.id}/audio"))
+            let from = j.static_object(jni.method(c"android/net/Uri", c"parse", c"(Ljava/lang/String;)Landroid/net/Uri;"), [address])
+            j.do(p, jni.method(MEDIA_PLAYER, c"setDataSource", c"(Landroid/content/Context;Landroid/net/Uri;Ljava/util/Map;)V"), [me, from, headers])
+        }
+        j.do(p, jni.method(MEDIA_PLAYER, c"prepareAsync", c"()V"), [])
+    }
+    fn start(percent: u64) {
+        let p = j.field(me, own(c"player"))
+        j.do(p, jni.method(MEDIA_PLAYER, c"start", c"()V"), [])
+        let params = j.make(c"android/media/PlaybackParams", c"()V", [])
+        let set = jni.method(c"android/media/PlaybackParams", c"setSpeed", c"(F)Landroid/media/PlaybackParams;")
+        let fast = j.object(params, set, [float(percent)])
+        j.do(p, jni.method(MEDIA_PLAYER, c"setPlaybackParams", c"(Landroid/media/PlaybackParams;)V"), [fast])
+    }
+    fn pause() {
+        j.do(j.field(me, own(c"player")), jni.method(MEDIA_PLAYER, c"pause", c"()V"), [])
+    }
+    fn seek(ms: u64) {
+        j.do(j.field(me, own(c"player")), jni.method(MEDIA_PLAYER, c"seekTo", c"(I)V"), [std.num.min(ms, 0x7FFF_FFFF)])
+    }
+    fn position() -> u64 {
+        position_of(j, me)
+    }
+    fn claim() -> bool {
+        let ask = jni.method(AUDIO, c"requestAudioFocus", c"(Landroid/media/AudioFocusRequest;)I")
+        if j.int(system_service(j, me, "audio"), ask, [j.field(me, own(c"focus"))]) != GAIN {
+            jni.note("another app does not give the sound away")
+            return false
+        }
+        j.do(j.field(me, own(c"lock")), jni.method(WAKE_LOCK, c"acquire", c"()V"), [])
+        true
+    }
+    fn release() {
+        let ask = jni.method(AUDIO, c"abandonAudioFocusRequest", c"(Landroid/media/AudioFocusRequest;)I")
+        let _ = j.int(system_service(j, me, "audio"), ask, [j.field(me, own(c"focus"))])
+        let lock = j.field(me, own(c"lock"))
+        if j.yes(lock, jni.method(WAKE_LOCK, c"isHeld", c"()Z"), []) {
+            j.do(lock, jni.method(WAKE_LOCK, c"release", c"()V"), [])
+        }
+    }
+    fn show(item: contract.Item, playing: app.Playing, percent: u64) {
+        jni.note("${item.id}: ${playing.wish}, ${playing.loaded}")
+        on_main(j, .Redraw, 0, 0)
+        let session = j.field(me, own(c"session"))
+        // A player that could not be loaded answers this with an error, which is how that is learnt when `load` found no
+        // sound at all. Once it is known, asking again would only bring the same error again.
+        let at = if playing.loaded == .Not { 0u64 } else { position_of(j, me) }
+        tell_session(j, session, item, playing, at, percent)
+        let notice = playing_notice(j, me, session, item, playing.wish == .Play)
+        j.do(me, jni.method(SERVICE, c"startForeground", c"(ILandroid/app/Notification;)V"), [PLAYING_NOTICE, notice])
+    }
+    fn report_heard(_id: str) {
+        on_thread(j, .Refresh, app_of(j, me), 0)
+    }
+    fn finish() {
+        jni.note("nothing is left to play")
+        j.do(j.field(me, own(c"session")), jni.method(SESSION, c"setActive", c"(Z)V"), [0])
+        j.do(me, jni.method(SERVICE, c"stopForeground", c"(I)V"), [REMOVE])
+        j.do(me, jni.method(SERVICE, c"stopSelf", c"()V"), [])
+    }
+}

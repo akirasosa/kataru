@@ -1,0 +1,70 @@
+namespace server
+
+test "the pick is made once a day from its hour in Japan" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        // 5:59 in Japan, then 6:00.
+        clock_at(PICK_NOW_NS - 9 * HOUR_NS - 60_000_000_000)
+        assert look(app, counts(2, 1))? == CHECK_EVERY_S && Asked.seen() == ""
+        clock_at(PICK_NOW_NS - 9 * HOUR_NS)
+        assert look(app, counts(2, 1))? == CHECK_EVERY_S && Asked.seen() != ""
+        clock_at(PICK_NOW_NS)
+        assert look(app, counts(2, 1))? == CHECK_EVERY_S && Asked.seen() == ""
+        // 5:59 and 6:00 the next day.
+        clock_at(PICK_NOW_NS + 15 * HOUR_NS - 60_000_000_000)
+        assert look(app, counts(2, 1))? == CHECK_EVERY_S && Asked.seen() == ""
+        clock_at(PICK_NOW_NS + 15 * HOUR_NS)
+        assert look(app, counts(2, 1))? == CHECK_EVERY_S && Asked.seen() != ""
+    }
+}
+
+test "a pick that failed is told of and tried again within the day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        assert look(app, Picking { examples: .Some("/nowhere"), ..counts(2, 1) })? == PICK_AGAIN_S
+        let last = app.stored() { mut db => try store.last_run(mut db, PICKS) }?
+        assert last.ran_on is .None && (last.error ?? "").starts_with("the examples could not be read: ")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("level=ERROR message=\"the day's pick failed\"")
+        provide { Quota(0) } { assert look(app, counts(2, 1))? == PICK_AGAIN_S }
+        let cut = app.stored() { mut db => try store.last_run(mut db, PICKS) }?.error ?? ""
+        assert cut.contains("xxx") && std.text.char_count(cut) == CAUSE_CHARS
+        assert look(app, counts(2, 1))? == CHECK_EVERY_S && picked_items(app)?.len() == 3
+        let done = app.stored() { mut db => try store.last_run(mut db, PICKS) }?
+        assert done.ran_on == .Some("2026-12-16") && done.error is .None
+    }
+}
+
+test "the hour of the pick is the one set" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        let afternoon = Picking { hour: 15, ..counts(2, 1) }
+        clock_at(PICK_NOW_NS - 60_000_000_000)
+        assert look(app, afternoon)? == CHECK_EVERY_S && Asked.seen() == ""
+        clock_at(PICK_NOW_NS)
+        assert look(app, afternoon)? == CHECK_EVERY_S && Asked.seen() != ""
+    }
+}
+
+/// An outside whose first question stops the server.
+priv layer StopsServer(app: App): clients.Web needs { clients.Web } {
+    fn ask(ask: clients.Ask) -> clients.Answer fails { clients.Web.Error } {
+        app.stopping.cancel()
+        clients.Web.ask(ask)?
+    }
+}
+
+test "the picks go on until the server stops" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Outside(ON_X, [], .ByName) } {
+        let app = picking_app()?
+        defer app_closed(move app)
+        clock_at(PICK_NOW_NS - 10 * HOUR_NS)
+        provide { StopsServer(app) } { keep_picking(app, counts(2, 1)) }
+        assert picked_items(app)?.len() == 3
+        // An hour of looking, the pick, and the wait after it.
+        let waited = std.sys.Clock.wall().ns - (PICK_NOW_NS - 9 * HOUR_NS)
+        assert waited >= CHECK_EVERY_S * 1_000_000_000 && waited < HOUR_NS
+    }
+}

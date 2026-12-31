@@ -1,0 +1,215 @@
+/// The commands of the server's program.
+namespace server
+
+/// How many of the slow requests are answered at once: a search waits for others, and the audio should not wait for it.
+priv const WORKERS: u64 = 3
+
+/// What the worker's answers may weigh: an audio file and its headers.
+priv const ANSWER_BYTES: u64 = AUDIO_BYTES + 65_536
+
+/// How long the requests being answered have to finish when the server stops.
+priv const GRACE_MS: u64 = 10_000
+
+/// How long the command of an agent has to stop after that: 30 s until it is killed, and some for what follows.
+priv const AGENT_GRACE_NS: u64 = 40_000_000_000
+
+/// The code of a program told to stop, which the unit of the VM takes for a success.
+priv const TOLD_TO_STOP: u8 = 130
+
+priv const USAGE: str = """
+Usage: kataru <command>
+  serve          Run the API, the pages shared, the search for agents, the worker and the daily pick
+  pick           Show what a pick would choose now, and choose nothing
+  restore-items  Bring back the items whose copies from the bucket are in the data folder
+"""
+
+/// The most connections at once. What stands before it holds some open for the next request, and the phone needs few.
+priv const MOST_CONNS: u64 = 256
+
+/// Listens on this machine alone: Caddy, or `front`, stands before it and ends TLS. A port of 0 takes any that is free.
+priv fn listen(port: u16) -> http.BoundServer needs { std.sys.Net } fails { Error } {
+    let config = http.ServerConfig { addr: http.LOOPBACK, port, config: http.Config { max_body: BODY_BYTES }, max_conns: MOST_CONNS, drain_ms: GRACE_MS }
+    let (server, handle) = http.BoundServer.bind(config) catch { e => fail Error { why: "could not listen on $port: ${e.kind}" } }
+    handle.release()
+    server
+}
+
+/// The signals, each of which has the agents called off as it arrives: systemd counts the time to stop from there, and
+/// requests may take a while to be answered.
+priv layer CallingOff(app: App): std.sys.Signals needs { std.sys.Signals } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { std.sys.Signals.open(signals)? }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { std.sys.Signals.poll_fd(w) }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let came = std.sys.Signals.try_recv(w)?
+        if came is .Some(_) { app.stopping.cancel() }
+        came
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let came = std.sys.Signals.wait(w, timeout_ns)?
+        if came is .Some(_) { app.stopping.cancel() }
+        came
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}
+
+/// Answers requests until a signal says to stop and those under way are answered. `started` is told the port.
+priv fn answer_all(app: App, port: u16, signals: std.sys.SignalWatcher, started: u16 -> ())
+    needs { clients.Web, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error }
+{
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: WORKERS, max_response_bytes: ANSWER_BYTES }) catch { _ => fail Error { why: "no thread for the worker" } }
+    defer http.WorkerPool.release(move pool)
+    let server = listen(port)?
+    started(server.port())
+    let ended = provide { http.SseHub.None, SlowRoutes(app), CallingOff(app) } {
+        scope {
+            let worker = fork { pool.run() }
+            let ended: bool = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Routes(app), http.Ticker.None, http.PipeLane.None } {
+                    let ran: Option<()> = try server.run_on_signals(signals)
+                    ran is .Some(_)
+                }
+            }
+            pool.close()
+            // Whoever still waited for an answer is gone.
+            worker.cancel()
+            ended
+        }
+    }
+    if !ended { fail Error { why: "the server could not go on" } }
+}
+
+/// Waits until no command of an agent runs, so that each has the time to end by itself.
+priv fn wait_for_agents(app: App) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + AGENT_GRACE_NS
+    while app.running.with_mutex({ mut n => n > 0 }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+}
+
+/// The certificate's comings and goings, in the log.
+priv layer FrontLog: front.Journal needs { std.sys.Stdio, std.sys.Clock } {
+    fn renewed(until: i64) { log(.Info, "a new certificate", [("until", text.stamp_of(until * 1_000_000_000))]) }
+    fn not_renewed(why: str, left_s: i64) { log(.Error, "no new certificate", [("cause", why.clone()), ("days_left", "${left_s / 86_400}")]) }
+    fn not_kept(why: str) { log(.Error, "the certificate could not be written", [("cause", why.clone())]) }
+}
+
+/// Stands before the server until `leaving`, when there is a front to be. It waits until the server is `up`: before that,
+/// another program could have its port, and be sent the app's key. A server nobody can reach is of no use, so when there can
+/// be no front it ends, for systemd to start it again.
+priv fn stand_before(before: Option<front.Front>, up: std.sync.Channel<()>, leaving: std.tasks.CancelToken)
+    needs { clients.Web, openssl.Keys, openssl.Guests, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let .Some(f) = before else { return }
+    if (try up.recv()) is .Err(_) { return }
+    provide { FrontLog } {
+        front.run(f, leaving) catch { front.Error { why } => {
+            log(.Error, "nothing takes HTTPS", [("cause", why)])
+            std.sys.Process.exit(1)
+        } }
+    }
+}
+
+/// Makes ready for what was left when the server last stopped.
+priv fn take_up(app: App, making: Making) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if making.in_units {
+        for name in agents.close_folders(making.runs) { log(.Warn, "could not close the folder of a run", [("name", name.clone())]) }
+    }
+    app.stored() { mut db => try store.requeue_interrupted(mut db) } catch { f => fail Error { why: "the items could not be put back in line: $f" } }
+}
+
+priv fn serve(config: Config, app: App, making: Making, picking: Picking, before: Option<front.Front>)
+    needs { agents.Commands, clients.Web, openssl.Keys, openssl.Guests, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error }
+{
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail Error { why: "no signals" } }
+    defer { let _ = try signals.close() }
+    if app.keys.judge is .None { log(.Warn, "search has no judge", []) }
+    take_up(app, making)?
+    let leaving = std.tasks.CancelSource.new()
+    defer leaving.close()
+    let up = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move up)
+    scope {
+        let fronting = fork { stand_before(before, up, leaving.token()) }
+        let indexing = fork { keep_search_ready(app) }
+        let previews = fork { preview_posts(app) }
+        let making_articles = fork { make_articles(app, making) }
+        let picks = fork { keep_picking(app, picking) }
+        let code = match (try answer_all(app, config.port, signals) { port =>
+            log(.Info, "Listening on http://127.0.0.1:$port", [])
+            let _ = up.try_send(())
+        }) {
+            .Ok(_) => TOLD_TO_STOP,
+            .Err(Error { why }) => { log(.Error, why, []); 1 },
+        }
+        // For a server that could not go on: no signal told it to stop.
+        app.stopping.cancel()
+        // Only now, so that what was answered last still got out.
+        leaving.cancel()
+        up.close()
+        fronting.join_ok()
+        wait_for_agents(app)
+        app.queued.close()
+        app.sent.close()
+        app.finished.close()
+        // What waits for the network is not waited for: nothing of it is half written, and an article is made again.
+        std.sys.Process.exit(code)
+        picks.join_ok()
+        making_articles.join_ok()
+        previews.join_ok()
+        indexing.join_ok()
+    }
+}
+
+priv fn restore(config: Config) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let db = open_data(config)?
+    defer bsqlite.Database.close(move db)
+    let made = restore_items(mut db, config.items_dir()) catch { e => fail Error { why: "the items' folders could not be read: ${e.kind}" } }
+    let told = "restored: ${made.restored}\n"
+    for p in made.problems { told.push("problem: $p\n") }
+    std.sys.Stdio.write_out(told) catch { _ => fail Error { why: "could not write what was restored" } }
+}
+
+priv fn show_pick() needs { clients.Web, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let app = open_app(read_config()?, read_trial_keys()?)?
+    defer app_closed(move app)
+    let picking = read_picking()?
+    let told = trial(app, picking) catch { PickError { why } => fail Error { why } }
+    std.sys.Stdio.write_out(told) catch { _ => fail Error { why: "could not write what was picked" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, openssl.Connections, openssl.Keys, openssl.Guests } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, openssl.Trust.System(.None) } {
+            provide { outside.Network } {
+                try {
+                    // Neither command takes more, and one asked for help should not run.
+                    let command = if std.sys.Env.arg(1) is .Some(_) { "" } else { std.sys.Env.arg(0) ?? "" }
+                    match command {
+                        "serve" => {
+                            let config = read_config()?
+                            let making = read_making()?
+                            let picking = read_picking()?
+                            let before = read_front(config)
+                            let app = open_app(config, read_keys()?)?
+                            defer app_closed(move app)
+                            if making.in_units {
+                                provide { agents.Commands.Units(making.agent.path) } { serve(config, app, making, picking, before)? }
+                            } else {
+                                provide { agents.Commands.Children(making.agent.clone()) } { serve(config, app, making, picking, before)? }
+                            }
+                        },
+                        "pick" => show_pick()?,
+                        "restore-items" => restore(read_config()?)?,
+                        _ => {
+                            std.sys.Stdio.eprintln(USAGE)
+                            return 2
+                        },
+                    }
+                    0
+                } catch {
+                    Error { why } => { log(.Error, why, []); 1 },
+                }
+            }
+        }
+    }
+}

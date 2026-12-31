@@ -1,0 +1,93 @@
+/// How the daily pick compares what came out: with what the user sends, with the others of the day, and with what was
+/// told.
+namespace server
+
+/// How many of the nearest examples a candidate's likeness averages.
+priv const NEAREST: u64 = 5
+
+/// How close two texts are when they may tell the same story, and the judge is asked.
+priv const NEAR: f64 = 0.7
+
+/// How many of the nearest texts the judge compares one with.
+priv const COMPARED: u64 = 3
+
+/// A text told before that may tell the same story.
+priv struct Near { closeness: f64, words: str }
+
+/// A candidate with how it compares with the others of its source, in standard deviations. The texts it is compared with
+/// are met one at a time, and it keeps what it needs of them: held at once, their vectors would take the most memory.
+priv struct Weighed {
+    news: News
+    vector: Vec<f64> = []
+    /// The cosines with the nearest examples, best first.
+    nearest: Vec<f64> = []
+    /// Of the texts told, the nearest first.
+    near: Vec<Near> = []
+    likeness: f64 = 0.0
+    popularity: f64 = 0.0
+    score: f64 = 0.0
+    /// It came out after the user last looked at X.
+    unseen: bool = false
+}
+
+/// How alike two texts are, from their unit vectors: 1 for the same direction.
+priv fn cosine(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..std.num.min<u64>(a.len(), b.len()) { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn push_nearest(mut nearest: Vec<f64>, closeness: f64) {
+    nearest.push(closeness)
+    nearest.sort_by { a, b => highest_first(a, b) }
+    nearest.truncate(NEAREST)
+}
+
+/// Adds a text that is near enough. Of two as near, the one met first stays before.
+priv fn push_near(mut near: Vec<Near>, closeness: f64, words: str) {
+    if closeness < NEAR { return }
+    near.push(Near { closeness, words: words.clone() })
+    near.sort_by { a, b => highest_first(a.closeness, b.closeness) }
+    near.truncate(COMPARED)
+}
+
+priv fn mean(values: [f64]) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let sum: f64 = 0.0
+    for v in values { sum += v }
+    sum / values.len().to_f64()
+}
+
+/// Each value in standard deviations from the mean.
+priv fn standardized(values: Vec<f64>) -> Vec<f64> {
+    let middle = mean(values)
+    let spread = mean(values.map { v => (v - middle) * (v - middle) }).sqrt()
+    // Values that are all the same are all in the middle.
+    let deviation = if spread == 0.0 { 1.0 } else { spread }
+    values.map { v => (v - middle) / deviation }
+}
+
+/// Scores the candidates by how close they are to the examples and how popular they are. Each source has its own scale,
+/// since posts and page titles sit at different levels of both.
+priv fn score(mut all: Vec<Weighed>) {
+    for from_hn in [true, false] {
+        let places = [i for i in 0..all.len() if all[i].news.from_hn == from_hn]
+        let likeness = standardized(places.map { i => mean(all[i].nearest) })
+        let popularity = standardized(places.map { i => (1.0 + std.num.max<i64>(all[i].news.popularity, 0).to_f64()).ln() })
+        for n in 0..places.len() {
+            let i = places[n]
+            all[i].likeness = likeness[n]
+            all[i].popularity = popularity[n]
+            all[i].score = likeness[n] + popularity[n]
+        }
+    }
+}
+
+/// The places of the candidates by a value of each, the highest first, and before them all what the user has not seen.
+priv fn unseen_first(all: Vec<Weighed>, value: Weighed -> f64) -> Vec<u64> {
+    let places = [i for i in 0..all.len()]
+    places.sort_by { a, b =>
+        if all[a].unseen != all[b].unseen { if all[a].unseen { .Less } else { .Greater } } else { highest_first(value(all[a]), value(all[b])) }
+    }
+    places
+}

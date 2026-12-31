@@ -1,0 +1,20 @@
+# Every pull request. It runs what the pull request brings, so its account can read nothing
+# but the build cache: see infra/builds.tf.
+steps:
+  # The same image as cloudbuild/server.yaml, which makes the build cache.
+  - name: buildpack-deps:26.04
+    automapSubstitutions: true
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      apt-get update -qq
+      # Blood links with the machine's clang.
+      apt-get install -y -qq clang >/dev/null
+      . scripts/build-tools bun http:blood
+      scripts/build-cache restore --project "$PROJECT_ID"
+      (cd blood && blood pkg fetch)
+      mise run check
+timeout: 2400s
+options:
+  machineType: E2_STANDARD_2
+  logging: CLOUD_LOGGING_ONLY

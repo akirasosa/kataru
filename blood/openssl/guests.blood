@@ -1,0 +1,168 @@
+/// The server's side of TLS: what is shown to those who connect, and each connection, over sockets that never block. A
+/// call that cannot go on says what it waits for, and is made again when the socket is ready for that.
+namespace openssl
+
+/// `SSL_CTRL_SET_SESS_CACHE_MODE`, of which 0 keeps no sessions.
+priv const SET_SESSION_CACHE: i32 = 44
+/// `SSL_CTRL_CHAIN_CERT`, which takes over the certificate it is given.
+priv const ADD_TO_CHAIN: i32 = 89
+/// `SSL_MODE_ENABLE_PARTIAL_WRITE`, `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER` and `SSL_MODE_RELEASE_BUFFERS`, the last so that
+/// a connection that waits for its next request holds little memory.
+priv const GUEST_MODES: i64 = 19
+/// `SSL_OP_NO_RENEGOTIATION`: of no use to an app, and work for the server at a client's word.
+priv const NO_RENEGOTIATION: u64 = 0x4000_0000
+/// `SSL_OP_NO_TICKET`. Each connection makes its own handshake, which costs little here: one that resumes an older one in
+/// TLS 1.2 does not tell the host it asked for, and the key of the tickets would open past connections.
+priv const NO_TICKET: u64 = 0x4000
+/// In TLS 1.3 one is sent all the same, though it resumes nothing. It also acknowledges the end of the handshake: a client
+/// that puts small pieces together would else hold back its first request for 40 ms.
+priv const TICKETS: u64 = 1
+/// `TLSEXT_NAMETYPE_host_name`
+priv const HOST_NAME: i32 = 0
+/// The certificates of a chain that are read at most.
+priv const MOST_CHAIN: u64 = 10
+
+pub shareable extern service Guests {
+    priv fn method() -> Method = "TLS_server_method";
+    priv fn ctx_new(m: Method) -> Option<Context> = "SSL_CTX_new";
+    priv fn ctx_free(c: Context) = "SSL_CTX_free";
+    priv fn ctx_ctrl(c: Context, cmd: i32, larg: i64, parg: u64) -> i64 = "SSL_CTX_ctrl";
+    priv fn ctx_add(c: Context, cmd: i32, larg: i64, cert: Cert) -> i64 = "SSL_CTX_ctrl";
+    priv fn ctx_options(c: Context, options: u64) -> u64 = "SSL_CTX_set_options";
+    priv fn ctx_tickets(c: Context, many: u64) -> i32 = "SSL_CTX_set_num_tickets";
+    priv fn ctx_ciphers(c: Context, names: std.ffi.CStr) -> i32 = "SSL_CTX_set_cipher_list";
+    priv fn ctx_cert(c: Context, cert: Cert) -> i32 = "SSL_CTX_use_certificate";
+    priv fn ctx_key(c: Context, key: Pkey) -> i32 = "SSL_CTX_use_PrivateKey";
+    priv fn ctx_check(c: Context) -> i32 = "SSL_CTX_check_private_key";
+    priv fn new(c: Context) -> Option<Ssl> = "SSL_new";
+    priv fn free(s: Ssl) = "SSL_free";
+    priv fn set_fd(s: Ssl, fd: i32) -> i32 = "SSL_set_fd";
+    priv fn accept(s: Ssl) -> i32 = "SSL_accept";
+    priv fn name(s: Ssl, kind: i32) -> Option<std.ffi.CStr> = "SSL_get_servername";
+    priv fn read(s: Ssl, mut b: [u8], mut n: u64) -> i32 = "SSL_read_ex";
+    priv fn write(s: Ssl, b: [u8], mut n: u64) -> i32 = "SSL_write_ex";
+    priv fn shutdown(s: Ssl) -> i32 = "SSL_shutdown";
+    priv fn get_error(s: Ssl, ret: i32) -> i32 = "SSL_get_error";
+    priv fn clear() = "ERR_clear_error";
+}
+
+/// What those who connect are shown, to be closed once. Connections it was shown to go on without it.
+@derive(Copy)
+pub struct Shown { priv ctx: Context }
+
+/// One connection, to be closed once. It does not own its socket.
+@derive(Copy)
+pub struct Guest { priv ssl: Ssl }
+
+/// What came of a call.
+@derive(Eq, Show, Copy)
+pub enum Went {
+    /// So many bytes were read or written; 0 for a handshake that is done.
+    Done { n: u64 }
+    /// Called again once the socket can be read, or written.
+    WaitsToRead
+    WaitsToWrite
+    /// The other side said that it sends no more.
+    Ended
+    /// Nothing more can be asked of the connection but to be let go.
+    Broken
+}
+
+priv fn use_certificate(ctx: Context, pem: str) -> bool needs { Guests, Keys } {
+    let key = key_of(pem) catch { Error => return false }
+    defer Keys.key_free(key)
+    let b = holding(std.bytes.of_str(pem)) catch { Error => return false }
+    defer let_go(b)
+    defer Keys.clear_errors()
+    let .Some(own) = Keys.cert_read(b, 0, 0, 0) else { return false }
+    defer Keys.cert_free(own)
+    if Guests.ctx_cert(ctx, own) != 1 { return false }
+    for _ in 0..MOST_CHAIN {
+        let .Some(next) = Keys.cert_read(b, 0, 0, 0) else { break }
+        if Guests.ctx_add(ctx, ADD_TO_CHAIN, 0, next) != 1 {
+            Keys.cert_free(next)
+            return false
+        }
+    }
+    Guests.ctx_key(ctx, key) == 1 && Guests.ctx_check(ctx) == 1
+}
+
+/// Shows the certificate of `pem`, with those that lead to its authority after it, for the key in `pem`. None when they do
+/// not go together. TLS 1.2 and newer, and in 1.2 only what keeps past connections secret when the key is lost.
+pub fn show(pem: str) -> Option<Shown> needs { Guests, Keys } {
+    let .Some(ctx) = Guests.ctx_new(Guests.method()) else { return .None }
+    let _ = Guests.ctx_ctrl(ctx, SET_MODE, GUEST_MODES, 0)
+    let _ = Guests.ctx_ctrl(ctx, SET_SESSION_CACHE, 0, 0)
+    let _ = Guests.ctx_options(ctx, NO_RENEGOTIATION | NO_TICKET)
+    let _ = Guests.ctx_tickets(ctx, TICKETS)
+    let ok = Guests.ctx_ctrl(ctx, SET_LEAST_VERSION, TLS_1_2, 0) == 1 && Guests.ctx_ciphers(ctx, c"ECDHE+AESGCM:ECDHE+CHACHA20") == 1 && use_certificate(ctx, pem)
+    if ok { return .Some(Shown { ctx }) }
+    Guests.clear()
+    Guests.ctx_free(ctx)
+    .None
+}
+
+pub fn Shown.close(s: Shown) needs { Guests } { Guests.ctx_free(s.ctx) }
+
+/// Takes in who connected on `fd`, a socket that does not block. None when OpenSSL is out of memory.
+pub fn Shown.greet(s: Shown, fd: i32) -> Option<Guest> needs { Guests } {
+    let .Some(ssl) = Guests.new(s.ctx) else { return .None }
+    if Guests.set_fd(ssl, fd) != 1 {
+        Guests.free(ssl)
+        return .None
+    }
+    .Some(Guest { ssl })
+}
+
+priv fn Guest.went(g: Guest, ret: i32) -> Went needs { Guests } {
+    match Guests.get_error(g.ssl, ret) {
+        e if e == WANT_READ => .WaitsToRead,
+        e if e == WANT_WRITE => .WaitsToWrite,
+        e if e == ENDED => .Ended,
+        _ => .Broken,
+    }
+}
+
+/// Goes on with the handshake.
+pub fn Guest.shake(g: Guest) -> Went needs { Guests } {
+    Guests.clear()
+    let ret = Guests.accept(g.ssl)
+    if ret == 1 { .Done { n: 0 } } else { g.went(ret) }
+}
+
+/// The host asked for in the handshake.
+pub fn Guest.host(g: Guest) -> Option<str> needs { Guests } {
+    let .Some(name) = Guests.name(g.ssl, HOST_NAME) else { return .None }
+    let read: Option<str> = try name.to_str()
+    read
+}
+
+/// Reads at most what one record holds, into room for that much: with less, some would be kept where a wait for the socket
+/// does not see it.
+pub fn Guest.read(g: Guest, mut into: Vec<u8>) -> Went needs { Guests } {
+    let room: Vec<u8> = Vec.filled(RECORD_BYTES, 0u8)
+    let n: u64 = 0
+    Guests.clear()
+    let ret = Guests.read(g.ssl, mut room[..], mut n)
+    if ret != 1 { return g.went(ret) }
+    room.truncate(n)
+    into = move room
+    .Done { n }
+}
+
+/// Writes some of `data`. One that waits is called again with the same bytes.
+pub fn Guest.write(g: Guest, data: [u8]) -> Went needs { Guests } {
+    let n: u64 = 0
+    Guests.clear()
+    let ret = Guests.write(g.ssl, data, mut n)
+    if ret == 1 { .Done { n } } else { g.went(ret) }
+}
+
+/// Says that nothing more is sent, so that the end is not taken for a cut. Only for a connection that is not broken.
+pub fn Guest.say_end(g: Guest) needs { Guests } {
+    Guests.clear()
+    let _ = Guests.shutdown(g.ssl)
+    Guests.clear()
+}
+
+pub fn Guest.close(g: Guest) needs { Guests } { Guests.free(g.ssl) }

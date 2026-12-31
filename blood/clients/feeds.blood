@@ -1,0 +1,125 @@
+/// The free sources of news: Hacker News, RSS feeds, and pages read as they are.
+namespace clients
+
+/// The most stories one search of Hacker News returns; a day of 30 points or more is about 150.
+priv const STORIES: u64 = 300
+
+/// A story on Hacker News. One that links to no page has no url.
+@derive(std.Json, Eq, Show)
+pub struct Story {
+    pub title: str
+    pub url: Option<str>
+    pub points: i64
+    pub created_at_i: i64
+}
+
+/// An entry of an RSS feed. Its title and description may hold HTML.
+@derive(Eq, Show)
+pub struct RssEntry {
+    pub title: str = ""
+    pub link: str = ""
+    pub description: str = ""
+    /// None when the feed gives no date that can be read.
+    pub published: Option<std.time.Timestamp> = .None
+}
+
+pub fn page(url: str) -> str needs { Web } fails { Error } {
+    std.text.from_utf8_lossy(answered(url, Ask { url: url.clone() })?.body)
+}
+
+/// The Hacker News stories posted after `since` that have at least `points`, through Algolia's search.
+pub fn stories(since: std.time.Timestamp, points: i64) -> Vec<Story> needs { Web } fails { Error } {
+    let asked = "Hacker News"
+    let filters = in_url("created_at_i>${since.ns / 1_000_000_000},points>=$points")
+    let answer = answered(asked, Ask { url: "https://hn.algolia.com/api/v1/search_by_date?tags=story&numericFilters=$filters&hitsPerPage=$STORIES" })?
+    let made: Vec<Story> = []
+    try {
+        let hits = std.json.Cursor.new(answer.body).field("hits")?
+        while hits.next_elem()? is .Some(hit) {
+            // A story that lacks something is left out rather than taking the day's others with it.
+            if (try std.json.decode_bytes<Story>(hit.raw()?)) is .Ok(story) { made.push(story.clone()) }
+        }
+    } catch { _ => fail unread(asked) }
+    made
+}
+
+/// Where a feed is read to: the elements open, and what was said in the entry so far.
+priv struct Reading { open: Vec<str> = [], entry: RssEntry = RssEntry {}, said: str = "", has_elements: bool = false, entries: Vec<RssEntry> = [], is_rss: bool = false, is_over: bool = false }
+
+priv fn in_entry(r: Reading) -> bool { r.open.len() >= 3 && r.open[0] == "rss" && r.open[1] == "channel" && r.open[2] == "item" }
+
+priv fn opens(mut r: Reading, name: str) {
+    r.open.push(name.clone())
+    if r.open.len() == 2 && r.open[0] == "rss" && name == "channel" { r.is_rss = true }
+    if r.open.len() == 3 {
+        r.entry = RssEntry {}
+        r.has_elements = false
+    }
+    if r.open.len() == 4 { r.said = "" }
+}
+
+priv fn closes(mut r: Reading) {
+    if in_entry(r) && r.open.len() == 4 {
+        r.has_elements = true
+        let said = text.trimmed(r.said).clone()
+        // The last of an element that occurs more than once.
+        match r.open[3] {
+            "title" => r.entry.title = said,
+            "link" => r.entry.link = said,
+            "description" => r.entry.description = said,
+            "pubDate" => r.entry.published = feed_time(said),
+            _ => (),
+        }
+    }
+    if in_entry(r) && r.open.len() == 3 && r.has_elements { r.entries.push(r.entry.clone()) }
+    r.open.truncate(std.u64.saturating_sub(r.open.len(), 1))
+    if r.open.is_empty() { r.is_over = true }
+}
+
+/// What is written as XML but does not fit together: the scanner tells the pieces only.
+@derive(Copy)
+priv struct FeedError {}
+
+/// The feed in `source`. A page that is no whole document is none, as its rest may be missing or in the wrong place.
+priv fn read_feed(source: str) -> Reading fails { xml.Error, FeedError } {
+    let r = Reading {}
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(source))
+    scanner.finish()
+    loop {
+        let token = match scanner.next()? { .Token { token } => token, _ => break }
+        let buffer = scanner.buffer()
+        match token.kind {
+            .StartTag => {
+                if r.is_over { fail FeedError {} }
+                opens(mut r, std.text.from_utf8_lossy(token.qualified(buffer)))
+            },
+            .EmptyTag => {
+                if r.is_over { fail FeedError {} }
+                opens(mut r, std.text.from_utf8_lossy(token.qualified(buffer)))
+                closes(mut r)
+            },
+            .EndTag => {
+                if r.open.is_empty() || r.open[r.open.len() - 1] != std.text.from_utf8_lossy(token.qualified(buffer)) { fail FeedError {} }
+                closes(mut r)
+            },
+            .Text => {
+                let said = xml.decode(token.content(buffer))
+                if r.open.len() == 4 { r.said.push(said) }
+                if r.open.is_empty() && !text.trimmed(said).is_empty() { fail FeedError {} }
+            },
+            .Cdata => if r.open.len() == 4 { r.said.push(std.text.from_utf8_lossy(token.content(buffer))) },
+            _ => (),
+        }
+    }
+    if !r.is_over { fail FeedError {} }
+    r
+}
+
+pub fn rss(url: str) -> Vec<RssEntry> needs { Web } fails { Error } {
+    // White space before the declaration is no XML, but feeds have it.
+    let source = text.trimmed(page(url)?).clone()
+    let r = read_feed(source) catch { _ => fail Error { asked: url.clone(), why: "no XML" } }
+    if !r.is_rss { fail Error { asked: url.clone(), why: "no RSS" } }
+    r.entries.clone()
+}

@@ -1,0 +1,32 @@
+[Unit]
+Description=kataru API and worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=kataru
+ExecStart=/opt/kataru/current/kataru serve
+Environment=KATARU_REPO=/opt/kataru/current
+# The keys come from Secret Manager, and finished articles go to the project's bucket.
+Environment=KATARU_GCP=true
+# agy and codex run in kataru-agent@.service.
+Environment=KATARU_AGENT_UNITS=true
+Environment=XDG_STATE_HOME=/var/lib/kataru
+# What it puts in a run's folder is for the agents' group too.
+UMask=0007
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/kataru /var/lib/kataru
+# For a server that died: started again, it would otherwise wait for the agent it left.
+ExecStopPost=-+/usr/bin/systemctl stop --no-block "kataru-agent@*"
+# Only the server is told to stop, and it ends the rest: the systemctl it waits on, told as well, would end first and look
+# like an agent that failed.
+KillMode=mixed
+Restart=always
+RestartSec=30
+# The code of a program told to stop.
+SuccessExitStatus=130
+
+[Install]
+WantedBy=multi-user.target

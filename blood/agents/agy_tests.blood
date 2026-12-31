@@ -1,0 +1,50 @@
+namespace agents
+
+test "agy's models are listed, with the effort apart when the id has one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "[ \"$$*\" = models ] && printf 'gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\norchestrator\\tOrchestrator (Preview)\\nnoise\\n'")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } {
+                assert (try agy_models("$at/runs", stop)) == .Ok([
+                    Offered { id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen", effort: .Some("High") },
+                    Offered { id: "orchestrator", name: "Orchestrator (Preview)", effort: .None },
+                ])
+            }
+        }?
+        with_scripts([("agy", "echo noise")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } { assert why_not(try agy_models("$at/runs", stop)) == "agy models: listed none" }
+        }?
+    }
+}
+
+test "a label is taken apart only when it ends with one effort" {
+    for (line, want) in [("a-low\tA (Low)", "a-low|A|Low"), ("a-low\tA", "a-low|A|-"), ("a-low\tA (B (C))", "a-low|A (B (C))|-"), ("a-low\tA ()", "a-low|A ()|-"), ("a-low\t (Low)", "a-low|(Low)|-"), (" a \t B ", "a|B|-")] {
+        let m = agy_model(line) ?? Offered { id: "", name: "", effort: .None }
+        assert "${m.id}|${m.name}|${m.effort ?? "-"}" == want
+    }
+}
+
+test "agy is asked to clean up and its daemon is restarted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "[ \"$$*\" = \"conversations clean --older-than 14d --yes\" ]"), ("systemctl", "[ \"$$*\" = \"--user try-restart antigravity-cli-daemon.service\" ]")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } {
+                assert why_not(try clean_agy("$at/runs", stop)) == "" && why_not(try restart_agy("$at/runs", stop)) == ""
+            }
+        }?
+        with_scripts([("systemctl", "echo no bus >&2; exit 1")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } { assert why_not(try restart_agy("$at/runs", stop)) == "the restart of agy's daemon: exit 1: no bus" }
+        }?
+    }
+}
+
+test "of what is no list of models or no version, little is taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_scripts([("agy", "if [ $$1 = models ]; then printf '%0500d\\tLong\\n\\tNo id\\n' 0; seq -f 'm%g%%' 1 999 | tr % '\\t' | sed 's/$$/M/'; elif [ -e $$BIN/long ]; then printf %0500d 1; else touch $$BIN/long; printf '1.2.3\\nnoise\\n'; fi")]) { at, stop =>
+            provide { Commands.Children(children_of(at)) } {
+                let all = agy_models("$at/runs", stop) ?? []
+                assert all.len() == MOST_MODELS && all[0].id == "m1"
+                assert (try agy_version("$at/runs", stop)) == .Ok("1.2.3")
+                assert why_not(try agy_version("$at/runs", stop)) == "agy --version: too long"
+            }
+        }?
+    }
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Usage: as-agent <command>...
+# Runs a command as the agents' user, without the server's environment: the keys are in it. They go while this is still
+# root, as what an agent left running can read the environment of its own user's processes. setpriv has its full path,
+# so that root runs nothing from the agents' folder.
+exec /usr/bin/env -i HOME=/home/agent USER=agent LANG=C.UTF-8 TERM="${TERM:-dumb}" \
+  PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin \
+  /usr/bin/setpriv --reuid agent --regid agent --init-groups --no-new-privs "$@"

@@ -1,0 +1,45 @@
+/// agy and codex, each asked to explain one post or page.
+namespace agents
+
+/// One post or page to explain, in a folder that holds the agent's instructions and the input.
+pub struct Job {
+    pub folder: str
+    /// The id of a model an agent offers.
+    pub model: str
+    pub prompt: str
+    pub limit_s: u64
+    /// Whether this machine is a container, in which codex cannot make a sandbox of its own.
+    pub in_container: bool = false
+}
+
+/// Marks a model's id as codex's, which reads codex/<model>/<effort>, such as codex/gpt-6.2-sol/medium.
+priv const CODEX: str = "codex/"
+
+/// The name of the agent a model belongs to: the model the user chose says which one writes the article.
+pub fn agent_of(model: str) -> str { if model.starts_with(CODEX) { "codex" } else { "agy" } }
+
+priv fn agy_command(job: Job) -> Vec<str> {
+    ["agy", "--model", job.model.clone(), "--dangerously-skip-permissions", "--print-timeout", "${job.limit_s}s", "-p", job.prompt.clone()]
+}
+
+/// The sandbox lets it write in the run's folder and temporary folders alone, and reach the network, which reading the
+/// post needs. In a container it may do what its user may, as agy does everywhere. The folder is no repository, and no session is kept. None for an id that is not codex's.
+priv fn codex_command(job: Job) -> Option<Vec<str>> {
+    let parts = job.model.split("/")
+    if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() { return .None }
+    let words: Vec<str> = ["codex", "exec", "--model", parts[1].clone()]
+    for setting in ["model_reasoning_effort=${parts[2]}", "sandbox_workspace_write.network_access=true", "approval_policy=never", "web_search=live"] {
+        words.push("-c")
+        words.push(setting.clone())
+    }
+    for word in ["--sandbox", if job.in_container { "danger-full-access" } else { "workspace-write" }, "--skip-git-repo-check", "--ephemeral", job.prompt.clone()] { words.push(word.clone()) }
+    .Some(words)
+}
+
+/// Runs the agent the job's model belongs to, and tells how it ended.
+pub fn explain(job: Job, stop: std.tasks.CancelToken) -> Ended needs { Commands } fails { Error } {
+    let command = if agent_of(job.model) == "agy" { agy_command(job) } else {
+        codex_command(job) ?? fail .Failed { command: "codex", why: "使えないモデルです: ${job.model}" }
+    }
+    Commands.run(command, job.folder, job.limit_s, stop)?
+}

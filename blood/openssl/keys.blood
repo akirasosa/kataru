@@ -1,0 +1,239 @@
+/// Keys on the curve P-256, what they sign, and the certificates made for them. Keys and certificates go in and out as
+/// PEM, so that nothing here has to be freed by the caller.
+namespace openssl
+
+/// `EVP_PKEY_EC`, and the number of the curve P-256 (`NID_X9_62_prime256v1`).
+priv const EC: i32 = 408
+priv const P_256: i32 = 415
+/// `NID_subject_alt_name`
+priv const ALT_NAME: i32 = 85
+/// The two halves of a signature, and of a point, each 32 bytes.
+priv const HALF: u64 = 32
+/// More than a signature takes as DER.
+priv const MOST_SIGNATURE: u64 = 80
+
+@repr(transparent) @derive(Copy)
+pub struct Pkey { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct KeyContext { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Bio { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct BioKind { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Digest { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct DigestContext { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Request { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Extension { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Stack { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Cert { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+pub struct Time { priv raw: u64 }
+
+/// Each `u64` that is always 0 is a pointer OpenSSL takes NULL for.
+pub shareable extern service Keys {
+    priv fn bio_memory() -> BioKind = "BIO_s_mem";
+    priv fn bio_new(kind: BioKind) -> Option<Bio> = "BIO_new";
+    priv fn bio_free(b: Bio) -> i32 = "BIO_free";
+    priv fn bio_write(b: Bio, data: [u8], mut n: u64) -> i32 = "BIO_write_ex";
+    priv fn bio_read(b: Bio, mut into: [u8], mut n: u64) -> i32 = "BIO_read_ex";
+    priv fn key_ctx(kind: i32, engine: u64) -> Option<KeyContext> = "EVP_PKEY_CTX_new_id";
+    priv fn key_ctx_free(c: KeyContext) = "EVP_PKEY_CTX_free";
+    priv fn keygen_init(c: KeyContext) -> i32 = "EVP_PKEY_keygen_init";
+    priv fn keygen_curve(c: KeyContext, curve: i32) -> i32 = "EVP_PKEY_CTX_set_ec_paramgen_curve_nid";
+    /// Makes a key when `made` is 0.
+    priv fn keygen(c: KeyContext, mut made: u64) -> i32 = "EVP_PKEY_keygen";
+    priv fn key_free(k: Pkey) = "EVP_PKEY_free";
+    priv fn key_write(b: Bio, k: Pkey, cipher: u64, pass: u64, pass_len: i32, callback: u64, data: u64) -> i32 = "PEM_write_bio_PrivateKey";
+    priv fn key_read(b: Bio, into: u64, callback: u64, data: u64) -> Option<Pkey> = "PEM_read_bio_PrivateKey";
+    priv fn key_part(k: Pkey, name: std.ffi.CStr, mut into: [u8], mut n: u64) -> i32 = "EVP_PKEY_get_octet_string_param";
+    priv fn sha256() -> Digest = "EVP_sha256";
+    priv fn digest_ctx() -> Option<DigestContext> = "EVP_MD_CTX_new";
+    priv fn digest_free(c: DigestContext) = "EVP_MD_CTX_free";
+    priv fn sign_init(c: DigestContext, key_ctx: u64, d: Digest, engine: u64, k: Pkey) -> i32 = "EVP_DigestSignInit";
+    /// `n` is the room in `into`, and then what was used of it.
+    priv fn sign(c: DigestContext, @ptr mut into: [u8], mut n: u64, data: [u8]) -> i32 = "EVP_DigestSign";
+    priv fn request_new() -> Option<Request> = "X509_REQ_new";
+    priv fn request_free(r: Request) = "X509_REQ_free";
+    priv fn request_key(r: Request, k: Pkey) -> i32 = "X509_REQ_set_pubkey";
+    priv fn request_extensions(r: Request, all: Stack) -> i32 = "X509_REQ_add_extensions";
+    priv fn request_sign(r: Request, k: Pkey, d: Digest) -> i32 = "X509_REQ_sign";
+    priv fn request_write(b: Bio, r: Request) -> i32 = "i2d_X509_REQ_bio";
+    priv fn extension(conf: u64, ctx: u64, kind: i32, value: std.ffi.CStr) -> Option<Extension> = "X509V3_EXT_conf_nid";
+    priv fn extension_free(e: Extension) = "X509_EXTENSION_free";
+    priv fn stack_new() -> Option<Stack> = "OPENSSL_sk_new_null";
+    priv fn stack_push(s: Stack, e: Extension) -> i32 = "OPENSSL_sk_push";
+    priv fn stack_free(s: Stack) = "OPENSSL_sk_free";
+    priv fn cert_read(b: Bio, into: u64, callback: u64, data: u64) -> Option<Cert> = "PEM_read_bio_X509";
+    priv fn cert_free(c: Cert) = "X509_free";
+    priv fn cert_key(c: Cert, k: Pkey) -> i32 = "X509_check_private_key";
+    priv fn cert_host(c: Cert, name: [u8], flags: u32, found: u64) -> i32 = "X509_check_host";
+    priv fn cert_from(c: Cert) -> Option<Time> = "X509_get0_notBefore";
+    priv fn cert_until(c: Cert) -> Option<Time> = "X509_get0_notAfter";
+    /// A new time when `into` is 0.
+    priv fn time_new(into: u64, seconds: i64) -> Option<Time> = "ASN1_TIME_set";
+    priv fn time_free(t: Time) = "ASN1_TIME_free";
+    priv fn time_between(mut days: i32, mut seconds: i32, from: Time, to: Time) -> i32 = "ASN1_TIME_diff";
+    priv fn clear_errors() = "ERR_clear_error";
+}
+
+/// OpenSSL did not do what no input explains: it is out of memory or of randomness, or was handed a broken key.
+@derive(Eq, Show, Copy)
+pub struct Error {}
+
+priv fn all_of(b: Bio) -> Vec<u8> needs { Keys } {
+    let out = std.bytes.Bytes.new()
+    let room: [u8; 1024] = [0; 1024]
+    loop {
+        let n: u64 = 0
+        if Keys.bio_read(b, mut room, mut n) != 1 || n == 0 { break }
+        out.push_bytes(room[0..n])
+    }
+    // An empty buffer counts as an error to be fetched, which the next call on a connection would take for its own.
+    Keys.clear_errors()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn holding(data: [u8]) -> Bio needs { Keys } fails { Error } {
+    let b = Keys.bio_new(Keys.bio_memory()) ?? fail Error {}
+    let n: u64 = 0
+    if !data.is_empty() && Keys.bio_write(b, data, mut n) != 1 {
+        let _ = Keys.bio_free(b)
+        fail Error {}
+    }
+    b
+}
+
+priv fn let_go(b: Bio) needs { Keys } { let _ = Keys.bio_free(b) }
+
+priv fn key_of(pem: str) -> Pkey needs { Keys } fails { Error } {
+    let b = holding(std.bytes.of_str(pem))?
+    defer let_go(b)
+    let read = Keys.key_read(b, 0, 0, 0)
+    Keys.clear_errors()
+    read ?? fail Error {}
+}
+
+/// A new key, as PEM.
+pub fn new_key() -> str needs { Keys } fails { Error } {
+    let ctx = Keys.key_ctx(EC, 0) ?? fail Error {}
+    defer Keys.key_ctx_free(ctx)
+    let made: u64 = 0
+    if Keys.keygen_init(ctx) != 1 || Keys.keygen_curve(ctx, P_256) != 1 || Keys.keygen(ctx, mut made) != 1 || made == 0 {
+        fail Error {}
+    }
+    let key = Pkey { raw: made }
+    defer Keys.key_free(key)
+    let b = holding([])?
+    defer let_go(b)
+    if Keys.key_write(b, key, 0, 0, 0, 0, 0) != 1 { fail Error {} }
+    std.text.from_utf8_lossy(all_of(b))
+}
+
+/// The public half of a key: the two coordinates of its point.
+pub fn public_point(pem: str) -> (Vec<u8>, Vec<u8>) needs { Keys } fails { Error } {
+    let key = key_of(pem)?
+    defer Keys.key_free(key)
+    // 4, for a point with both coordinates, and then those.
+    let room: [u8; 65] = [0; 65]
+    let n: u64 = 0
+    if Keys.key_part(key, c"pub", mut room, mut n) != 1 || n != 65 || room[0] != 4 { fail Error {} }
+    (room[1..33].to_vec(), room[33..65].to_vec())
+}
+
+/// A number of a signature's DER at `at`, written into the half that starts at `to`, and where the next one starts.
+priv fn put_half(der: [u8], at: u64, mut out: Vec<u8>, to: u64) -> u64 fails { Error } {
+    if at + 2 > der.len() || der[at] != 2 { fail Error {} }
+    let end = at + 2 + der[at + 1].to_u64()
+    if end > der.len() { fail Error {} }
+    let from = at + 2
+    while from < end && der[from] == 0 { from += 1 }
+    let n = end - from
+    if n > HALF { fail Error {} }
+    for i in 0..n { out[to + HALF - n + i] = der[from + i] }
+    end
+}
+
+/// The signature of `data` with SHA-256, as JWS has it (ES256): both numbers at their full length, with no DER.
+pub fn sign(pem: str, data: [u8]) -> Vec<u8> needs { Keys } fails { Error } {
+    let key = key_of(pem)?
+    defer Keys.key_free(key)
+    let ctx = Keys.digest_ctx() ?? fail Error {}
+    defer Keys.digest_free(ctx)
+    let der: Vec<u8> = Vec.filled(MOST_SIGNATURE, 0u8)
+    let n = MOST_SIGNATURE
+    if Keys.sign_init(ctx, 0, Keys.sha256(), 0, key) != 1 || Keys.sign(ctx, mut der[..], mut n, data) != 1 { fail Error {} }
+    // A sequence shorter than 128 bytes, of two numbers.
+    if n < 2 || n > MOST_SIGNATURE || der[0] != 0x30 || der[1].to_u64() + 2 != n { fail Error {} }
+    let out: Vec<u8> = Vec.filled(2 * HALF, 0u8)
+    let second = put_half(der[0..n], 2, mut out, 0)?
+    if put_half(der[0..n], second, mut out, HALF)? != n { fail Error {} }
+    out
+}
+
+priv fn name_host(request: Request, host: str) -> bool needs { Keys } {
+    let named: Option<Extension> = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str("DNS:$host")) { .Ok(c) => Keys.extension(0, 0, ALT_NAME, c), .Err(_) => .None }
+    }
+    let .Some(extension) = named else { return false }
+    defer Keys.extension_free(extension)
+    let .Some(all) = Keys.stack_new() else { return false }
+    defer Keys.stack_free(all)
+    Keys.stack_push(all, extension) > 0 && Keys.request_extensions(request, all) == 1
+}
+
+/// What a certificate for `host` is asked for with, as DER, signed with the key it is to be for. `host` has to be a
+/// host's name: OpenSSL reads more than one name out of a text with commas.
+pub fn certificate_request(pem: str, host: str) -> Vec<u8> needs { Keys } fails { Error } {
+    let key = key_of(pem)?
+    defer Keys.key_free(key)
+    let request = Keys.request_new() ?? fail Error {}
+    defer Keys.request_free(request)
+    if !name_host(request, host) || Keys.request_key(request, key) != 1 || Keys.request_sign(request, key, Keys.sha256()) <= 0 {
+        Keys.clear_errors()
+        fail Error {}
+    }
+    let b = holding([])?
+    defer let_go(b)
+    if Keys.request_write(b, request) != 1 { fail Error {} }
+    all_of(b)
+}
+
+/// When a certificate holds, in seconds since 1970.
+@derive(Eq, Show, Copy)
+pub struct Validity { pub from: i64, pub until: i64 }
+
+priv fn seconds_at(t: Option<Time>) -> Option<i64> needs { Keys } {
+    let .Some(time) = t else { return .None }
+    let .Some(start) = Keys.time_new(0, 0) else { return .None }
+    defer Keys.time_free(start)
+    let days: i32 = 0
+    let seconds: i32 = 0
+    if Keys.time_between(mut days, mut seconds, start, time) != 1 { return .None }
+    .Some(days.to_i64() * 86_400 + seconds.to_i64())
+}
+
+/// When the first certificate of `pem` holds; none when it is no certificate, not for `host`, or not for the key that
+/// `pem` holds too.
+pub fn validity(pem: str, host: str) -> Option<Validity> needs { Keys } {
+    let key = key_of(pem) catch { Error => return .None }
+    defer Keys.key_free(key)
+    let b = holding(std.bytes.of_str(pem)) catch { Error => return .None }
+    defer let_go(b)
+    let read = Keys.cert_read(b, 0, 0, 0)
+    Keys.clear_errors()
+    let .Some(cert) = read else { return .None }
+    defer Keys.cert_free(cert)
+    let fits = Keys.cert_key(cert, key) == 1 && Keys.cert_host(cert, std.bytes.of_str(host), WHOLE_WILDCARDS, 0) == 1
+    Keys.clear_errors()
+    if !fits { return .None }
+    match (seconds_at(Keys.cert_from(cert)), seconds_at(Keys.cert_until(cert))) {
+        (.Some(from), .Some(until)) => .Some(Validity { from, until }),
+        _ => .None,
+    }
+}

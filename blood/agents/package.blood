@@ -1,0 +1,6 @@
+/// Runs the agents that write the articles: agy and codex, commands of others that read untrusted pages.
+Package {
+    name: "agents"
+    caps: [.Clock, .Fs, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Net, .Stdio]
+}

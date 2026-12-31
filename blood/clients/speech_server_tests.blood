@@ -1,0 +1,16 @@
+namespace clients
+
+test "a server of one's own is asked as OpenAI is, with a key only if it has one" {
+    let cases: Vec<(Option<str>, Vec<(str, str)>)> = [(.Some("k"), [("authorization", "Bearer k")]), (.None, [])]
+    for (key, headers) in cases {
+        let asked = Exchange {
+            url: "http://kokoro:8880/v1/audio/speech", headers: headers.clone(),
+            body: "{\"model\":\"kokoro\",\"voice\":\"jf_alpha\",\"input\":\"原稿\",\"response_format\":\"opus\",\"speed\":1.5}",
+            answer: "ogg", limit_ms: 180_000,
+        }
+        let speaker = Speaker.Server(SpeechServer { url: "http://kokoro:8880/v1", key: key.clone(), model: "kokoro", voice: "jf_alpha", rate: 1.5 })
+        provide { Outside(asked.clone()) } { assert speaker.speak("原稿")? == std.bytes.of_str("ogg") }
+        asked.status = 401
+        provide { Outside(asked) } { assert (try speaker.speak("原稿")) is .Err(_) }
+    }
+}

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Usage: run-agent   (in the folder of a run)
+# Becomes the command the server left in .command: the files that take its output, then its words, each ended by a NUL.
+set -euo pipefail
+mapfile -d '' -t words <.command
+exec >>"${words[0]}" 2>>"${words[1]}"
+exec "${words[@]:2}"

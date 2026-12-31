@@ -1,0 +1,11 @@
+// The server starts and stops the agents' units, and nothing else.
+polkit.addRule(function (action, subject) {
+  if (
+    action.id === "org.freedesktop.systemd1.manage-units" &&
+    subject.user === "kataru" &&
+    /^kataru-agent(-restart)?@[A-Za-z0-9.-]+\.service$/.test(action.lookup("unit")) &&
+    ["start", "stop"].indexOf(action.lookup("verb")) >= 0
+  ) {
+    return polkit.Result.YES;
+  }
+});
