@@ -96,7 +96,7 @@ pub fn drag_on_touch(env: u64, me: u64, v: u64, event: u64) -> u8 {
 }
 
 /// The card is out of sight. It goes back to its place, for when the press does not take it off the list.
-priv fn finish_push(j: jni.Jni, page: u64, drag: u64) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn finish_push(j: jni.Jni, page: u64, drag: u64) needs { app.Tongue, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     press_on(j, page, j.read(j.field(drag, jni.method(DRAG, c"away", STRING))))
     put_at(j, j.field(drag, jni.method(DRAG, c"card", OBJECT)), c"setTranslationX", 0)
     j.put_field(drag, jni.method(DRAG, c"drag", STRING), j.text(std.json.encode(app.Drag {})))
@@ -117,7 +117,7 @@ priv const TOP_CENTER: u64 = 49
 priv const INVISIBLE: u64 = 4
 
 /// Puts the disc over the list, out of sight, and has fingers on the list come to `pull_on_touch`.
-priv fn build_pull(j: jni.Jni, me: u64, b: Brush, area: u64) needs { jni.Vm, std.Unsafe } {
+priv fn build_pull(j: jni.Jni, me: u64, b: Brush, area: u64) needs { app.Tongue, jni.Vm, std.Unsafe } {
     let disc = j.make(c"android/widget/FrameLayout", c"(Landroid/content/Context;)V", [me])
     b.backdrop(disc, "disc")
     b.pad(disc, 8, 8, 8, 8)
@@ -190,7 +190,7 @@ pub fn pull_on_touch(env: u64, me: u64, list: u64, event: u64) -> u8 {
                 }
                 .Back => show_pull(j, page, b, false)
                 .Enough => {
-                    provide { std.sys.SystemFs, Phone(j, page) } {
+                    provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, page) } {
                         press_on(j, page, std.json.encode(app.Press.Refresh))
                     }
                 }

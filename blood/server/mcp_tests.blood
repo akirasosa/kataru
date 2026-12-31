@@ -61,7 +61,7 @@ test "an agent finds an article, and reads it" {
         assert use_tool(app, "read_article", "{\"id\":\"$id\"}")? == ("失敗しました: $id の記事はありません", true)
         std.sys.Fs.make_dir_all("${app.items_dir}/$id")?
         std.sys.Fs.write("${app.items_dir}/$id/article.md", std.bytes.of_str("Typst で数式を書く話。"))?
-        let _ = app.stored() { mut db => try store.complete(mut db, id, "Typst の数式", .None) }?
+        let _ = app.stored() { mut db => try store.complete(mut db, id, "Typst の数式", .None, .None) }?
         index(app)?
 
         let listed = "よく合う順:\n1. 2026-12-16 Typst の数式（id: $id、送ったもの）\n   元: https://x.com/a/status/1\n   ひと言: あとで 読む\n   抜粋: Typst で数式を書く話。…"

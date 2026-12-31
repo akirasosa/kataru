@@ -51,7 +51,12 @@ priv const LINK_BYTES: u64 = 16
 priv const ROBOTS_TXT: str = "User-agent: *\nAllow: /p/\nDisallow: /\n"
 
 /// An answer that is not what was asked for: its status and, in words, why. Without words it has no body.
-priv struct Refusal { status: u16, why: str }
+priv struct Refusal {
+    status: u16
+    why: str
+    /// The same in English, where `why` is in Japanese.
+    english: Option<str> = .None
+}
 
 priv fn json(status: u16, body: str) -> http.Response {
     http.Response.bytes(status, std.bytes.of_str(body).clone()).with_content_type("application/json")
@@ -59,7 +64,7 @@ priv fn json(status: u16, body: str) -> http.Response {
 
 priv fn refusal(no: Refusal) -> http.Response {
     if no.why.is_empty() { return http.Response.empty(no.status) }
-    json(no.status, std.json.encode(contract.Failure { error: no.why.clone() }))
+    json(no.status, std.json.encode(contract.Failure { error: no.why.clone(), error_en: no.english.clone() }))
 }
 
 priv fn done() -> http.Response { json(200, std.json.encode(contract.Done {})) }
@@ -75,8 +80,8 @@ priv fn malformed() -> Refusal { Refusal { status: 400, why: "bad request" } }
 priv fn refused(f: store.Error) -> Refusal needs { std.sys.Stdio, std.sys.Clock } {
     match f {
         .NotFound => not_found(),
-        .Processing => Refusal { status: 409, why: "作っている間は消せません" },
-        .NotDone => Refusal { status: 409, why: "まだできていません" },
+        .Processing => Refusal { status: 409, why: "作っている間は消せません", english: .Some("It cannot be removed while it is being made") },
+        .NotDone => Refusal { status: 409, why: "まだできていません", english: .Some("It is not ready yet") },
         _ => {
             log(.Error, "the store failed", [("cause", "$f")])
             Refusal { status: 500, why: "internal error" }
@@ -229,10 +234,7 @@ priv fn routed(app: App, route: u32, req: http.Request) -> http.Response needs {
         SEARCH_ITEMS => results(app, req)?,
         SETTINGS => json(200, std.json.encode(settings(app)?)),
         CHOOSE => {
-            let model = sent<contract.Choice>(req)?.model
-            if !models_offered(app)?.any({ m => m.id == model }) { fail Refusal { status: 400, why: "使えないモデルです" } }
-            stored(app) { mut db => try store.choose_model(mut db, model) }?
-            json(200, std.json.encode(contract.Choice { model }))
+            json(200, std.json.encode(choose_settings(app, sent<contract.Choice>(req)?)?))
         },
         _ if route != http.NO_ROUTE => answer_mcp(app, req),
         _ => fail not_found(),
@@ -245,17 +247,34 @@ priv fn models_offered(app: App) -> Vec<store.Model> needs { std.sys.Fs, std.sys
     let kept = stored(app) { mut db => try store.kept_models(mut db) }?
     if !kept.is_empty() { return kept }
     let _ = app.queued.try_send(())
-    let why = app.seen.with_mutex { mut seen => seen.no_models.clone() } ?? fail Refusal { status: 502, why: "モデルの一覧をまだ調べています" }
-    fail Refusal { status: 502, why: "モデルの一覧を取れませんでした: $why" }
+    let why = app.seen.with_mutex { mut seen => seen.no_models.clone() } ?? fail Refusal { status: 502, why: "モデルの一覧をまだ調べています", english: .Some("Still looking up the models") }
+    fail Refusal { status: 502, why: "モデルの一覧を取れませんでした: ${why.0}", english: .Some("Could not list the models: ${why.1}") }
 }
 
-/// What the app shows of the agents.
+/// Changes what is named, or nothing when one of it cannot be.
+priv fn choose_settings(app: App, choice: contract.Choice) -> contract.Choice needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal } {
+    let made = choice.clone()
+    if choice.model is .None && choice.language is .None { fail malformed() }
+    if choice.model is .Some(model) && !models_offered(app)?.any({ m => m.id == model }) { fail Refusal { status: 400, why: "使えないモデルです", english: .Some("This model cannot be used") } }
+    if choice.language is .Some(written) {
+        made.language = .Some(language_named(written) ?? fail Refusal { status: 400, why: "言語は 1 行、100 文字までで書いてください", english: .Some("Write the language in one line of at most 100 characters") })
+    }
+    stored(app) { mut db => try {
+        if made.model is .Some(model) { store.choose_model(mut db, model)? }
+        if made.language is .Some(language) { store.choose_language(mut db, language)? }
+    } }?
+    made
+}
+
+/// What the app shows of the agents, and of what they are told.
 priv fn settings(app: App) -> contract.Settings needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refusal } {
     let offered = models_offered(app)?
     let model = model_used(app) catch { f => fail refused(f) }
+    let language = language_used(app) catch { f => fail refused(f) }
     let last = stored(app) { mut db => try store.last_run(mut db, UPDATE_JOB) }?
     contract.Settings {
         model,
+        language: .Some(language),
         models: offered.map { m => contract.Model { id: m.id.clone(), agent: agents.agent_of(m.id), name: m.name.clone(), effort: m.effort.clone() } },
         agy_version: app.seen.with_mutex { mut seen => seen.agy_version.clone() },
         agy_checked_at: last.at,
@@ -299,7 +318,7 @@ priv fn list(app: App) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.s
 }
 
 priv fn submit(app: App, words: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal } {
-    let post = text.sent_post(words) ?? fail Refusal { status: 400, why: "X の投稿の URL が見つかりません" }
+    let post = text.sent_post(words) ?? fail Refusal { status: 400, why: "X の投稿の URL が見つかりません", english: .Some("No link to a post on X was found") }
     let new = store.NewItem { url: post.url.clone(), status_id: .Some(post.id.clone()), note: post.note.clone() }
     let made = stored(app) { mut db => try store.submit(mut db, new) }?
     if made.created {
@@ -328,7 +347,7 @@ priv fn article(app: App, item: contract.Item) -> Option<http.Response> needs { 
         .None => {
             let markdown = store.read_article(app.items_dir, item.id) catch { f => fail refused(f) }
             let .Some(words) = markdown else { return .None }
-            let made = page.article_page(title, words, app.reader.language)
+            let made = page.article_page(title, words, item.language)
             app.pages.with_mutex { mut all => all.keep(item.id, title, now, made) }
             made
         },
@@ -371,7 +390,7 @@ priv fn ask(app: App, url: str) -> http.Response needs { std.sys.Fs, std.sys.Clo
         }
         asked
     } }?
-    let added_now = made ?? fail Refusal { status: 404, why: "この候補はもうありません" }
+    let added_now = made ?? fail Refusal { status: 404, why: "この候補はもうありません", english: .Some("This candidate is gone") }
     let _ = app.queued.try_send(())
     added(added_now)
 }

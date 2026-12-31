@@ -17,8 +17,8 @@ priv struct Limits {
 /// limit is only for a script refused with the first.
 priv const OF_GOOGLE: Limits = Limits { request_bytes: 5_000, sentence: 100, refused_sentence: .Some(80) }
 
-/// As many characters of an alphabet as of Japanese say about a third, so more of them make a sentence. Unlike the limits
-/// for Japanese these are no measured ones.
+/// For a script without a letter of Japanese, Chinese or Korean. As many characters of an alphabet as of Japanese say about
+/// a third, so more of them make a sentence. Unlike the limits for Japanese these are no measured ones.
 priv const OF_GOOGLE_SPACED: Limits = Limits { request_bytes: 5_000, sentence: 250, refused_sentence: .Some(100) }
 
 /// OpenAI takes 4,096 characters, or 2,000 tokens with its newer models: this is 1,000 characters of Japanese.
@@ -113,10 +113,14 @@ priv fn text_of(chars: [u32]) -> str {
 
 /// Whether words stand apart, as in English, and not in one line, as in Japanese.
 priv fn is_spaced(chars: [u32]) -> bool {
-    // From here on are the marks and letters of Japanese and Chinese.
-    for c in chars { if c >= 0x3000 { return false } }
+    // From here on are the marks and letters of Japanese and Chinese, and those of Korean, which has spaces.
+    for c in chars { if c >= 0x3000 && !(c >= 0xac00 && c <= 0xd7af) { return false } }
     true
 }
+
+/// Whether a sentence ends with this and a space: the marks of Latin letters, of Hindi and its neighbors, of Arabic, and
+/// of Urdu.
+priv fn is_stop(c: u32) -> bool { c == '.' || c == '!' || c == '?' || c == '।' || c == '؟' || c == '۔' }
 
 /// Adds the sentence, as sentences of no more characters than the limit. Each but the last gets the `stop`.
 priv fn push_shortened(mut into: Vec<str>, chars: [u32], limit: u64, stop: str) {
@@ -140,7 +144,7 @@ priv fn sentences_of(script: str, limit: u64) -> Vec<str> {
     for i in 0..chars.len() {
         let c = chars[i]
         let is_end = c == '。' || c == '！' || c == '？'
-            || (c == 32 && i > 0 && (chars[i - 1] == '.' || chars[i - 1] == '!' || chars[i - 1] == '?'))
+            || (c == 32 && i > 0 && is_stop(chars[i - 1]))
         if is_end {
             push_shortened(mut out, chars[from..i + 1], limit, stop)
             from = i + 1
@@ -173,7 +177,7 @@ priv fn spoken(parts: [str], speaker: clients.Speaker, until: u64) -> Vec<Vec<u8
 pub fn make_speech(script: str, speaker: clients.Speaker) -> Audio needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
     let until = std.sys.Clock.now() + SPEECH_NS
     let limits = match speaker {
-        .Google(_) => if is_spaced(chars_of(script)) { OF_GOOGLE_SPACED } else { OF_GOOGLE },
+        .Google(_) => if chars_of(script).any({ c => c >= 0x3000 }) { OF_GOOGLE } else { OF_GOOGLE_SPACED },
         .Server(_) => OF_SERVER,
     }
     let files = match (try spoken(parts_of(script, limits.sentence, limits.request_bytes), speaker, until)) {

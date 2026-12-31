@@ -48,7 +48,7 @@ priv fn write(app: App, status_id: str, title: str, article: str) -> str needs {
     let id = queued(app, status_id)?
     std.sys.Fs.make_dir_all("${app.items_dir}/$id")?
     std.sys.Fs.write("${app.items_dir}/$id/article.md", std.bytes.of_str(article))?
-    let _ = app.stored() { mut db => try store.complete(mut db, id, title, .None) }?
+    let _ = app.stored() { mut db => try store.complete(mut db, id, title, .None, .None) }?
     id
 }
 

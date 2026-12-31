@@ -58,14 +58,14 @@ priv fn kept_as(m: agents.Offered) -> store.Model { store.Model { id: m.id.clone
 /// Lists the models again and looks at agy's version, for the app to be told of both.
 pub fn look_at_agents(app: App, making: Making) needs { agents.Commands, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     see_version(app, making)
-    // For the log and for the app: the name of a database's error would tell the user nothing.
-    let failure: Option<(str, str)> = match (try list_models(app, making)) {
+    // For the log, and for the app in Japanese and in English: the name of a database's error would tell the user nothing.
+    let failure: Option<(str, (str, str))> = match (try list_models(app, making)) {
         .Ok(_) => .None,
-        .Err(.Agent { why }) => .Some((why.clone(), why)),
-        .Err(.Store { cause }) => .Some(("$cause", "サーバーのデータベースを読み書きできませんでした")),
+        .Err(.Agent { why }) => .Some((why.clone(), (why.clone(), why))),
+        .Err(.Store { cause }) => .Some(("$cause", ("サーバーのデータベースを読み書きできませんでした", "the server could not use its database"))),
     }
     if failure is .Some((cause, _)) { log(.Warn, "could not list the models", [("cause", cause.clone())]) }
-    let shown: Option<str> = if failure is .Some((_, words)) { .Some(words.clone()) } else { .None }
+    let shown: Option<(str, str)> = if failure is .Some((_, words)) { .Some(words.clone()) } else { .None }
     app.seen.with_mutex { mut seen => seen.no_models = shown.clone() }
 }
 

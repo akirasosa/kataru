@@ -40,6 +40,9 @@ pub struct Model {
 @derive(std.Json, Eq, Show)
 pub struct Settings {
     pub model: str
+    /// The language of the articles made from now on, in the words of whoever chose it. None from an older server.
+    @std.Json(omit_empty: true)
+    pub language: Option<str>
     pub models: Vec<Model>
     pub agy_version: Option<str>
     pub agy_checked_at: Option<str>
@@ -61,9 +64,14 @@ pub struct Update {
 @derive(std.Json, Eq, Show)
 pub struct Ask { pub url: str }
 
-/// The body of POST /api/settings, and its answer.
+/// The body of POST /api/settings, and its answer: what is to change, and then what it is now.
 @derive(std.Json, Eq, Show)
-pub struct Choice { pub model: str }
+pub struct Choice {
+    @std.Json(omit_empty: true)
+    pub model: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub language: Option<str> = .None
+}
 
 /// The body of POST /api/devices: the phone's FCM token.
 @derive(std.Json, Eq, Show)
@@ -79,4 +87,9 @@ pub struct Done {}
 
 /// The body of every answer that is not a success.
 @derive(std.Json, Eq, Show)
-pub struct Failure { pub error: str }
+pub struct Failure {
+    pub error: str
+    /// The same in English, where `error` is in Japanese.
+    @std.Json(omit_empty: true)
+    pub error_en: Option<str> = .None
+}

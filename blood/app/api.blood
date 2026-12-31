@@ -19,9 +19,10 @@ pub service Api {
 }
 
 /// Why the server refused, in its own words when it gave any.
-priv fn reason(answer: Answer) -> str {
+priv fn reason(answer: Answer) -> str needs { Tongue } {
     try {
-        std.json.decode<contract.Failure>(answer.body)?.error
+        let failure = std.json.decode<contract.Failure>(answer.body)?
+        said_by_server(failure.error, failure.error_en)
     } catch {
         std.json.Bad => "HTTP ${answer.status}"
     }

@@ -15,6 +15,7 @@ pub fn tell_phones(app: App, making: Making, item: contract.Item) needs { client
     data.insert("status", if item.status is .Done { "done" } else { "failed" })
     data.insert("title", item.title.clone() ?? "")
     data.insert("error", item.error.clone() ?? "")
+    data.insert("error_en", item.error_en.clone() ?? "")
     for token in tokens {
         let is_there = clients.notify(token, data) catch { e => {
             log(.Warn, "could not notify a phone", [("id", item.id.clone()), ("cause", e.words())])

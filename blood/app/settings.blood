@@ -1,4 +1,4 @@
-/// The settings: which model writes the articles that are made from now on.
+/// The choice of the model that writes the articles made from now on.
 namespace app
 
 /// The subscription each agent runs on, as the user knows it; an agent not here goes by its own name.
@@ -105,15 +105,15 @@ priv fn effort_of(id: str, chosen: Option<contract.Model>) -> str {
 }
 
 /// `on` is whether the choice can be changed now.
-priv fn settings_rows(settings: contract.Settings, looked_at: Option<str>, on: bool, zone_sec: i64) -> Vec<Node> {
+priv fn settings_rows(settings: contract.Settings, looked_at: Option<str>, on: bool, zone_sec: i64) -> Vec<Node> needs { Tongue } {
     let all = choices(settings, looked_at)
-    let rows: Vec<Node> = [words("記事を作るモデル", .Title, .Normal, 1)]
+    let rows: Vec<Node> = [words(say("Model that writes the articles", "記事を作るモデル"), .Title, .Normal, 1)]
     if all.agents.len() > 1 {
         let of = [Chip { name: agent_name(agent), chosen: agent == all.agent, press: .LookAt { agent: agent.clone() } } for agent in all.agents]
         rows.push(.Choice { of: move of, on: true })
     }
     if !all.is_listed {
-        rows.push(words("今のモデルは一覧にありません: ${settings.model}", .Small, .Error, 1))
+        rows.push(words(say("The current model is no longer listed: ${settings.model}", "今のモデルは一覧にありません: ${settings.model}"), .Small, .Error, 1))
     }
     for one in all.models {
         rows.push(.Radio { name: one.name.clone(), chosen: one.chosen, on, press: .Choose { model: one.id.clone() } })
@@ -125,11 +125,11 @@ priv fn settings_rows(settings: contract.Settings, looked_at: Option<str>, on: b
     }
     if settings.agy_version is .Some(version) {
         let checked: Option<str> = if settings.agy_checked_at is .Some(at) { moment(at, zone_sec) } else { .None }
-        let more = if checked is .Some(time) { " · $time に更新を確認" } else { "" }
+        let more = if checked is .Some(time) { say(" · checked for updates $time", " · $time に更新を確認") } else { "" }
         rows.push(words("agy $version$more", .Small, .Muted, 0))
     }
     if settings.agy_update_error is .Some(why) {
-        rows.push(words("更新できませんでした: $why", .Small, .Error, 3))
+        rows.push(words(say("Could not update: $why", "更新できませんでした: $why"), .Small, .Error, 3))
     }
     rows
 }

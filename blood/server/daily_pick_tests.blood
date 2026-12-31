@@ -159,7 +159,7 @@ test "a story told before is passed over, but not one that is only near" {
             // By the title of its article too.
             let first: Vec<str> = []
             app.stored() { mut db => try store.each_item(mut db) { item => first.push(item.id.clone()) } }?
-            let _ = app.stored() { mut db => try store.complete(mut db, first[0], "rust 2.0 の新機能", .None) }?
+            let _ = app.stored() { mut db => try store.complete(mut db, first[0], "rust 2.0 の新機能", .None, .None) }?
             assert !chosen_urls(choose(app, counts(2, 1))?).contains(RUST)
         }
     }

@@ -1,9 +1,9 @@
 namespace server
 
-/// Whether each item is done or why it failed, the oldest first.
+/// Whether each item is done and in which language, or why it failed in Japanese and in English, the oldest first.
 priv fn how_all_went(app: App) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
     let went: Vec<str> = []
-    app.stored() { mut db => try store.each_item(mut db) { item => went.push("${item.status_id.clone() ?? ""} ${item.status} ${item.error.clone() ?? ""}") } }?
+    app.stored() { mut db => try store.each_item(mut db) { item => went.push("${item.status_id.clone() ?? ""} ${item.status} ${item.error.clone() ?? item.language.clone() ?? ""}${if item.error_en is .Some(why) { " / $why" } else { "" }}") } }?
     went.sort()
     went
 }
@@ -19,21 +19,21 @@ priv layer LastRun(app: App, last: u64): agents.Commands needs { agents.Commands
 }
 
 test "what is sent is made one by one, on after a failure, and the search is told of what is done" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, GoogleCloud([]), Acting([Act { files: [("result.json", "{\"error\":\"投稿が消えていました\"}")] }, writes("題")]) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, GoogleCloud([]), Acting([Act { files: [("result.json", "{\"error\":\"投稿が消えていました\"}")] }, Act { files: [] }, writes("題")]) } {
         let app = new_app()?
         defer app_closed(move app)
         let making = test_making()?
         app.stored() { mut db => try store.add_device(mut db, "phone") }?
         let old = finished(app, "# 前の記事", "audio.ogg")?
         std.sys.Clock.sleep(std.time.seconds((KEPT_DAYS + 1) * DAY_S))
-        for id in ["1", "2"] {
+        for id in ["1", "2", "3"] {
             let _ = queued(app, id)?
             std.sys.Clock.sleep(std.time.seconds(1))
         }
         std.sys.Fs.make_dir_all("${making.runs}/old")?
         std.sys.Clock.sleep(std.time.seconds((RUN_KEPT_DAYS + 1) * 86_400))
-        provide { LastRun(app, 2) } { make_articles(app, making) }
-        assert how_all_went(app)? == ["1 Status.Failed 投稿が消えていました", "2 Status.Done "]
+        provide { LastRun(app, 3) } { make_articles(app, making) }
+        assert how_all_went(app)? == ["1 Status.Failed 投稿が消えていました", "2 Status.Failed 解説ができませんでした（agy の終了コード 0） / The article could not be made (agy ended with code 0)", "3 Status.Done ja-JP"]
         assert app.finished.recv_timeout(0) is .Ok(_)
         // Each is told of as it ends. The old one was copied before it went.
         let told = Asked.seen()
@@ -65,7 +65,7 @@ test "an idle worker is woken by what is sent, tried again or asked for, and end
         let id = std.json.decode<contract.Item>(sent)?.id.clone()
         let _ = ask_api(app, post("/api/items/$id/retry", ""))
         assert app.queued.recv_timeout(0) is .Ok(_)
-        let _ = app.stored() { mut db => try store.fail_item(mut db, id, "") }?
+        let _ = app.stored() { mut db => try store.fail_item(mut db, id, "", .None) }?
         app.stored() { mut db => try store.record_picks(mut db, [], [store.Candidate { url: "https://a.example/1", title: "One", author: "a", text: "" }]) }?
         assert ask_api(app, post("/api/candidates", "{\"url\":\"https://a.example/1\"}")).0 == 201
         assert app.queued.recv_timeout(0) is .Ok(_)

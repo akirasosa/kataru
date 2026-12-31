@@ -40,7 +40,7 @@ priv fn new_session(j: jni.Jni, play: u64) -> u64 needs { jni.Vm, std.Unsafe } {
     session
 }
 
-priv fn tell_session(j: jni.Jni, session: u64, item: contract.Item, playing: app.Playing, position: u64, percent: u64) needs { jni.Vm, std.Unsafe } {
+priv fn tell_session(j: jni.Jni, session: u64, item: contract.Item, playing: app.Playing, position: u64, percent: u64) needs { app.Tongue, jni.Vm, std.Unsafe } {
     let facts = j.make(FACTS, c"()V", [])
     let put = jni.method(FACTS, c"putString", c"(Ljava/lang/String;Ljava/lang/String;)Landroid/media/MediaMetadata$$Builder;")
     let _ = j.object(facts, put, [j.text("android.media.metadata.TITLE"), j.text(app.title_of(item))])
@@ -58,7 +58,7 @@ priv fn tell_session(j: jni.Jni, session: u64, item: contract.Item, playing: app
     let _ = j.object(state, jni.method(STATE, c"setActions", c"(J)Landroid/media/session/PlaybackState$$Builder;"), [ACTIONS])
     let _ = j.object(state, jni.method(STATE, c"setState", c"(IJF)Landroid/media/session/PlaybackState$$Builder;"), [now, at, float(percent)])
     // Android 13 and later draws the player's buttons from here, and has no place of its own for this one.
-    let back = j.make(CUSTOM, c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V", [j.text("back"), j.text("15秒戻す"), BACK_ICON])
+    let back = j.make(CUSTOM, c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V", [j.text("back"), j.text(app.say("Back 15 seconds", "15秒戻す")), BACK_ICON])
     let back_whole = j.object(back, jni.method(CUSTOM, c"build", c"()Landroid/media/session/PlaybackState$$CustomAction;"), [])
     let add = jni.method(STATE, c"addCustomAction", c"(Landroid/media/session/PlaybackState$$CustomAction;)Landroid/media/session/PlaybackState$$Builder;")
     let _ = j.object(state, add, [back_whole])
@@ -71,8 +71,8 @@ priv fn author_of(item: contract.Item) -> str {
     if item.source is .Some(source) { source.author.clone() } else { "kataru" }
 }
 
-priv fn playing_notice(j: jni.Jni, play: u64, session: u64, item: contract.Item, playing: bool) -> u64 needs { jni.Vm, std.Unsafe } {
-    let channel = j.make(c"android/app/NotificationChannel", c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V", [j.text("playing"), j.text("再生"), QUIET])
+priv fn playing_notice(j: jni.Jni, play: u64, session: u64, item: contract.Item, playing: bool) -> u64 needs { app.Tongue, jni.Vm, std.Unsafe } {
+    let channel = j.make(c"android/app/NotificationChannel", c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V", [j.text("playing"), j.text(app.say("Playback", "再生")), QUIET])
     let manager = c"android/app/NotificationManager"
     j.do(system_service(j, play, "notification"), jni.method(manager, c"createNotificationChannel", c"(Landroid/app/NotificationChannel;)V"), [channel])
 
@@ -84,13 +84,13 @@ priv fn playing_notice(j: jni.Jni, play: u64, session: u64, item: contract.Item,
     // Notification.VISIBILITY_PUBLIC: whole on the lock screen too.
     let _ = j.object(b, jni.method(NOTICE, c"setVisibility", c"(I)Landroid/app/Notification$$Builder;"), [1])
     let _ = j.object(b, jni.method(NOTICE, c"setContentIntent", c"(Landroid/app/PendingIntent;)Landroid/app/Notification$$Builder;"), [open_app(j, play)])
-    add_button(j, b, play, BACK_ICON, "15秒戻す", .Back)
+    add_button(j, b, play, BACK_ICON, app.say("Back 15 seconds", "15秒戻す"), .Back)
     if playing {
-        add_button(j, b, play, PAUSE_ICON, "一時停止", .Toggle)
+        add_button(j, b, play, PAUSE_ICON, app.say("Pause", "一時停止"), .Toggle)
     } else {
-        add_button(j, b, play, PLAY_ICON, "再生", .Toggle)
+        add_button(j, b, play, PLAY_ICON, app.say("Play", "再生"), .Toggle)
     }
-    add_button(j, b, play, NEXT_ICON, "次へ", .Next)
+    add_button(j, b, play, NEXT_ICON, app.say("Next", "次へ"), .Next)
 
     let class = c"android/app/Notification$$MediaStyle"
     let style = j.make(class, c"()V", [])

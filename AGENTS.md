@@ -19,7 +19,7 @@
 
 - Use this repository's words: item (something sent or picked), article (the explanation), pick (a post chosen each morning), share (a public link), run (one execution of agy or codex).
 - Comments say why. Names and code say what. The comment of a declaration is one or more English sentences, each with a period.
-- What the app shows, the server's messages included, is in Japanese. Scripts print English.
+- What the app shows is in English and Japanese, side by side in the code (`app.say`). A message of the server that the app shows comes in both too: `error` in Japanese, `error_en` in English. Scripts print English.
 
 ## What has to stay compatible
 

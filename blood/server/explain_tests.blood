@@ -7,7 +7,7 @@ priv struct Act {
 }
 
 priv fn writes(title: str) -> Act {
-    Act { files: [("result.json", "{\"title\": \"$title\"}"), ("article.md", "# 記事\n"), ("narration.txt", "原稿。\n")] }
+    Act { files: [("result.json", "{\"title\": \"$title\", \"language\": \"ja-JP\"}"), ("article.md", "# 記事\n"), ("narration.txt", "原稿。\n")] }
 }
 
 /// An agent that does one act after another, the last over and over. It notes what it was run with.
@@ -71,19 +71,36 @@ test "the article and the audio of its narration go to the item's folder" {
         assert told_of(try make(app, test_making()?, item)) == "題 1"
         assert store.read_article(app.items_dir, item.id)? == .Some("# 記事\n")
         assert words_in(std.sys.Fs.read("${app.items_dir}/${item.id}/audio.ogg")?) == ["原稿。"]
-        assert Asked.seen() == "agy gemini-4-hydrogen-high 60 {\"url\":\"https://x.com/a/status/1\",\"note\":\"メモ\"} 指示 続き\nV [原稿。]\n"
+        assert Asked.seen() == "agy gemini-4-hydrogen-high 60 {\"url\":\"https://x.com/a/status/1\",\"note\":\"メモ\"} 指示 続き\nja-JP-V-A [原稿。]\n"
     }
 }
 
-test "the agent is told who reads the article, and in which language" {
-    for (reader, told) in [(Reader { name: "Kim", language: "en" }, "Kim に分かる英語の文章\n解説・原稿・タイトルは、すべて英語で書く。\n 続き"), (Reader { name: "Lee" }, "Lee に分かる日本語の文章 続き")] {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([writes("題")]) } {
-            let app = open_app(Config { port: 1, data: "/data", reader: reader.clone() }, test_keys())?
+test "the agent is told who reads the article, and in which language: the one chosen, or else the environment's" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([writes("題")]) } {
+        let app = open_app(Config { port: 1, data: "/data", reader: Reader { name: "Kim", language: "French" } }, test_keys())?
+        defer app_closed(move app)
+        let making = test_making()?
+        std.sys.Fs.write("/repo/agent/AGENTS.md", std.bytes.of_str("{{reader}}: {{language}}"))?
+        let _ = make(app, making, an_item(app)?)?
+        assert Asked.seen().contains("Kim: French 続き")
+        app.stored() { mut db => try store.choose_language(mut db, "やさしい日本語") }?
+        std.sys.Fs.remove_tree(making.runs)?
+        let _ = make(app, making, an_item(app)?)?
+        assert Asked.seen().contains("Kim: やさしい日本語 続き")
+    }
+}
+
+test "an article is read aloud in its own language, and is there alone when no voice speaks it" {
+    for (tag, voice, seconds) in [("en-US", "en-US-Chirp3-HD-Puck", 1i64), ("eo", "", 0), ("en_GB", "en-GB-Chirp3-HD-Puck", 1), ("", "", 0), ("en><script>", "", 0)] {
+        let act = Act { files: [("result.json", "{\"title\": \"T\", \"language\": \"$tag\"}"), ("article.md", "a"), ("narration.txt", "b")] }
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, Speaking([]), Acting([act]) } {
+            let app = new_app()?
             defer app_closed(move app)
-            let making = test_making()?
-            std.sys.Fs.write("/repo/agent/AGENTS.md", std.bytes.of_str("{{reader}} に分かる{{language}}の文章"))?
-            assert told_of(try make(app, making, an_item(app)?)) == "題 1"
-            assert Asked.seen().contains("$told\n")
+            let made = make(app, test_making()?, an_item(app)?)?
+            let known = if tag == "" || tag.contains("<") { "und" } else { tag.replace("_", "-") }
+            assert made.language == known && made.seconds == seconds
+            let heard = Asked.seen()
+            assert if voice == "" { !heard.contains("[b]") } else { heard.ends_with("$voice [b]\n") }
         }
     }
 }
@@ -94,8 +111,12 @@ test "only the audio is made again after only the audio failed, and all of it af
         defer app_closed(move app)
         let item = an_item(app)?
         let making = test_making()?
-        assert told_of(try make(app, making, item)) == "音声ができませんでした。「もう一度」を押すと、音声だけを作り直します"
-        assert told_of(try make(app, making, item)) == "音声ができませんでした。「もう一度」を押すと、記事から作り直します"
+        let .Failed { why, english } = (try make(app, making, item)).err() ?? MakeError.CalledOff else { assert false; return }
+        assert why == "音声ができませんでした。「もう一度」を押すと、音声だけを作り直します"
+        assert english == .Some("The recording could not be made. “Try again” makes only the recording again")
+        let .Failed { why: again, english: again_en } = (try make(app, making, item)).err() ?? MakeError.CalledOff else { assert false; return }
+        assert again == "音声ができませんでした。「もう一度」を押すと、記事から作り直します"
+        assert again_en == .Some("The recording could not be made. “Try again” starts over from the article")
         assert told_of(try make(app, making, item)) == "2 回目 1"
         assert told_of(try make(app, making, item)) == "2 回目 1"
     }
@@ -123,7 +144,7 @@ test "why there is no article is told in words" {
     }
     for nothing in ["null", "\"\"", "false"] {
         let files = whole.clone()
-        files.push(("result.json", "{\"title\": \"題\", \"error\": $nothing}"))
+        files.push(("result.json", "{\"title\": \"題\", \"language\": \"ja\", \"error\": $nothing}"))
         cases.push((Act { files }, "題 1"))
     }
     for (act, why) in cases {
@@ -187,7 +208,7 @@ test "the agents' group reads what is put in the folder of a run, which it canno
         agents.write_shared("$at/repo/agent/AGENTS.md", "")?
         let making = Making { repo: "$at/repo", runs: "$at/runs", limit_s: 1, speaker: .Some(a_voice()), on_vm: false, bucket: .None, in_units: true, agent: agents.AgentEnv { path: "", others: [] } }
         let item = std.json.decode<contract.Item>("{\"id\":\"a\",\"url\":\"u\",\"note\":\"\",\"status\":\"queued\",\"created_at\":\"\",\"listened\":false}")?
-        prepare(making, Reader {}, "$at/runs/a", item)?
+        prepare(making, Reader {}, "English", "$at/runs/a", item)?
         assert (std.sys.Fs.stat("$at/runs/a")?.mode.to_u32() & 0o777) == 0o700
         for name in ["input.json", "AGENTS.md"] { assert (std.sys.Fs.stat("$at/runs/a/$name")?.mode.to_u32() & 0o040) == 0o040 }
     }

@@ -1,0 +1,16 @@
+/// The language of the app's own words: Japanese on a phone set to it, and English on any other. The articles have one of
+/// their own.
+namespace app
+
+pub service Tongue {
+    fn is_japanese() -> bool
+}
+
+pub fn say(english: str, japanese: str) -> str needs { Tongue } {
+    if Tongue.is_japanese() { japanese.clone() } else { english.clone() }
+}
+
+/// What the server says, which comes in both, unless an older server or an agent said it.
+priv fn said_by_server(words: str, english: Option<str>) -> str needs { Tongue } {
+    say(english ?? words.clone(), words)
+}

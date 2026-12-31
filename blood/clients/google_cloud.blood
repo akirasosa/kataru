@@ -11,11 +11,39 @@ priv const SPEECH_LIMIT_MS: u64 = 180_000
 
 /// Who reads a text aloud.
 pub struct Voice {
-    /// Such as `ja-JP-Chirp3-HD-Puck`.
+    /// Such as `Puck`, who speaks every language of Chirp 3: HD, or `ja-JP-Neural2-B`, who speaks one.
     pub name: str
-    pub language: str
     /// How fast, where 1 is the voice's own speed.
     pub rate: f64
+}
+
+/// The languages of Chirp 3: HD, as https://cloud.google.com/text-to-speech/docs/chirp3-hd lists them. Of those that
+/// differ only in the region, the first is for a region that is not here.
+priv const SPOKEN: str = "en-US en-AU en-GB en-IN es-US es-ES fr-FR fr-CA nl-NL nl-BE ar-XA bg-BG bn-IN cmn-CN cs-CZ da-DK de-DE el-GR et-EE fi-FI gu-IN he-IL hi-IN hr-HR hu-HU id-ID it-IT ja-JP kn-IN ko-KR lt-LT lv-LV ml-IN mr-IN nb-NO pa-IN pl-PL pt-BR ro-RO ru-RU sk-SK sl-SI sr-RS sv-SE sw-KE ta-IN te-IN th-TH tr-TR uk-UA ur-IN vi-VN yue-HK"
+
+/// The language of a tag as Google's voices call it, without the region.
+priv fn spoken_as(tag: str) -> str {
+    let parts = tag.lower().split("-")
+    match parts[0] {
+        "zh" => if parts.contains("hk") || parts.contains("mo") { "yue" } else { "cmn" },
+        "no" | "nn" => "nb",
+        first => first.clone(),
+    }
+}
+
+/// The voice for a text in the language of a tag such as `en-US`, by its full name; none when Google has none.
+pub fn Voice.in_language(voice: Voice, tag: str) -> Option<Voice> {
+    let language = spoken_as(tag)
+    let parts = voice.name.split("-")
+    let is_full = parts.len() > 2
+    if is_full && spoken_as(parts[0]) == language { return .Some(Voice { name: voice.name.clone(), rate: voice.rate }) }
+    let person = if !is_full || voice.name.contains("-Chirp3-HD-") { parts[parts.len() - 1].clone() } else { "Puck" }
+    let found: Option<str> = .None
+    for one in SPOKEN.split(" ") {
+        if one.lower() == tag.lower() { found = .Some(one.clone()); break }
+        if found is .None && spoken_as(one) == language { found = .Some(one.clone()) }
+    }
+    .Some(Voice { name: "${found?}-Chirp3-HD-$person", rate: voice.rate })
 }
 
 @derive(std.Json)
@@ -83,12 +111,14 @@ pub fn add_object(bucket: str, name: str, move data: Vec<u8>, content_type: str)
     let _ = answered_in_full(asked, Ask { url, headers: authorized(asked)?, body: .Some(data), body_type: content_type.clone() }, 412)?
 }
 
-/// The Ogg Opus file of a text read aloud. The API refuses a text over 5,000 bytes, and one with a long sentence.
+/// The Ogg Opus file of a text read aloud, by a voice given by its full name. The API refuses a text over 5,000 bytes, and one with a long sentence.
 pub fn speak(words: str, voice: Voice) -> Vec<u8> needs { Web } fails { Error } {
     let asked = "speech"
+    // A full name begins with the language and the region.
+    let parts = voice.name.split("-")
     let body = Speak {
         input: SpeechInput { text: words.clone() },
-        voice: SpeechVoice { language_code: voice.language.clone(), name: voice.name.clone() },
+        voice: SpeechVoice { language_code: std.text.join(parts[..std.num.min<u64>(parts.len(), 2)].to_vec(), "-"), name: voice.name.clone() },
         audio_config: AudioConfig { audio_encoding: "OGG_OPUS", speaking_rate: voice.rate },
     }
     let ask = Ask { url: "https://texttospeech.googleapis.com/v1/text:synthesize", headers: authorized(asked)?, body: .Some(std.bytes.of_str(std.json.encode(body))), limit_ms: SPEECH_LIMIT_MS }

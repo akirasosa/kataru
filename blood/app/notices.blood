@@ -8,6 +8,8 @@ pub struct Push {
     pub status: str
     pub title: str
     pub error: str
+    /// The same in English.
+    pub error_en: str
 }
 
 /// What a tap asks of the app.
@@ -30,20 +32,20 @@ pub struct Notice {
 }
 
 /// None for a push that names no post.
-pub fn notice_of(push: Push) -> Option<Notice> {
+pub fn notice_of(push: Push) -> Option<Notice> needs { Tongue } {
     if !contract.is_item_id(push.id) {
         return .None
     }
     if push.status == "done" {
         return .Some(Notice {
             id: push.id.clone()
-            heading: "できました"
+            heading: say("Ready", "できました")
             words: push.title.clone()
             tap: .Play
-            button: .Some((.Read, "解説を読む"))
+            button: .Some((.Read, say("Read", "解説を読む")))
         })
     }
-    .Some(Notice { id: push.id.clone(), heading: "作れませんでした", words: push.error.clone(), tap: .Open, button: .None })
+    .Some(Notice { id: push.id.clone(), heading: say("Could not be made", "作れませんでした"), words: said_by_server(push.error, if push.error_en == "" { .None } else { .Some(push.error_en.clone()) }), tap: .Open, button: .None })
 }
 
 /// How a tap is written in what opens the app.

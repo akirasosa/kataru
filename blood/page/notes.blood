@@ -237,7 +237,7 @@ priv fn put_notes(mut p: Page) {
     }
     p.out = move article
     p.spent = 0
-    p.out.push_str("<section data-footnotes class=\"footnotes\"><h3 id=\"footnote-label\">注</h3>\n<ol>\n")
+    p.out.push_str("<section data-footnotes class=\"footnotes\"><h3 id=\"footnote-label\">${if p.is_japanese { "注" } else { "Notes" }}</h3>\n<ol>\n")
     for i in 0..made.len() {
         let label = p.notes.all[p.notes.order[i]].label.clone()
         p.out.push_str("<li id=\"user-content-fn-")
@@ -252,7 +252,7 @@ priv fn put_notes(mut p: Page) {
             p.out.push_str("<a href=\"#user-content-fnref-")
             put_address(mut p, label)
             if n > 1 { p.out.push_str("-$n") }
-            p.out.push_str("\" data-footnote-backref=\"\" aria-label=\"本文に戻る\" class=\"data-footnote-backref\">↩")
+            p.out.push_str("\" data-footnote-backref=\"\" aria-label=\"${if p.is_japanese { "本文に戻る" } else { "Back to the text" }}\" class=\"data-footnote-backref\">↩")
             if n > 1 { p.out.push_str("<sup>$n</sup>") }
             p.out.push_str("</a>")
         }

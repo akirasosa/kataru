@@ -82,19 +82,19 @@ pub fn task_run(env: u64, me: u64) {
             let a = j.field(me, jni.method(TASK, c"a", OBJECT))
             let b = j.field(me, jni.method(TASK, c"b", OBJECT))
             if kind == Kind.DoJob.name() {
-                provide { std.sys.SystemFs, Phone(j, a) } {
+                provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, a) } {
                     provide { Api(j, connection_of(j, a), SHORT_MS) } {
                         do_job(j, a, b)
                     }
                 }
             } else if kind == Kind.Refresh.name() || kind == Kind.RefreshShown.name() {
-                provide { std.sys.SystemFs, Phone(j, a) } {
+                provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, a) } {
                     provide { Api(j, connection_of(j, a), SHORT_MS) } {
                         refresh_all(j, a, j.read(b), kind == Kind.RefreshShown.name())
                     }
                 }
             } else if kind == Kind.Errand.name() {
-                provide { std.sys.SystemFs } {
+                provide { Tongue(language_of(j)), std.sys.SystemFs } {
                     if (try std.json.decode<app.Errand>(j.read(b))) is .Ok(errand) {
                         let to = if errand is .Connect { to: tried } { tried.clone() } else { connection_of(j, a) }
                         provide { Api(j, to, LONG_MS) } {
@@ -111,7 +111,7 @@ pub fn task_run(env: u64, me: u64) {
             } else if kind == Kind.Tell.name() {
                 show_words(j, a, b)
             } else {
-                provide { std.sys.SystemFs, Phone(j, a) } {
+                provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, a) } {
                     show_on_screen(j, kind, a, b)
                 }
             }
@@ -119,7 +119,7 @@ pub fn task_run(env: u64, me: u64) {
     }
 }
 
-priv fn refresh_all(j: jni.Jni, context: u64, wanted: str, is_shown: bool) needs { app.Api, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn refresh_all(j: jni.Jni, context: u64, wanted: str, is_shown: bool) needs { app.Tongue, app.Api, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     let files = files_of(j, context)
     // What was heard here goes at once, and what was heard elsewhere once the list says so.
     clear_heard(j, context)
@@ -154,7 +154,7 @@ priv fn refresh_all(j: jni.Jni, context: u64, wanted: str, is_shown: bool) needs
     }
 }
 
-priv fn show_on_screen(j: jni.Jni, kind: str, a: u64, b: u64) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn show_on_screen(j: jni.Jni, kind: str, a: u64, b: u64) needs { app.Tongue, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     if kind == Kind.Arrive.name() {
         bring(j, a, j.read(b))
     } else if kind == Kind.ArriveFront.name() {

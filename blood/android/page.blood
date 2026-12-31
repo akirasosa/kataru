@@ -44,7 +44,7 @@ pub fn page_on_create(env: u64, me: u64, saved: u64) {
         provide { jni.Vm } {
             let j = jni.Jni { env }
             j.above(me, jni.method(ACTIVITY, c"onCreate", c"(Landroid/os/Bundle;)V"), [saved])
-            provide { std.sys.SystemFs, Phone(j, me) } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, me) } {
                 keep_screen(j, me, first_screen(j, me, saved))
                 build(j, me)
                 show_page(j, me)
@@ -60,7 +60,7 @@ pub fn page_on_create(env: u64, me: u64, saved: u64) {
     }
 }
 
-priv fn press_by_tap(j: jni.Jni, me: u64, opening: app.Opening) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn press_by_tap(j: jni.Jni, me: u64, opening: app.Opening) needs { app.Tongue, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     if app.is_tap(opening) {
         app.Phone.saw("tap", [("tap", opening.tap.clone()), ("item", opening.id.clone()), ("again", "${opening.is_restored || opening.is_from_recents}")])
     }
@@ -76,7 +76,7 @@ pub fn page_on_intent(env: u64, me: u64, intent: u64) {
         provide { jni.Vm } {
             let j = jni.Jni { env }
             j.above(me, jni.method(ACTIVITY, c"onNewIntent", c"(Landroid/content/Intent;)V"), [intent])
-            provide { std.sys.SystemFs, Phone(j, me) } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, me) } {
                 press_by_tap(j, me, opening_of(j, intent, false))
             }
         }
@@ -138,7 +138,7 @@ pub fn page_on_start(env: u64, me: u64) {
             j.above(me, jni.method(ACTIVITY, c"onStart", c"()V"), [])
             j.put_static_field(front_field(), me)
             keep_screen(j, me, app.seen_again(screen_of(j, me)))
-            provide { std.sys.SystemFs } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs } {
                 show_page(j, me)
             }
             for (name, kind) in [(c"tick", Kind.Tick), (c"fresh", .Fresh)] {
@@ -194,7 +194,7 @@ priv fn forget(j: jni.Jni, me: u64, what: u64) needs { jni.Vm, std.Unsafe } {
 }
 
 /// The places of a page, empty: `show_page` fills them.
-priv fn build(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe } {
+priv fn build(j: jni.Jni, me: u64) needs { app.Tongue, jni.Vm, std.Unsafe } {
     let b = brush(j, me)
     let root = b.column()
     // Keeps clear of the bars of the phone.
@@ -240,12 +240,12 @@ priv fn build(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe } {
 }
 
 /// The field for searching, with a place beside it for the button that empties it.
-priv fn build_search(j: jni.Jni, me: u64, b: Brush, root: u64) -> u64 needs { jni.Vm, std.Unsafe } {
+priv fn build_search(j: jni.Jni, me: u64, b: Brush, root: u64) -> u64 needs { app.Tongue, jni.Vm, std.Unsafe } {
     let search = b.row()
     b.pad(search, 16, 0, 4, 8)
     b.add(root, search, FULL, OWN, 0)
     let field = j.make(EDIT, c"(Landroid/content/Context;)V", [me])
-    j.do(field, jni.method(EDIT, c"setHint", c"(Ljava/lang/CharSequence;)V"), [j.text("記事の中身で探す")])
+    j.do(field, jni.method(EDIT, c"setHint", c"(Ljava/lang/CharSequence;)V"), [j.text(app.say("Search the articles", "記事の中身で探す"))])
     // android.text.InputType.TYPE_CLASS_TEXT: one line.
     j.do(field, jni.method(EDIT, c"setInputType", c"(I)V"), [1])
     // EditorInfo.IME_ACTION_DONE, which puts the keyboard away, as the search goes by itself.
@@ -262,7 +262,7 @@ priv fn build_search(j: jni.Jni, me: u64, b: Brush, root: u64) -> u64 needs { jn
 }
 
 /// The keyboard goes with the field, unless the page has others to type in.
-priv fn show_search(j: jni.Jni, me: u64, b: Brush, search: Option<str>, keeps_keyboard: bool) needs { jni.Vm, std.Unsafe } {
+priv fn show_search(j: jni.Jni, me: u64, b: Brush, search: Option<str>, keeps_keyboard: bool) needs { app.Tongue, jni.Vm, std.Unsafe } {
     show_view(j, j.field(me, part(c"search")), if search is .Some(_) { VISIBLE } else { GONE })
     let field = j.field(me, part(c"field"))
     if search is .Some(query) {
@@ -286,7 +286,7 @@ priv fn show_search(j: jni.Jni, me: u64, b: Brush, search: Option<str>, keeps_ke
 priv const CLEAR: u64 = 0x0106_000D
 
 /// Draws the screen as it is now. What has not changed stays as it was.
-priv fn show_page(j: jni.Jni, me: u64) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn show_page(j: jni.Jni, me: u64) needs { app.Tongue, jni.Vm, std.Unsafe, std.sys.Fs } {
     let b = brush(j, me)
     let files = files_of(j, me)
     let screen = screen_of(j, me)
@@ -360,7 +360,7 @@ pub fn rows_get_view(env: u64, me: u64, at: i32, _old: u64, _parent: u64) -> u64
             let b = brush(j, j.field(me, jni.method(ROWS, c"page", OBJECT)))
             let row = j.read(j.object(rows_in(j, me), jni.method(LIST, c"get", c"(I)Ljava/lang/Object;"), [at.to_u32().to_u64()]))
             if (try std.json.decode<app.Node>(row)) is .Ok(node) {
-                return b.draw(node)
+                provide { Tongue(language_of(j)) } { return b.draw(node) }
             }
             // The list takes no null.
             return b.column()
@@ -419,8 +419,8 @@ pub fn links_on_gone(env: u64, me: u64, _web: u64, _detail: u64) -> u8 {
             let page = j.field(me, jni.method(c"kataru/Links", c"page", OBJECT))
             end_web(j, page)
             show_view(j, j.field(page, part(c"area")), VISIBLE)
-            keep_screen(j, page, app.lost_article(screen_of(j, page)))
-            provide { std.sys.SystemFs } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs } {
+                keep_screen(j, page, app.lost_article(screen_of(j, page)))
                 show_page(j, page)
             }
         }
@@ -444,7 +444,7 @@ pub fn links_on_link(env: u64, me: u64, _web: u64, request: u64) -> u8 {
                 return 0
             }
             let page = j.field(me, jni.method(c"kataru/Links", c"page", OBJECT))
-            provide { std.sys.SystemFs, Phone(j, page) } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, page) } {
                 carry_out(j, page, app.browse_url(url))
             }
         }
@@ -541,7 +541,7 @@ pub fn press_on_click(env: u64, me: u64, _view: u64) {
         provide { jni.Vm } {
             let j = jni.Jni { env }
             let page = j.field(me, jni.method(c"kataru/Press", c"page", OBJECT))
-            provide { std.sys.SystemFs, Phone(j, page) } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, page) } {
                 press_on(j, page, j.read(j.field(me, jni.method(c"kataru/Press", c"press", STRING))))
             }
         }
@@ -549,7 +549,7 @@ pub fn press_on_click(env: u64, me: u64, _view: u64) {
 }
 
 /// Does an `app.Press` on a screen.
-priv fn press_on(j: jni.Jni, page: u64, press: str) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn press_on(j: jni.Jni, page: u64, press: str) needs { app.Tongue, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     let .Ok(what) = (try std.json.decode<app.Press>(press)) else { return }
     let (screen, then) = app.pressed(files_of(j, page), screen_of(j, page), what)
     keep_screen(j, page, screen)
@@ -569,14 +569,14 @@ pub fn typed_after(env: u64, me: u64, text: u64) {
             let page = j.field(me, jni.method(c"kataru/Typed", c"page", OBJECT))
             let query = j.read(j.object(text, jni.method(c"java/lang/Object", c"toString", c"()Ljava/lang/String;"), []))
             if (try std.json.decode<app.Entry>(j.read(j.field(me, jni.method(c"kataru/Typed", c"entry", STRING))))) is .Ok(entry) {
-                provide { std.sys.SystemFs, Phone(j, page) } {
+                provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, page) } {
                     press_on(j, page, std.json.encode(app.Press.Enter { entry, text: move query }))
                 }
                 return
             }
             // It is told also of what `show_search` puts there.
             if query != screen_of(j, page).query {
-                provide { std.sys.SystemFs, Phone(j, page) } {
+                provide { Tongue(language_of(j)), std.sys.SystemFs, Phone(j, page) } {
                     press_on(j, page, std.json.encode(app.Press.Type { query: move query }))
                 }
             }
@@ -590,7 +590,7 @@ pub fn typed_before(_env: u64, _me: u64, _text: u64, _at: i32, _count: i32, _aft
 @export("Java_kataru_Typed_onTextChanged0")
 pub fn typed_on(_env: u64, _me: u64, _text: u64, _at: i32, _before: i32, _count: i32) {}
 
-priv fn carry_out(j: jni.Jni, me: u64, then: app.Then) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn carry_out(j: jni.Jni, me: u64, then: app.Then) needs { app.Tongue, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     match then {
         .Nothing => {}
         .Refresh => on_thread(j, .Refresh, app_of(j, me), 0)
@@ -625,7 +625,7 @@ priv fn carry_out(j: jni.Jni, me: u64, then: app.Then) needs { app.Phone, jni.Vm
         }
         .Connected { to } => {
             if (try app.keep_connection(files_of(j, me), to)) is .Err(_) {
-                app.Phone.tell("保存できませんでした")
+                app.Phone.tell(app.say("Could not save it", "保存できませんでした"))
                 return
             }
             let intent = launch_intent(j, me)
@@ -637,7 +637,7 @@ priv fn carry_out(j: jni.Jni, me: u64, then: app.Then) needs { app.Phone, jni.Vm
             let address = j.static_object(jni.method(c"android/net/Uri", c"parse", c"(Ljava/lang/String;)Landroid/net/Uri;"), [j.text(url)])
             let intent = j.make(INTENT, c"(Ljava/lang/String;Landroid/net/Uri;)V", [j.text("android.intent.action.VIEW"), address])
             if !start_screen(j, me, intent) {
-                app.Phone.tell("開けるアプリがありません")
+                app.Phone.tell(app.say("No app can open it", "開けるアプリがありません"))
             }
         }
         .Leave => j.do(me, jni.method(ACTIVITY, c"finish", c"()V"), [])
@@ -697,7 +697,7 @@ priv fn tell_player(j: jni.Jni, me: u64, what: app.Happening) needs { jni.Vm, st
 }
 
 /// Something came for a screen, which may be gone by now.
-priv fn bring(j: jni.Jni, me: u64, arrival: str) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn bring(j: jni.Jni, me: u64, arrival: str) needs { app.Tongue, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     if j.yes(me, jni.method(ACTIVITY, c"isDestroyed", c"()Z"), []) {
         return
     }
@@ -713,7 +713,7 @@ priv fn bring(j: jni.Jni, me: u64, arrival: str) needs { app.Phone, jni.Vm, std.
 }
 
 /// The list was read, for the screen that is seen, if one is.
-priv fn bring_to_front(j: jni.Jni, arrival: str) needs { app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn bring_to_front(j: jni.Jni, arrival: str) needs { app.Tongue, app.Phone, jni.Vm, std.Unsafe, std.sys.Fs } {
     let me = j.static_field(front_field())
     if me != 0 {
         bring(j, me, arrival)
@@ -724,7 +724,7 @@ priv fn bring_to_front(j: jni.Jni, arrival: str) needs { app.Phone, jni.Vm, std.
 }
 
 /// The player changed.
-priv fn redraw_front(j: jni.Jni) needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+priv fn redraw_front(j: jni.Jni) needs { app.Tongue, jni.Vm, std.Unsafe, std.sys.Fs } {
     let me = j.static_field(front_field())
     if me != 0 {
         show_page(j, me)

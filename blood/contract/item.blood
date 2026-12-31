@@ -60,6 +60,12 @@ pub struct Item {
     pub share_id: Option<str>
     @std.Json(omit_empty: true)
     pub page_url: Option<str>
+    /// The language of the article, as a tag such as `en-US`. None for one made before articles had a choice of languages.
+    @std.Json(omit_empty: true)
+    pub language: Option<str>
+    /// `error` in English, unless an agent said it in words of its own.
+    @std.Json(omit_empty: true)
+    pub error_en: Option<str>
 }
 
 /// Whether `id` is an item's, like 20261226-063012-9f3a. Ids name folders on the server's disk, so one that comes

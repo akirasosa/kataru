@@ -28,7 +28,7 @@ test "a text is read aloud as the VM" {
         body: "{\"input\":{\"text\":\"原稿\"},\"voice\":{\"languageCode\":\"ja-JP\",\"name\":\"ja-JP-Chirp3-HD-Puck\"},\"audioConfig\":{\"audioEncoding\":\"OGG_OPUS\",\"speakingRate\":1.23}}",
         answer: "{\"audioContent\":\"b2dn\"}", limit_ms: 180_000,
     }
-    let voice = Voice { name: "ja-JP-Chirp3-HD-Puck", language: "ja-JP", rate: 1.23 }
+    let voice = Voice { name: "ja-JP-Chirp3-HD-Puck", rate: 1.23 }
     provide { Outside(asked.clone()) } { assert speak("原稿", voice)? == std.bytes.of_str("ogg") }
     for wrong in ["{}", "{\"audioContent\":\"?\"}", "{\"audioContent\":\"d2F2"] {
         asked.answer = wrong.clone()
@@ -50,4 +50,20 @@ test "a message goes to a phone, and tells when the phone is gone" {
     provide { Outside(asked.clone()) } { assert !notify("device", data)? }
     asked.status = 500
     provide { Outside(asked) } { assert (try notify("device", data)) is .Err(_) }
+}
+
+test "a voice is found for any language Google speaks, in the region where it can be" {
+    let cases: [(str, str, str)] = [
+        ("Puck", "ja-JP", "ja-JP-Chirp3-HD-Puck"), ("Puck", "ja", "ja-JP-Chirp3-HD-Puck"), ("Puck", "EN-gb", "en-GB-Chirp3-HD-Puck"),
+        ("Puck", "en-NZ", "en-US-Chirp3-HD-Puck"), ("Puck", "zh-Hant-TW", "cmn-CN-Chirp3-HD-Puck"), ("Puck", "zh-HK", "yue-HK-Chirp3-HD-Puck"), ("Puck", "zh-Hant-MO", "yue-HK-Chirp3-HD-Puck"),
+        ("Puck", "no", "nb-NO-Chirp3-HD-Puck"), ("Puck", "es-MX", "es-US-Chirp3-HD-Puck"), ("Puck", "eo", ""), ("Puck", "e", ""),
+        // One named in full stays for its own language, whatever the region.
+        ("en-GB-Neural2-B", "en-US", "en-GB-Neural2-B"), ("en-GB-Neural2-B", "fr-FR", "fr-FR-Chirp3-HD-Puck"),
+        ("en-GB-Chirp3-HD-Kore", "fr-CA", "fr-CA-Chirp3-HD-Kore"),
+    ]
+    for (name, tag, full) in cases {
+        let named = Voice { name: name.clone(), rate: 1.0 }
+        let found = if named.in_language(tag) is .Some(voice) { voice.name.clone() } else { "" }
+        assert "$name $tag $found" == "$name $tag $full"
+    }
 }

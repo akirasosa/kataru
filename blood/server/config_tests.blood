@@ -88,23 +88,26 @@ test "what the articles are made with has usual values, and refuses what makes n
     }
 }
 
-test "the articles are for a reader in Japan unless another is named" {
+test "the articles are in English, by the clocks of Japan, unless another is named" {
     provide { std.sys.Env.Test } {
-        assert read_reader()? == Reader { name: "読者", language: "ja", ahead_ns: 9 * HOUR_NS }
-        for (name, value) in [("KATARU_READER", "Kim"), ("KATARU_LANGUAGE", "pt-BR"), ("KATARU_UTC_OFFSET", "-3:30")] { std.sys.Env.Test.set(name, value) }
-        assert read_reader()? == Reader { name: "Kim", language: "pt-BR", ahead_ns: -7 * HOUR_NS / 2 }
-        std.sys.Env.Test.set("KATARU_LANGUAGE", "\"><script>")
-        assert (try read_reader()) is .Err(_)
+        assert read_reader()? == Reader { name: "読者", language: "English", ahead_ns: 9 * HOUR_NS }
+        for (name, value) in [("KATARU_READER", "Kim"), ("KATARU_LANGUAGE", " やさしい日本語 "), ("KATARU_UTC_OFFSET", "-3:30")] { std.sys.Env.Test.set(name, value) }
+        assert read_reader()? == Reader { name: "Kim", language: "やさしい日本語", ahead_ns: -7 * HOUR_NS / 2 }
+        for bad in ["English\nand more", std.text.repeat("a", 101), " "] {
+            std.sys.Env.Test.set("KATARU_LANGUAGE", bad)
+            assert (try read_reader()) is .Err(_)
+        }
     }
     for (written, hours) in [("9", 9i64), ("+5:00", 5), ("-11", -11), ("0", 0)] { assert "$written ${offset_of(written)}" == "$written ${Option.Some(hours * HOUR_NS)}" }
     for bad in ["", "+", "15", "1:60", "1:2:3", "--1", "Asia/Tokyo"] { assert "$bad ${offset_of(bad) is .None}" == "$bad true" }
 }
 
-test "a speech server that is named goes before Google, whose voices tell their language" {
+test "a speech server that is named goes before Google, whose voice may be named" {
     provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("SPEAK_VOICE", "en-US-Chirp3-HD-Kore")
-        let .Some(.Google(voice)) = read_speaker(true)? else { assert false; return }
-        assert voice.language == "en-US" && voice.rate == 1.23
+        let .Some(.Google(usual)) = read_speaker(true)? else { assert false; return }
+        assert usual.name == "Puck" && usual.rate == 1.23
+        std.sys.Env.Test.set("SPEAK_VOICE", "Kore")
+        assert read_speaker(true)? is .Some(.Google(voice)) && voice.name == "Kore"
         for (name, value) in [("SPEAK_URL", "http://kokoro:8880/v1/"), ("SPEAK_KEY", ""), ("SPEAK_VOICE", "")] { std.sys.Env.Test.set(name, value) }
         for on_vm in [true, false] {
             let .Some(.Server(server)) = read_speaker(on_vm)? else { assert false; return }

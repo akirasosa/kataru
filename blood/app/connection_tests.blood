@@ -1,7 +1,7 @@
 namespace app.tests
 
 /// The address that is tried for one that was typed, or "" if none is.
-priv fn tried(address: str, key: str) -> str needs { std.sys.Fs } {
+priv fn tried(address: str, key: str) -> str needs { app.Tongue, std.sys.Fs } {
     let screen = app.connect_screen(app.Connection { address: address.clone(), key: key.clone() })
     if then(screen, .Connect) is .Run { errand: .Connect { to } } { "${to.address} ${to.key}" } else { "" }
 }
@@ -18,7 +18,7 @@ test "the connection typed on the phone goes before the one in the build" {
 }
 
 test "the key goes to a bare https server alone" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         assert tried(" Wiki.Example.com/ ", " k ") == "https://wiki.example.com k"
         assert tried("https://wiki.example.com:8443", "k") == "https://wiki.example.com:8443 k"
         for address in ["", "https://", "http://wiki.example.com", "wiki.example.com/api", "me@wiki.example.com"] {
@@ -31,7 +31,7 @@ test "the key goes to a bare https server alone" {
 }
 
 test "a connection is taken once the server answered as kataru does, and typing leaves the fields as they were drawn" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         let screen = app.connect_screen(app.Connection {})
         let drawn = shown(screen, .None).note
         for (entry, text) in [(app.Entry.Address, "wiki.example.com"), (app.Entry.Key, "k")] {

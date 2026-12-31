@@ -12,6 +12,8 @@ pub struct Connection {
 pub enum Entry {
     Address
     Key
+    /// Of the settings: the language of the articles.
+    Language
 }
 
 /// The fields for a connection. A field is drawn with what it began with, since to draw it anew at each letter would take
@@ -36,16 +38,16 @@ pub fn keep_connection(files: str, to: Connection) needs { std.sys.Fs } fails { 
 }
 
 /// What is typed as a connection to try, or why it can be none.
-priv fn read_form(typed: Connection) -> Result<Connection, str> {
-    let .Some(address) = server_at(typed.address) else { return .Err("接続先は https:// で始まるアドレスにしてください") }
+priv fn read_form(typed: Connection) -> Result<Connection, str> needs { Tongue } {
+    let .Some(address) = server_at(typed.address) else { return .Err(say("The address has to start with https://", "接続先は https:// で始まるアドレスにしてください")) }
     let key = std.text.trim(typed.key).clone()
     if key == "" {
-        return .Err("鍵を入れてください")
+        return .Err(say("Enter the key", "鍵を入れてください"))
     }
     // It goes into a header, where Android takes nothing else.
     for b in std.bytes.of_str(key) {
         if b <= ' ' || b > '~' {
-            return .Err("鍵に使えない文字が入っています")
+            return .Err(say("The key has characters that cannot be used", "鍵に使えない文字が入っています"))
         }
     }
     .Ok(Connection { address: move address, key: move key })
@@ -72,19 +74,19 @@ pub fn connect_screen(now: Connection) -> Screen {
     Screen { over: .Connect, reading: .Here, form: Form { began: now.clone(), typed: now.clone() } }
 }
 
-priv fn connect_page(screen: Screen) -> Page {
+priv fn connect_page(screen: Screen) -> Page needs { Tongue } {
     let is_trying = !screen.waiting.is_empty()
     let rows: Vec<Node> = []
     if screen.reading is .Failed { reason } {
         rows.push(words(reason, .Body, .Error, 0))
     }
-    rows.push(if is_trying { .Spinner } else { .Row { of: [.Action { words: "つなぐ", label: "つなぐ", on: true, press: .Connect }] } })
+    rows.push(if is_trying { .Spinner } else { .Row { of: [.Action { words: say("Connect", "つなぐ"), label: say("Connect", "つなぐ"), on: true, press: .Connect }] } })
     Page {
-        header: .Row { of: [button(.Back, "戻る", .Back), column([words("接続先", .Title, .Normal, 1)])] }
+        header: .Row { of: [button(.Back, say("Back", "戻る"), .Back), column([words(say("Server", "接続先"), .Title, .Normal, 1)])] }
         search: .None
         note: [
-            .Field { label: "サーバーのアドレス", value: screen.form.began.address.clone(), entry: .Address }
-            .Field { label: "鍵（KATARU_API_TOKEN）", value: screen.form.began.key.clone(), entry: .Key }
+            .Field { label: say("Server address", "サーバーのアドレス"), value: screen.form.began.address.clone(), entry: .Address }
+            .Field { label: say("Key (KATARU_API_TOKEN)", "鍵（KATARU_API_TOKEN）"), value: screen.form.began.key.clone(), entry: .Key }
         ]
         keeps_keyboard: !is_trying
         rows: move rows

@@ -42,12 +42,15 @@ pub fn push_on_message(env: u64, me: u64, message: u64) {
                 status: word_in(j, data, "status")
                 title: word_in(j, data, "title")
                 error: word_in(j, data, "error")
+                error_en: word_in(j, data, "error_en")
             }
             provide { std.sys.SystemFs } {
                 saw(j, me, "push", [("item", push.id.clone()), ("status", push.status.clone())])
             }
-            if app.notice_of(push) is .Some(notice) {
-                show_notice(j, me, notice)
+            provide { Tongue(language_of(j)) } {
+                if app.notice_of(push) is .Some(notice) {
+                    show_notice(j, me, notice)
+                }
             }
             on_thread(j, .Refresh, app_of(j, me), 0)
         }
@@ -59,10 +62,10 @@ priv fn word_in(j: jni.Jni, map: u64, name: str) -> str needs { jni.Vm, std.Unsa
 }
 
 /// Without the user's leave Android drops it, and the list still shows what became of the post.
-priv fn show_notice(j: jni.Jni, context: u64, notice: app.Notice) needs { jni.Vm, std.Unsafe } {
+priv fn show_notice(j: jni.Jni, context: u64, notice: app.Notice) needs { app.Tongue, jni.Vm, std.Unsafe } {
     let manager = system_service(j, context, "notification")
     let channel = j.make(c"android/app/NotificationChannel", c"(Ljava/lang/String;Ljava/lang/CharSequence;I)V",
-        [j.text("results"), j.text("できた・失敗した投稿"), AUDIBLE])
+        [j.text("results"), j.text(app.say("Articles ready or failed", "できた・失敗した投稿")), AUDIBLE])
     j.do(manager, jni.method(MANAGER, c"createNotificationChannel", c"(Landroid/app/NotificationChannel;)V"), [channel])
 
     let b = j.make(NOTICE, c"(Landroid/content/Context;Ljava/lang/String;)V", [context, j.text("results")])

@@ -1,0 +1,12 @@
+/// The language the phone is set to.
+namespace android
+
+/// `language` is asked for once, by `language_of`, for all the words of one call from Android.
+pub layer Tongue(language: str): app.Tongue {
+    fn is_japanese() -> bool { language == "ja" }
+}
+
+pub fn language_of(j: jni.Jni) -> str needs { jni.Vm, std.Unsafe } {
+    let locale = j.static_object(jni.method(c"java/util/Locale", c"getDefault", c"()Ljava/util/Locale;"), [])
+    j.read(j.object(locale, jni.method(c"java/util/Locale", c"getLanguage", c"()Ljava/lang/String;"), []))
+}

@@ -39,7 +39,7 @@ priv fn codex_command(job: Job) -> Option<Vec<str>> {
 /// Runs the agent the job's model belongs to, and tells how it ended.
 pub fn explain(job: Job, stop: std.tasks.CancelToken) -> Ended needs { Commands } fails { Error } {
     let command = if agent_of(job.model) == "agy" { agy_command(job) } else {
-        codex_command(job) ?? fail .Failed { command: "codex", why: "使えないモデルです: ${job.model}" }
+        codex_command(job) ?? fail .Failed { command: "codex", why: "no such model: ${job.model}" }
     }
     Commands.run(command, job.folder, job.limit_s, stop)?
 }

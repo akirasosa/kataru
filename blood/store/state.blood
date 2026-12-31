@@ -1,4 +1,4 @@
-/// What the server remembers beside the items: the phones, the chosen model and the models there are, and how its daily
+/// What the server remembers beside the items: the phones, the chosen model and language, the models there are, and how its daily
 /// jobs went.
 namespace store
 
@@ -16,15 +16,23 @@ pub fn remove_device(mut db: bsqlite.Database, token: str) needs { std.sys.Fs } 
     run_sql(mut db, "DELETE FROM devices WHERE token = ?", [.text(token)])?
 }
 
-pub fn chosen_model(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { Error } {
-    let model: Option<str> = .None
-    each_row(mut db, "SELECT value FROM settings WHERE name = 'model'", []) { st => model = text_at(st, 0); true }?
-    model
+priv fn chosen(mut db: bsqlite.Database, name: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let value: Option<str> = .None
+    each_row(mut db, "SELECT value FROM settings WHERE name = ?", [.text(name)]) { st => value = text_at(st, 0); true }?
+    value
 }
 
-pub fn choose_model(mut db: bsqlite.Database, model: str) needs { std.sys.Fs } fails { Error } {
-    run_sql(mut db, "INSERT OR REPLACE INTO settings (name, value) VALUES ('model', ?)", [.text(model)])?
+priv fn choose(mut db: bsqlite.Database, name: str, value: str) needs { std.sys.Fs } fails { Error } {
+    run_sql(mut db, "INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)", [.text(name), .text(value)])?
 }
+
+pub fn chosen_model(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { Error } { chosen(mut db, "model")? }
+
+pub fn choose_model(mut db: bsqlite.Database, model: str) needs { std.sys.Fs } fails { Error } { choose(mut db, "model", model)? }
+
+pub fn chosen_language(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { Error } { chosen(mut db, "language")? }
+
+pub fn choose_language(mut db: bsqlite.Database, language: str) needs { std.sys.Fs } fails { Error } { choose(mut db, "language", language)? }
 
 /// A model an agent offers, as its own command names it.
 @derive(Eq, Show)

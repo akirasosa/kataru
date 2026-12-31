@@ -11,8 +11,8 @@ priv const JAPAN_NS: i64 = 9 * HOUR_NS
 pub struct Reader {
     /// What the agents call whoever reads them.
     pub name: str = "読者"
-    /// The language of the articles and the audio, such as `ja`.
-    pub language: str = "ja"
+    /// The language of the articles and the audio until the user chooses one, in any words an agent understands.
+    pub language: str = "English"
     /// How far their clocks are ahead of UTC. It stays the same all year: there is no table of time zones here.
     pub ahead_ns: i64 = JAPAN_NS
 }
@@ -48,13 +48,20 @@ priv fn offset_of(written: str) -> Option<i64> {
     .Some(if is_behind { -ahead_ns } else { ahead_ns })
 }
 
+/// The most characters that name a language: room for a few words on how to write, too.
+priv const LANGUAGE_CHARS: u64 = 100
+
+/// A language as someone wrote it, fit to stand in a line of what the agents are told; none for what is empty, too long
+/// or more than a line.
+pub fn language_named(written: str) -> Option<str> {
+    let name = text.trimmed(written)
+    for c in name.chars() { if is_control(c) { return .None } }
+    if name.is_empty() || text.first_chars(name, LANGUAGE_CHARS) != name { .None } else { .Some(name.clone()) }
+}
+
 priv fn read_reader() -> Reader needs { std.sys.Env } fails { Error } {
     let usual = Reader {}
-    let language = setting("KATARU_LANGUAGE") ?? usual.language.clone()
-    // It goes into the pages as it is.
-    for b in std.bytes.of_str(language) {
-        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-') { fail Error { why: "KATARU_LANGUAGE is no language such as ja" } }
-    }
+    let language = language_named(setting("KATARU_LANGUAGE") ?? usual.language.clone()) ?? fail Error { why: "KATARU_LANGUAGE is no language such as English" }
     Reader {
         name: setting("KATARU_READER") ?? usual.name.clone(),
         language,
@@ -142,20 +149,13 @@ priv fn setting(name: str) -> Option<str> needs { std.sys.Env } {
     if found.is_empty() { .None } else { .Some(found) }
 }
 
-/// The language of one of Google's voices, by which its name begins, as in `ja-JP-Chirp3-HD-Puck`.
-priv fn language_of(voice: str) -> str {
-    let parts = voice.split("-")
-    if parts.len() < 3 { "ja-JP" } else { "${parts[0]}-${parts[1]}" }
-}
-
 /// The speech server that is named, or else Google Cloud, which only the VM's own account may ask.
 priv fn read_speaker(on_vm: bool) -> Option<clients.Speaker> needs { std.sys.Env } fails { Error } {
     let server = setting("SPEAK_URL")
     if server is .None && !on_vm { return .None }
     let rate = std.num.parse_f64(setting("SPEAK_RATE") ?? if server is .Some(_) { "1" } else { "1.23" }) ?? fail Error { why: "SPEAK_RATE is no number" }
     let .Some(url) = server else {
-        let name = setting("SPEAK_VOICE") ?? "ja-JP-Chirp3-HD-Puck"
-        return .Some(.Google(clients.Voice { language: language_of(name), name, rate }))
+        return .Some(.Google(clients.Voice { name: setting("SPEAK_VOICE") ?? "Puck", rate }))
     }
     let base = if url.ends_with("/") { url[..url.len() - 1].clone() } else { url }
     .Some(.Server(clients.SpeechServer { url: base, key: setting("SPEAK_KEY"), model: setting("SPEAK_MODEL") ?? "tts-1", voice: setting("SPEAK_VOICE") ?? "alloy", rate }))

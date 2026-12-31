@@ -42,7 +42,7 @@
     <activity
         android:name="kataru.Share"
         android:exported="true"
-        android:label="kataru に送る"
+        android:label="@string/send"
         android:excludeFromRecents="true"
         android:noHistory="true"
         android:taskAffinity=""

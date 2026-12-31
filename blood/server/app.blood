@@ -21,8 +21,8 @@ pub struct Keys {
 /// What the worker last saw of the agents.
 pub struct Seen {
     pub agy_version: Option<str> = .None
-    /// Why the last listing gave no models; none when it gave some, or was not yet made.
-    pub no_models: Option<str> = .None
+    /// Why the last listing gave no models, in Japanese and in English; none when it gave some, or was not yet made.
+    pub no_models: Option<(str, str)> = .None
 }
 
 pub struct App {

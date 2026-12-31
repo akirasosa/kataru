@@ -44,7 +44,7 @@ priv layer Diary: app.Phone needs { std.sys.Fs } {
 
 test "how a share ended is kept for the server's log, without what was shared" {
     for (status, said) in [(201i64, "kataru に追加しました, Try.First"), (0i64, "none, Try.First")] {
-        provide { std.sys.MemFs(), Diary, FakeApi(status, "{}") } {
+        provide { InJapanese, std.sys.MemFs(), Diary, FakeApi(status, "{}") } {
             std.sys.Fs.make_dir_all("/files/shares")?
             std.sys.Fs.write("/files/shares/6000.txt", std.bytes.of_str("https://example.com/private"))?
             let _ = app.send("/files", app.Job { post: 6000, attempt: .First })?
@@ -92,7 +92,7 @@ priv layer FakeApi(status: i64, move body: str): app.Api needs { std.sys.Fs } {
 priv const POST: u32 = 5000
 
 /// What a try does with a waiting post, how it ends, and whether the post still waits.
-priv fn try_once(attempt: app.Try) -> (Vec<str>, app.Ending, bool) needs { app.Api, app.Phone, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn try_once(attempt: app.Try) -> (Vec<str>, app.Ending, bool) needs { app.Tongue, app.Api, app.Phone, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all("/files/shares")?
     std.sys.Fs.write("/files/shares/5000.txt", std.bytes.of_str("https://x.com/a/status/1"))?
     let ending = app.send("/files", app.Job { post: POST, attempt })?
@@ -102,19 +102,19 @@ priv fn try_once(attempt: app.Try) -> (Vec<str>, app.Ending, bool) needs { app.A
 priv const SENT: str = "POST /items {\"text\":\"https://x.com/a/status/1\"}"
 
 test "a post that is added is told of and no longer waits" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(201, "{}") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(201, "{}") } {
         assert try_once(.First)? == (["$SENT", "tell kataru に追加しました"], .Over, false)
     }
 }
 
 test "a post that was there already is told of" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(200, "{}") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(200, "{}") } {
         assert try_once(.First)? == (["$SENT", "tell もう追加されています"], .Over, false)
     }
 }
 
 test "the server's own reason is told when it refuses the text" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(400, "{\"error\":\"X の投稿ではありません\"}") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(400, "{\"error\":\"X の投稿ではありません\"}") } {
         let (told, ending, waits) = try_once(.First)?
         assert told == ["$SENT", "tell X の投稿ではありません"]
         assert ending == .Over && !waits
@@ -122,7 +122,7 @@ test "the server's own reason is told when it refuses the text" {
 }
 
 test "a post the server will never take does not wait" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(401, "no JSON") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(401, "no JSON") } {
         let (told, _, waits) = try_once(.First)?
         assert told == ["$SENT", "tell 送れませんでした（HTTP 401）"]
         assert !waits
@@ -130,32 +130,32 @@ test "a post the server will never take does not wait" {
 }
 
 test "with no network the first try hands the post to a later one" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(0, "") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(0, "") } {
         assert try_once(.First)? == (["$SENT", "schedule 5000 later", "tell つながったら送ります"], .Over, true)
     }
 }
 
 test "a later try with no answer runs again, and says nothing" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(503, "{}") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(503, "{}") } {
         assert try_once(.Later)? == (["$SENT"], .Again, true)
     }
 }
 
 test "a later try that gets through says nothing" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(201, "{}") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(201, "{}") } {
         assert try_once(.Later)? == (["$SENT"], .Over, false)
     }
 }
 
 test "a job for a post already sent does nothing" {
-    provide { std.sys.MemFs(), FakePhone, FakeApi(201, "{}") } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone, FakeApi(201, "{}") } {
         assert app.send("/files", app.Job { post: POST, attempt: .First })? == .Over
         assert lines().len() == 0
     }
 }
 
 test "what is shared waits in a file of its own until it is sent" {
-    provide { std.sys.MemFs(), std.sys.Random.Live, FakePhone } {
+    provide { InJapanese, std.sys.MemFs(), std.sys.Random.Live, FakePhone } {
         app.receive("/files", "https://x.com/a/status/1", "題")?
         app.receive("/files", "https://x.com/a/status/2", "")?
         assert lines().len() == 2
@@ -168,7 +168,7 @@ test "what is shared waits in a file of its own until it is sent" {
 }
 
 test "a title alone is sent as it is" {
-    provide { std.sys.MemFs(), std.sys.Random.Live, FakePhone } {
+    provide { InJapanese, std.sys.MemFs(), std.sys.Random.Live, FakePhone } {
         app.receive("/files", "", "題")?
         let entries = std.sys.Fs.list("/files/shares")?
         assert std.sys.Fs.read_text("/files/shares/${entries[0].name}")? == "題"
@@ -176,7 +176,7 @@ test "a title alone is sent as it is" {
 }
 
 test "the user is told when the phone takes no job for a post" {
-    provide { std.sys.MemFs(), std.sys.Random.Live, FullPhone } {
+    provide { InJapanese, std.sys.MemFs(), std.sys.Random.Live, FullPhone } {
         app.receive("/files", "https://x.com/a/status/1", "")?
         assert lines() == ["tell 送れませんでした"]
         assert std.sys.Fs.list("/files/shares")?.len() == 0
@@ -184,13 +184,13 @@ test "the user is told when the phone takes no job for a post" {
 }
 
 test "a first try runs again when it cannot hand the post on" {
-    provide { std.sys.MemFs(), FullPhone, FakeApi(0, "") } {
+    provide { InJapanese, std.sys.MemFs(), FullPhone, FakeApi(0, "") } {
         assert try_once(.First)? == (["$SENT"], .Again, true)
     }
 }
 
 test "a waiting post with no job left gets a new one" {
-    provide { std.sys.MemFs(), FakePhone } {
+    provide { InJapanese, std.sys.MemFs(), FakePhone } {
         app.resume("/files")?
         std.sys.Fs.make_dir_all("/files/shares")?
         for name in ["5000.txt", "6000.txt", ".7000.txt.part"] {

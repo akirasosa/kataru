@@ -27,6 +27,8 @@ priv fn post(path: str, json: str) -> http.TestReq { http.TestReq.post(path).bod
 
 priv fn no(why: str) -> str { "{\"error\":\"$why\"}" }
 
+priv fn no_in_both(why: str, english: str) -> str { "{\"error\":\"$why\",\"error_en\":\"$english\"}" }
+
 priv fn queued(app: App, status_id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
     let new = store.NewItem { url: "https://x.com/a/status/$status_id", status_id: .Some(status_id.clone()) }
     app.stored() { mut db => try store.submit(mut db, new) }?.item.id.clone()
@@ -38,7 +40,7 @@ priv fn finished(app: App, article: str, audio_name: str) -> str needs { std.sys
     std.sys.Fs.make_dir_all("${app.items_dir}/$id")?
     std.sys.Fs.write("${app.items_dir}/$id/article.md", std.bytes.of_str(article))?
     std.sys.Fs.write("${app.items_dir}/$id/$audio_name", std.bytes.of_str("0123456789"))?
-    let _ = app.stored() { mut db => try store.complete(mut db, id, "題 <b>", .Some(1)) }?
+    let _ = app.stored() { mut db => try store.complete(mut db, id, "題 <b>", .Some("en-US"), .Some(1)) }?
     id
 }
 
@@ -82,7 +84,7 @@ test "a post sent is queued, once, and its preview asked for" {
         assert ask_api(app, get("/api/items")) == (200, "{\"items\":[$first]}")
         assert ask_api(app, post("/api/items", "{\"text\":\"https://x.com/a/status/43\"}")).0 == 201
         assert std.json.decode<contract.Items>(ask_api(app, get("/api/items")).1)?.items.len() == 2
-        assert ask_api(app, post("/api/items", "{\"text\":\"no link\"}")) == (400, no("X の投稿の URL が見つかりません"))
+        assert ask_api(app, post("/api/items", "{\"text\":\"no link\"}")) == (400, no_in_both("X の投稿の URL が見つかりません", "No link to a post on X was found"))
         for body in ["[1]", "", "{}", "{\"text\":1}"] { assert ask_api(app, post("/api/items", body)) == (400, no("bad request")) }
         assert ask_api(app, post("/api/items", std.text.repeat("a", 65_537))).0 == 413
     }
@@ -100,8 +102,8 @@ test "an item is marked as listened to, made again and removed" {
         }
         assert ask_api(app, post(path, "{\"listened\":1}")) == (400, no("bad request"))
         let _ = app.stored() { mut db => try store.take_next(mut db) }?
-        assert ask_api(app, http.TestReq.delete(path)) == (409, no("作っている間は消せません"))
-        let _ = app.stored() { mut db => try store.fail_item(mut db, id, "壊れた") }?
+        assert ask_api(app, http.TestReq.delete(path)) == (409, no_in_both("作っている間は消せません", "It cannot be removed while it is being made"))
+        let _ = app.stored() { mut db => try store.fail_item(mut db, id, "壊れた", .None) }?
         let again = std.json.decode<contract.Item>(ask_api(app, http.TestReq.post("$path/retry")).1)?
         assert again.status == .Queued && again.error is .None
         assert ask_api(app, http.TestReq.delete(path)) == (200, "{}")
@@ -124,7 +126,7 @@ test "the candidates are listed, and one asked for is queued" {
         app.stored() { mut db => try store.record_picks(mut db, [], left) }?
         assert contract.is_item_id(known)
         assert ask_api(app, get("/api/candidates")) == (200, "{\"candidates\":[{\"url\":\"https://a.example/1\",\"title\":\"One\",\"author\":\"a.example\"}]}")
-        assert ask_api(app, post("/api/candidates", "{\"url\":\"https://evil.example/\"}")) == (404, no("この候補はもうありません"))
+        assert ask_api(app, post("/api/candidates", "{\"url\":\"https://evil.example/\"}")) == (404, no_in_both("この候補はもうありません", "This candidate is gone"))
         let (status, text) = ask_api(app, post("/api/candidates", "{\"url\":\"https://a.example/1\"}"))
         let item = std.json.decode<contract.Item>(text)?
         assert status == 201 && item.picked == .Some(.Asked)
@@ -139,7 +141,7 @@ test "a done article is shared as a page for anyone, and its link kept out of th
         let app = new_app()?
         defer app_closed(move app)
         let early = queued(app, "1")?
-        assert ask_api(app, http.TestReq.post("/api/items/$early/share").host("example.org")) == (409, no("まだできていません"))
+        assert ask_api(app, http.TestReq.post("/api/items/$early/share").host("example.org")) == (409, no_in_both("まだできていません", "It is not ready yet"))
         let id = finished(app, "# 題\n\n本文 **太字**\n", "audio.ogg")?
         let path = "/api/items/$id/share"
         assert ask_api(app, http.TestReq.post(path).host("evil.org:x")).0 == 400
@@ -190,6 +192,7 @@ test "an article is a page, and its audio comes in parts" {
         // It was kept: the file is not read again.
         std.sys.Fs.write("${app.items_dir}/${path["/api/items/".len()..]}/article.md", std.bytes.of_str("別"))?
         assert answer_of(app, get("$path/article").bearer("key")).body == page.body
+        assert std.text.from_utf8_lossy(page.body).contains("<html lang=\"en-US\">")
 
         let whole = answer_of(app, get("$path/audio").bearer("key"))
         assert whole.status == 200 && whole.body_text()? == "0123456789"

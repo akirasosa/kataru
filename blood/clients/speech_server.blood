@@ -22,6 +22,15 @@ pub enum Speaker {
 @derive(std.Json)
 priv struct ServerSpeak { model: str, voice: str, input: str, response_format: str, speed: f64 }
 
+/// The speaker for a text in the language of a tag such as `en-US`; none when that is known to have no voice.
+pub fn Speaker.in_language(speaker: Speaker, tag: str) -> Option<Speaker> {
+    match speaker {
+        .Google(voice) => .Some(.Google(voice.in_language(tag)?)),
+        // It gets the text alone, and tells the language from that.
+        .Server(server) => .Some(.Server(server.clone())),
+    }
+}
+
 /// The Ogg Opus file of a text read aloud.
 pub fn Speaker.speak(speaker: Speaker, words: str) -> Vec<u8> needs { Web } fails { Error } {
     match speaker {

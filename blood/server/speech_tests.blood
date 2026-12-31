@@ -22,7 +22,7 @@ priv layer Speaking(statuses: Vec<u16>): clients.Web, Asked {
     }
 }
 
-priv fn a_voice() -> clients.Speaker { .Google(clients.Voice { name: "V", language: "ja-JP", rate: 1.0 }) }
+priv fn a_voice() -> clients.Speaker { .Google(clients.Voice { name: "ja-JP-V-A", rate: 1.0 }) }
 
 /// What the audio of a script carries, a request in each bracket.
 priv fn heard(script: str) -> str needs { clients.Web, std.sys.Clock, std.sys.Stdio } fails { clients.Error } {
@@ -58,6 +58,10 @@ test "sentences are kept short enough for the API, divided where it sounds best"
 test "words that stand apart are divided with a stop of their own" {
     let half = std.text.repeat("word ", 30)
     assert sentences_of("One. Two, three.", 250) == ["One. ", "Two, three."]
+    assert sentences_of("एक। दो।", 250) == ["एक। ", "दो।"]
+    // Korean has the spaces of an alphabet, and says as much in a character as Japanese.
+    let korean = std.text.repeat("가", 60)
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking([]) } { assert heard("$korean $korean")? == "[$korean. $korean]" }
     assert sentences_of("${half}end, $half", 250) == ["${half}end. ", std.text.trim(half).clone()]
 }
 
@@ -96,7 +100,7 @@ test "a very long run of blanks does not hold the server up" {
 test "a script that is refused is tried with shorter sentences, once" {
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking([400]) } {
         assert heard("${a(45)}、${a(45)}。")? == "[${a(45)}。${a(45)}。]"
-        assert Asked.seen() == "V [${a(45)}、${a(45)}。]\nV [${a(45)}。${a(45)}。]\n"
+        assert Asked.seen() == "ja-JP-V-A [${a(45)}、${a(45)}。]\nja-JP-V-A [${a(45)}。${a(45)}。]\n"
     }
     for (statuses, requests) in [([400u16, 400], 2u64), ([500u16, 200], 1u64)] {
         provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Speaking(statuses.to_vec()) } {

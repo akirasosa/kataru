@@ -69,14 +69,14 @@ priv fn file_of(files: str, post: u32) -> str {
 
 /// Keeps what was shared under `files`, the app's own folder, and has it sent. Many apps put the page's title in
 /// `subject`.
-pub fn receive(files: str, text: str, subject: str) needs { Phone, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+pub fn receive(files: str, text: str, subject: str) needs { Tongue, Phone, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let words = if subject.is_empty() || text.is_empty() { "$text$subject" } else { "$text\n$subject" }
     std.sys.Fs.make_dir_all(shares(files))?
     let post = free_post(files)?
     std.sys.Fs.write(file_of(files, post), std.bytes.of_str(words))?
     if !Phone.schedule(Job { post, attempt: .First }) {
         std.sys.Fs.remove(file_of(files, post))?
-        Phone.tell("送れませんでした")
+        Phone.tell(say("Could not send it", "送れませんでした"))
     }
 }
 
@@ -126,7 +126,7 @@ priv enum Outcome {
 }
 
 /// Does one try. A post with no file has been sent already: Android may run a job again that it stopped halfway.
-pub fn send(files: str, job: Job) -> Ending needs { Api, Phone, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn send(files: str, job: Job) -> Ending needs { Tongue, Api, Phone, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let file = file_of(files, job.post)
     if !std.sys.Fs.exists(file)? {
         return .Over
@@ -144,7 +144,7 @@ pub fn send(files: str, job: Job) -> Ending needs { Api, Phone, std.sys.Fs } fai
         }
         .NoAnswer => match job.attempt {
             .First => if Phone.schedule(Job { post: job.post, attempt: .Later }) {
-                Phone.tell("つながったら送ります")
+                Phone.tell(say("Will be sent once connected", "つながったら送ります"))
                 .Over
             } else {
                 .Again
@@ -163,18 +163,18 @@ priv fn remove_sent(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-priv fn submit(text: str) -> Outcome needs { Api } {
+priv fn submit(text: str) -> Outcome needs { Tongue, Api } {
     let body = std.json.encode(contract.Submission { text: text.clone() })
     let answer = try { Api.ask("POST", "/items", body)? } catch { Offline => return .NoAnswer }
     if answer.status == 201 {
-        .Answered("kataru に追加しました")
+        .Answered(say("Added to kataru", "kataru に追加しました"))
     } else if answer.status == 200 {
-        .Answered("もう追加されています")
+        .Answered(say("Already in kataru", "もう追加されています"))
     } else if answer.status == 400 {
         .Answered(reason(answer))
     } else if answer.status >= 401 && answer.status < 500 {
         // It would fail the same way again. Anything else may pass once the server is back.
-        .Answered("送れませんでした（${reason(answer)}）")
+        .Answered(say("Could not send it (${reason(answer)})", "送れませんでした（${reason(answer)}）"))
     } else {
         .NoAnswer
     }

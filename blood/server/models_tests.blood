@@ -79,15 +79,20 @@ test "the settings tell the models, and one on the list is taken" {
         for req in [get("/api/settings"), post("/api/settings", "{\"model\":\"g-high\"}")] { assert answer_of(app, req).status == 401 }
         look_at_agents(app, a_making())
         let models = "[{\"id\":\"g-high\",\"agent\":\"agy\",\"name\":\"G\",\"effort\":\"High\"},{\"id\":\"codex/a/low\",\"agent\":\"codex\",\"name\":\"A\",\"effort\":\"Low\"}]"
-        assert ask_api(app, get("/api/settings")) == (200, "{\"model\":\"${app.usual_model}\",\"models\":$models,\"agy_version\":\"1.2.3\",\"agy_checked_at\":null,\"agy_update_error\":null}")
-        assert ask_api(app, post("/api/settings", "{\"model\":\"nope\"}")) == (400, no("使えないモデルです"))
+        assert ask_api(app, get("/api/settings")) == (200, "{\"model\":\"${app.usual_model}\",\"language\":\"English\",\"models\":$models,\"agy_version\":\"1.2.3\",\"agy_checked_at\":null,\"agy_update_error\":null}")
+        assert ask_api(app, post("/api/settings", "{\"model\":\"nope\"}")) == (400, no_in_both("使えないモデルです", "This model cannot be used"))
         assert ask_api(app, post("/api/settings", "[]")).0 == 400
         assert model_used(app)? == app.usual_model
         assert ask_api(app, post("/api/settings", "{\"model\":\"codex/a/low\"}")) == (200, "{\"model\":\"codex/a/low\"}")
         assert model_used(app)? == "codex/a/low"
+        assert ask_api(app, post("/api/settings", "{\"language\":\" 日本語 \"}")) == (200, "{\"language\":\"日本語\"}")
+        // Nothing of a choice is taken when a part of it cannot be.
+        assert ask_api(app, post("/api/settings", "{\"model\":\"g-high\",\"language\":\"\"}")).0 == 400
+        assert ask_api(app, post("/api/settings", "{\"model\":\"nope\",\"language\":\"French\"}")).0 == 400
+        assert ask_api(app, post("/api/settings", "{}")).0 == 400
         app.stored() { mut db => try store.job_failed(mut db, UPDATE_JOB, "offline") }?
         let told = std.json.decode<contract.Settings>(ask_api(app, get("/api/settings")).1)?
-        assert told.model == "codex/a/low" && told.agy_update_error == .Some("offline") && told.agy_checked_at == .Some(text.timestamp())
+        assert told.model == "codex/a/low" && told.language == .Some("日本語") && told.agy_update_error == .Some("offline") && told.agy_checked_at == .Some(text.timestamp())
     }
 }
 
@@ -96,11 +101,11 @@ test "without models the app is told why, and the worker is woken to look for th
         let app = new_app()?
         defer app_closed(move app)
         for req in [get("/api/settings"), post("/api/settings", "{\"model\":\"m\"}")] {
-            assert ask_api(app, req) == (502, no("モデルの一覧をまだ調べています"))
+            assert ask_api(app, req) == (502, no_in_both("モデルの一覧をまだ調べています", "Still looking up the models"))
             assert app.queued.recv_timeout(0) is .Ok(_)
         }
         ask_what_is_missing(app, a_making())?
-        assert ask_api(app, get("/api/settings")) == (502, no("モデルの一覧を取れませんでした: agy models: exit 1: not logged in"))
+        assert ask_api(app, get("/api/settings")) == (502, no_in_both("モデルの一覧を取れませんでした: agy models: exit 1: not logged in", "Could not list the models: agy models: exit 1: not logged in"))
         provide { Told(both_listed()) } { ask_what_is_missing(app, a_making())? }
         let told = std.json.decode<contract.Settings>(ask_api(app, get("/api/settings")).1)?
         assert told.models.len() == 2 && told.agy_version == .Some("1.2.3")
@@ -117,7 +122,7 @@ test "a database that fails is told of in words, and by its error in the log alo
         // The models can still be read, but not kept.
         app.stored() { mut db => try { let _ = db.exec("ALTER TABLE agent_models RENAME COLUMN listed_at TO gone") catch { e => fail store.Error.Sqlite(e) } } }?
         look_at_agents(app, a_making())
-        assert ask_api(app, get("/api/settings")) == (502, no("モデルの一覧を取れませんでした: サーバーのデータベースを読み書きできませんでした"))
+        assert ask_api(app, get("/api/settings")) == (502, no_in_both("モデルの一覧を取れませんでした: サーバーのデータベースを読み書きできませんでした", "Could not list the models: the server could not use its database"))
         assert std.sys.Stdio.Capture.stderr_text()?.contains("message=\"could not list the models\" cause=\"Error.Sqlite")
     }
 }

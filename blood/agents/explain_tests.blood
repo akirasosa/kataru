@@ -27,6 +27,6 @@ test "the model says which agent explains, and how hard it thinks" {
 
 test "a model that is not whole is refused" {
     for model in ["codex/no-effort", "codex//low", "codex/m/", "codex/m/low/more"] {
-        assert asked(model) == .Err(.Failed { command: "codex", why: "使えないモデルです: $model" })
+        assert asked(model) == .Err(.Failed { command: "codex", why: "no such model: $model" })
     }
 }

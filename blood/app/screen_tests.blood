@@ -17,7 +17,7 @@ priv fn texts(nodes: Vec<app.Node>) -> Vec<str> {
     all
 }
 
-priv fn shown(screen: app.Screen, now: Option<app.Now>) -> app.Page needs { std.sys.Fs } {
+priv fn shown(screen: app.Screen, now: Option<app.Now>) -> app.Page needs { app.Tongue, std.sys.Fs } {
     app.page("/files", screen, now, 9 * 3600)
 }
 
@@ -30,7 +30,7 @@ priv fn unfinished_post(id: str, status: str) -> str {
 }
 
 test "the posts to hear stand in the order they play, after those being made and those that failed" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([
             titled(D, "選んだ", PICKED)
             titled(C, "送った", ",\"duration_sec\":65")
@@ -50,7 +50,7 @@ test "the posts to hear stand in the order they play, after those being made and
 }
 
 test "a post without audio is read and put away like the others, and never played" {
-    provide { std.sys.MemFs(), FakeApi(200, "x") } {
+    provide { InJapanese, std.sys.MemFs(), FakeApi(200, "x") } {
         keep_list([titled(A, "読むだけ", ",\"duration_sec\":0"), titled(B, "聴ける", ",\"duration_sec\":65")])?
         let rows = shown(app.Screen {}, .None).rows
         assert texts(rows) == ["読むだけ", "", "聴ける", "1:05"]
@@ -65,7 +65,7 @@ test "a post without audio is read and put away like the others, and never playe
 }
 
 test "an empty list says how it fills" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         assert texts(shown(app.Screen {}, .None).rows)[0].starts_with("X の投稿を")
         assert texts(shown(app.Screen { scope: .Picked }, .None).rows)[0].starts_with("毎朝")
         assert texts(shown(app.Screen { tab: .Library }, .None).rows) == ["できた記事がここに並びます。"]
@@ -75,7 +75,7 @@ test "an empty list says how it fills" {
 }
 
 test "the library has every finished post with its day on this phone, and fades those heard" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         let late = titled(B, "新しい", "").replace("\"t\"", "\"2026-12-31T15:00:00Z\"")
         keep_list([late, post(A, true, ",\"title\":\"古い\""), unfinished_post(C, "queued")])?
         let rows = shown(app.Screen { tab: .Library }, .None).rows
@@ -86,7 +86,7 @@ test "the library has every finished post with its day on this phone, and fades 
 }
 
 test "the bar is there only while there is a player, and offline is said" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         two_posts()?
         assert app.now("/files", app.SILENT) == .None
         assert shown(app.Screen {}, .None).footer.len() == 1
@@ -102,12 +102,12 @@ test "the bar is there only while there is a player, and offline is said" {
 }
 
 /// What a press leads to, beside the screen.
-priv fn then(screen: app.Screen, press: app.Press) -> app.Then needs { std.sys.Fs } {
+priv fn then(screen: app.Screen, press: app.Press) -> app.Then needs { app.Tongue, std.sys.Fs } {
     app.pressed("/files", screen, press).1
 }
 
 test "a tab, a scope and the posts being made change what is shown" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         let screen = app.pressed("/files", app.Screen {}, .Show { tab: .Library }).0
         screen = app.pressed("/files", screen, .Within { scope: .Sent }).0
         screen = app.pressed("/files", screen, .Making).0
@@ -118,7 +118,7 @@ test "a tab, a scope and the posts being made change what is shown" {
 }
 
 test "what follows a post is its scope, or everything when it is outside it" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([post(B, false, ""), post(A, false, PICKED)])?
         let sent = app.Screen { scope: .Sent }
         assert then(sent, .Play { id: B }) == .Play { id: B, scope: .Sent }
@@ -130,7 +130,7 @@ test "what follows a post is its scope, or everything when it is outside it" {
 }
 
 test "the player's buttons reach it" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         assert then(app.Screen {}, .Toggle) == .Tell { what: .Toggle }
         assert then(app.Screen {}, .Next) == .Tell { what: .Next }
         assert then(app.Screen {}, .Rewind) == .Tell { what: .Back }
@@ -141,7 +141,7 @@ test "the player's buttons reach it" {
 }
 
 test "every tab is read again by a pull, and has no button for it" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         for tab in [app.Tab.Listen, .Candidates, .Library] {
             let screen = app.Screen { tab }
             assert app.can_pull(screen)
@@ -152,7 +152,7 @@ test "every tab is read again by a pull, and has no button for it" {
 }
 
 test "the list shows that it is read again until all of the tab is here" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         let screen = app.pressed("/files", app.Screen {}, .Refresh).0
         assert app.can_pull(app.Screen {}) && !app.can_pull(screen) && !app.can_pull(app.settings_screen())
         assert shown(screen, .None).is_refreshing && !shown(app.Screen {}, .None).is_refreshing
@@ -172,24 +172,24 @@ test "the list shows that it is read again until all of the tab is here" {
 }
 
 test "only a web page opens in the browser" {
-    assert app.browse_url("HTTPS://example.com/") == .Browse { url: "HTTPS://example.com/" }
-    assert app.is_inside("about:blank#fn-1") && !app.is_inside("https://example.com/")
-    for odd in ["intent://x", "file:///data", "javascript:alert(1)", "u", ""] {
-        assert app.browse_url(odd) is .Say
-    }
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
+        assert app.browse_url("HTTPS://example.com/") == .Browse { url: "HTTPS://example.com/" }
+        assert app.is_inside("about:blank#fn-1") && !app.is_inside("https://example.com/")
+        for odd in ["intent://x", "file:///data", "javascript:alert(1)", "u", ""] {
+            assert app.browse_url(odd) is .Say
+        }
         keep_list([post(A, false, "").replace("\"u\"", "\"https://x.com/a/status/1\"")])?
         assert then(app.reading(A), .Source) == .Browse { url: "https://x.com/a/status/1" }
     }
 }
 
 /// What the server says to an errand, as a screen is told.
-priv fn answer(errand: app.Errand) -> app.Arrival needs { app.Api } {
+priv fn answer(errand: app.Errand) -> app.Arrival needs { app.Tongue, app.Api } {
     .Answer { errand: errand.clone(), got: app.run(errand) }
 }
 
 test "an article is fetched when its screen opens, and shown once it is here" {
-    provide { std.sys.MemFs(), FakeApi(200, "<p>本文</p>") } {
+    provide { InJapanese, std.sys.MemFs(), FakeApi(200, "<p>本文</p>") } {
         keep_list([titled(A, "題", "")])?
         let screen = app.reading(A)
         assert app.opened(app.Screen {}) == .Nothing
@@ -212,13 +212,13 @@ test "an article is fetched when its screen opens, and shown once it is here" {
 }
 
 /// The words in place of an article that the server answers so.
-priv fn refusal(id: str) -> Vec<str> needs { app.Api, std.sys.Fs } {
+priv fn refusal(id: str) -> Vec<str> needs { app.Tongue, app.Api, std.sys.Fs } {
     let screen = app.arrived(app.reading(id), answer(.Article { id: id.clone() })).0
     texts(shown(screen, .None).rows)
 }
 
 test "an article that cannot be had says why, and can be asked for again" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([post(A, false, "")])?
         provide { FakeApi(0, "") } {
             assert refusal(A) == ["サーバーにつながりません"]
@@ -244,7 +244,7 @@ test "an article that cannot be had says why, and can be asked for again" {
 }
 
 test "a screen for a post that is not there or not finished says so, and asks the server nothing odd" {
-    provide { std.sys.MemFs(), FakeApi(200, "x") } {
+    provide { InJapanese, std.sys.MemFs(), FakeApi(200, "x") } {
         keep_list([unfinished_post(A, "queued")])?
         for id in [A, B] {
             assert texts(shown(app.reading(id), .None).rows) == ["記事が見つかりません"]
@@ -256,7 +256,7 @@ test "a screen for a post that is not there or not finished says so, and asks th
 }
 
 test "the player has the speed under a list and under an article, and there a thumb too" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([titled(A, "題", "")])?
         app.keep_queue("/files", app.Queue { ids: [A], at: 0 })?
         for (percent, name) in [(100u64, "1x"), (125u64, "1.25x"), (150u64, "1.5x"), (200u64, "2x")] {
@@ -270,7 +270,7 @@ test "the player has the speed under a list and under an article, and there a th
 }
 
 test "the list is read often only while something is being made" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([post(A, false, "")])?
         assert app.fresh_ms("/files") == 60_000
         keep_list([unfinished_post(A, "processing")])?
@@ -283,7 +283,7 @@ test "times are in minutes and seconds" {
 }
 
 /// A screen after a press and after what the server says to its errand, and what each leads to.
-priv fn asked(was: app.Screen, press: app.Press) -> (app.Screen, app.Screen, app.Then) needs { app.Api, std.sys.Fs } {
+priv fn asked(was: app.Screen, press: app.Press) -> (app.Screen, app.Screen, app.Then) needs { app.Tongue, app.Api, std.sys.Fs } {
     let (during, first) = app.pressed("/files", was, press)
     let .Run { errand } = first else { return (during.clone(), move during, move first) }
     let (after, last) = app.arrived(during, answer(errand))
@@ -293,7 +293,7 @@ priv fn asked(was: app.Screen, press: app.Press) -> (app.Screen, app.Screen, app
 priv const CANDIDATES: str = r#"{"candidates":[{"url":"https://a.example/","title":"一","author":"甲"},{"url":"https://b.example/","title":"二","author":"乙"}]}"#
 
 test "the candidates are read when their tab opens and with the list, and stay while they are read again" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         let screen = app.Screen {}
         provide { FakeApi(0, "") } {
             screen = asked(screen, .Show { tab: .Candidates }).1
@@ -317,7 +317,7 @@ test "the candidates are read when their tab opens and with the list, and stay w
 }
 
 test "a candidate asked for takes no other press until it leaves the list" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         let list: contract.Candidates = std.json.decode(CANDIDATES)?
         let screen = app.Screen { tab: .Candidates, candidates: .Some(list.candidates.clone()), reading: .Here }
         let ask = app.Press.Ask { url: "https://a.example/" }
@@ -342,7 +342,7 @@ test "a candidate asked for takes no other press until it leaves the list" {
 }
 
 test "a failed post is tried again or removed, one press at a time" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([unfinished_post(A, "failed")])?
         for (press, call) in [(app.Press.Retry { id: A }, "POST /items/$A/retry "), (.Remove { id: A }, "DELETE /items/$A ")] {
             provide { FakeApi(200, "{}") } {
@@ -364,7 +364,7 @@ test "a failed post is tried again or removed, one press at a time" {
 }
 
 test "an article is shared by the link that the server gives it" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([titled(A, "題", "")])?
         let screen = app.reading(A)
         provide { FakeApi(200, titled(A, "題", ",\"page_url\":\"https://s.example/p/x\"")) } {
@@ -385,7 +385,7 @@ test "an article is shared by the link that the server gives it" {
 
 
 test "what is typed is searched for after a pause, and shown best first" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([titled(C, "三", ""), titled(B, "二", ""), titled(A, "一", ""), unfinished_post(D, "queued")])?
         let screen = app.Screen { tab: .Library, reading: .Here }
         assert shown(screen, .None).search == .Some("") && shown(app.Screen {}, .None).search == .None
@@ -414,7 +414,7 @@ test "what is typed is searched for after a pause, and shown best first" {
 }
 
 test "without an answer the phone's own posts are searched for every word" {
-    provide { std.sys.MemFs(), FakeApi(0, "") } {
+    provide { InJapanese, std.sys.MemFs(), FakeApi(0, "") } {
         keep_list([titled(B, "Blood の話", ",\"source\":{\"author\":\"甲\",\"text\":\"速い\"}"), titled(A, "blood だけ", "")])?
         for (query, count) in [("BLOOD", 2u64), ("blood　速い", 1u64), ("無い", 0u64)] {
             let typed = app.pressed("/files", app.Screen { tab: .Library }, .Type { query: query.clone() }).0
@@ -426,7 +426,7 @@ test "without an answer the phone's own posts are searched for every word" {
 }
 
 test "a post pushed away is heard, and can be taken back until it is settled" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         keep_list([titled(B, "二", ""), titled(A, "一", "")])?
         let row = shown(app.Screen {}, .None).rows[1].clone()
         assert row is .Swipe { away: .Hear { id }, .. } && id == B
@@ -441,5 +441,54 @@ test "a post pushed away is heard, and can be taken back until it is settled" {
         let (back, after) = app.pressed("/files", two, .Unhear)
         assert back.heard == .None && after == .Refresh
         assert texts(shown(back, .None).rows).contains("一") && !texts(shown(back, .None).rows).contains("二")
+    }
+}
+
+/// A phone set to Japanese, as the tests take it to be.
+priv layer InJapanese: app.Tongue {
+    fn is_japanese() -> bool { true }
+}
+
+priv layer InEnglish: app.Tongue {
+    fn is_japanese() -> bool { false }
+}
+
+/// Whether a letter of Japanese is in it.
+priv fn has_japanese(words: str) -> bool {
+    for c in words.chars() { if c >= 0x3040 && c <= 0x9fff { return true } }
+    false
+}
+
+test "on a phone set to another language every screen is in English" {
+    provide { InEnglish, std.sys.MemFs() } {
+        keep_list([titled(A, "One", ",\"duration_sec\":65"), post(B, false, "").replace("\"done\"", "\"failed\""), post(C, false, "").replace("\"done\"", "\"queued\"")])?
+        let now = app.now("/files", PLAYS)
+        let settings = app.Screen { settings: .Some(settings_with("gone")), language_typed: "French", ..app.settings_screen() }
+        let screens: Vec<app.Screen> = [
+            app.Screen { is_making_open: true, is_offline: true, heard: .Some(A) }, app.Screen { tab: .Candidates, candidates: .Some([]) }
+            app.Screen { tab: .Library }, app.reading(A), app.lost_article(app.reading(A)), settings, app.connect_screen(app.Connection {})
+        ]
+        for screen in screens {
+            let page = std.json.encode(shown(screen, now))
+            assert if has_japanese(page) { page } else { "" } == ""
+        }
+    }
+}
+
+test "what the server says is shown in the phone's language, where it is in both" {
+    let both = "{\"error\":\"理由\",\"error_en\":\"Why\"}"
+    for (body, english) in [(both, "Why"), ("{\"error\":\"理由\"}", "理由")] {
+        let push = app.Push { id: A, status: "failed", title: "", error: "理由", error_en: if english == "Why" { "Why" } else { "" } }
+        provide { std.sys.MemFs(), FakeApi(409, body.clone()) } {
+            keep_list([post(A, false, ""), post(B, false, ",\"title\":\"T\"").replace("\"done\"", "\"failed\"").replace("\"error\":null", body[1..body.len() - 1])])?
+            provide { InEnglish } {
+                assert refusal(A) == [english.clone()] && texts(shown(app.Screen {}, .None).rows).contains(english)
+                assert app.notice_of(push) is .Some(notice) && notice.words == english
+            }
+            provide { InJapanese } {
+                assert refusal(A) == ["理由"] && texts(shown(app.Screen {}, .None).rows).contains("理由")
+                assert app.notice_of(push) is .Some(notice) && notice.words == "理由"
+            }
+        }
     }
 }

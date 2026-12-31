@@ -282,7 +282,7 @@ priv fn Brush.marked_words(b: Brush, icon: app.Icon, text: str) -> u64 needs { j
 }
 
 /// The view of a node, with nothing around it.
-pub fn Brush.draw(b: Brush, node: app.Node) -> u64 needs { jni.Vm, std.Unsafe } {
+pub fn Brush.draw(b: Brush, node: app.Node) -> u64 needs { app.Tongue, jni.Vm, std.Unsafe } {
     match node {
         .Words { text, look, tone, lines } => b.words(text, look, tone_name(tone), lines)
         .Sign { icon, tone } => b.drawing(icon, tone_name(tone))
@@ -382,10 +382,11 @@ pub fn Brush.draw(b: Brush, node: app.Node) -> u64 needs { jni.Vm, std.Unsafe } 
             b.add(v, b.words(label, .Small, "muted", 1), FULL, OWN, 0)
             let field = b.j.make(EDIT, c"(Landroid/content/Context;)V", [b.page])
             set_words(b.j, field, value)
-            // android.text.InputType: TYPE_CLASS_TEXT with TYPE_TEXT_VARIATION_URI or _PASSWORD.
+            // android.text.InputType: TYPE_CLASS_TEXT, alone or with TYPE_TEXT_VARIATION_URI or _PASSWORD.
             let kind = match entry {
                 .Address => 0x11u64
                 .Key => 0x81u64
+                .Language => 0x1u64
             }
             b.j.do(field, jni.method(EDIT, c"setInputType", c"(I)V"), [kind])
             let ear = b.j.make(c"kataru/Typed", c"()V", [])
@@ -423,7 +424,7 @@ pub fn Brush.draw(b: Brush, node: app.Node) -> u64 needs { jni.Vm, std.Unsafe } 
             b.j.put_field(ear, jni.method(c"kataru/Slide", c"page", OBJECT), b.page)
             let listen = c"(Landroid/widget/SeekBar$$OnSeekBarChangeListener;)V"
             b.j.do(v, jni.method(c"android/widget/SeekBar", c"setOnSeekBarChangeListener", listen), [ear])
-            b.describe(v, "再生している位置")
+            b.describe(v, app.say("Playback position", "再生している位置"))
             b.tag(v, PROGRESS)
             v
         }
@@ -435,7 +436,7 @@ pub fn Brush.draw(b: Brush, node: app.Node) -> u64 needs { jni.Vm, std.Unsafe } 
     }
 }
 
-priv fn Brush.across(b: Brush, of: Vec<app.Node>) -> u64 needs { jni.Vm, std.Unsafe } {
+priv fn Brush.across(b: Brush, of: Vec<app.Node>) -> u64 needs { app.Tongue, jni.Vm, std.Unsafe } {
     let v = b.row()
     for one in of {
         let shares = match one {
@@ -458,7 +459,7 @@ priv fn Brush.across(b: Brush, of: Vec<app.Node>) -> u64 needs { jni.Vm, std.Uns
 
 /// Shows `of` in a column in place of what was there. The column stays untouched if it shows the same already, so that
 /// a press or a reader of the screen is not cut off.
-pub fn Brush.put(b: Brush, column: u64, of: Vec<app.Node>) needs { jni.Vm, std.Unsafe } {
+pub fn Brush.put(b: Brush, column: u64, of: Vec<app.Node>) needs { app.Tongue, jni.Vm, std.Unsafe } {
     let shown = std.json.encode(of)
     if b.j.read(b.j.object(column, jni.method(VIEW, c"getTag", c"()Ljava/lang/Object;"), [])) == shown {
         return

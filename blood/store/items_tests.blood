@@ -16,7 +16,7 @@ priv fn page(path: str, picked: contract.Pick) -> NewItem { NewItem { url: "http
 priv fn made(mut db: bsqlite.Database, id: str) -> contract.Item needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let added = submit(mut db, post(id, ""))?
     let _ = take_next(mut db)?
-    complete(mut db, added.item.id, "題", .Some(42))?
+    complete(mut db, added.item.id, "題", .Some("ja-JP"), .Some(42))?
 }
 
 test "a post is queued under the time it was sent" {
@@ -29,7 +29,7 @@ test "a post is queued under the time it was sent" {
         assert added.item == contract.Item {
             id: added.item.id.clone(), url: "https://x.com/a/status/123", status_id: .Some("123"), note: "これ面白い",
             created_at: "2026-12-16T09:30:00+00:00", status: .Queued, listened: false, picked: .None, source: .None, title: .None,
-            duration_sec: .None, error: .None, finished_at: .None, archived: .None, share_id: .None, page_url: .None,
+            duration_sec: .None, error: .None, finished_at: .None, archived: .None, share_id: .None, page_url: .None, language: .None, error_en: .None,
         }
         assert get_item(mut db, added.item.id)? == added.item
     }
@@ -42,7 +42,7 @@ test "a post sent again is given as it is, and one that failed is made anew" {
         defer bsqlite.Database.close(move db)
         let first = submit(mut db, post("1", ""))?.item
         assert submit(mut db, post("1", "もう一度"))? == Added { item: first.clone(), created: false }
-        let _ = fail_item(mut db, first.id, "投稿が消えていました")?
+        let _ = fail_item(mut db, first.id, "投稿が消えていました", .None)?
         let anew = submit(mut db, post("1", ""))?
         assert anew.created && anew.item.id != first.id
     }
@@ -106,10 +106,10 @@ test "why an item failed is kept, until it is put back in line" {
         let db = open_db("/kataru.db")?
         defer bsqlite.Database.close(move db)
         let id = submit(mut db, post("6", ""))?.item.id
-        let failed = fail_item(mut db, id, "解説ができませんでした")?
-        assert failed.status is .Failed && failed.error == .Some("解説ができませんでした") && failed.finished_at == .Some("2026-12-16T09:30:00+00:00")
+        let failed = fail_item(mut db, id, "解説ができませんでした", .Some("No article"))?
+        assert failed.status is .Failed && failed.error == .Some("解説ができませんでした") && failed.error_en == .Some("No article") && failed.finished_at == .Some("2026-12-16T09:30:00+00:00")
         let again = retry(mut db, id)?
-        assert again.status is .Queued && again.error is .None
+        assert again.status is .Queued && again.error is .None && again.error_en is .None
         assert retry(mut db, id)? == again
     }
 }
@@ -140,7 +140,7 @@ test "an item goes with its folder, but not while it is processed" {
         let _ = take_next(mut db)?
         assert (try remove_item(mut db, "/items", id)) == .Err(.Processing)
         assert std.sys.Fs.exists("/items/$id")?
-        let _ = complete(mut db, id, "題", .None)?
+        let _ = complete(mut db, id, "題", .None, .None)?
         remove_item(mut db, "/items", id)?
         assert (try get_item(mut db, id)) == .Err(.NotFound)
         assert !std.sys.Fs.exists("/items/$id")?
@@ -248,5 +248,27 @@ test "a status of a later version is not taken for another" {
         let id = submit(mut db, post("1", ""))?.item.id
         run_sql(mut db, "UPDATE items SET status = 'paused'", [])?
         assert (try get_item(mut db, id)) == .Err(.Unreadable)
+    }
+}
+
+/// Makes the file as it was before items had these, with an item whose id it gives.
+priv fn an_old_file(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, bsqlite.Error } {
+    let db = open_db(path)?
+    defer bsqlite.Database.close(move db)
+    let id = submit(mut db, post("1", ""))?.item.id.clone()
+    for column in ["error_en", "language"] { let _ = db.exec("ALTER TABLE items DROP COLUMN $column")? }
+    id
+}
+
+test "a file made before items had a language or a reason in English gets the columns, once, and keeps its items" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let id = an_old_file("/kataru.db")?
+        for _ in 0..2 { bsqlite.Database.close(open_db("/kataru.db")?) }
+        let db = open_db("/kataru.db")?
+        defer bsqlite.Database.close(move db)
+        assert get_item(mut db, id)?.language is .None
+        assert fail_item(mut db, id, "理由", .Some("Why"))?.error_en == .Some("Why")
+        let done = complete(mut db, id, "T", .Some("en-US"), .None)?
+        assert done.language == .Some("en-US") && done.error_en is .None
     }
 }

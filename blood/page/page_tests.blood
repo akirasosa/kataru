@@ -2,7 +2,7 @@ namespace page
 
 /// What stands below the title.
 priv fn body(markdown: str) -> str {
-    let made = std.text.from_utf8_lossy(article_page("題", markdown, "ja"))
+    let made = std.text.from_utf8_lossy(article_page("題", markdown, .Some("ja")))
     let from = (std.text.find(made, "<h1>題</h1>") ?? 0) + "<h1>題</h1>".len()
     made[from..std.text.find(made, "</article>") ?? made.len()].clone()
 }
@@ -93,28 +93,36 @@ test "only the opening heading that repeats the title is dropped" {
 }
 
 test "the page is named, and loads nothing" {
-    let made = std.text.from_utf8_lossy(article_page("A & \"<B>\"", "本文", "en"))
+    let made = std.text.from_utf8_lossy(article_page("A & \"<B>\"", "本文", .Some("en")))
     assert made.contains("<html lang=\"en\">")
     assert made.contains("<title>A &amp; &quot;&lt;B>&quot;</title>")
     assert made.contains("<meta property=\"og:title\" content=\"A &amp; &quot;&lt;B>&quot;\">")
     assert made.contains("default-src 'none'")
     // The WebView darkens a page by itself unless the page says it has its own dark colors.
     assert made.contains("color-scheme: light dark;")
-    assert std.text.from_utf8_lossy(article_page("", "本文", "ja")).contains("<title>kataru</title>")
+    assert std.text.from_utf8_lossy(article_page("", "本文", .Some("ja"))).contains("<title>kataru</title>")
+}
+
+test "the page's own words are Japanese in a Japanese article, as those without a language are, and English in any other" {
+    let cases: Vec<(Option<str>, str, str)> = [(.None, "ja", "注"), (.Some("ja-JP"), "ja-JP", "注"), (.Some("jam"), "jam", "Notes"), (.Some("pt-BR"), "pt-BR", "Notes")]
+    for (language, tag, words) in cases {
+        let made = std.text.from_utf8_lossy(article_page("T", "a[^1]\n\n[^1]: b", language))
+        assert "$tag ${made.contains("<html lang=\"$tag\">") && made.contains(">$words</h3>")}" == "$tag true"
+    }
 }
 
 test "a page ends somewhere, however much its Markdown asks for" {
     let wide = "|${std.text.repeat("a|", 3_000)}\n|${std.text.repeat("-|", 3_000)}\n${std.text.repeat("|\n", 3_000)}"
-    let page = article_page("題", wide, "ja")
+    let page = article_page("題", wide, .Some("ja"))
     assert page.len() < PAGE_BYTES + 200_000
     let end = std.text.from_utf8_lossy(page)
     assert end.ends_with("長すぎるため、ここまでを表示しています。</p></article></body></html>\n")
     let long = "${std.text.repeat("あ", ARTICLE_BYTES)}終"
-    assert std.text.from_utf8_lossy(article_page("題", long, "ja")).contains("長すぎるため") && !std.text.from_utf8_lossy(article_page("題", long, "ja")).contains("終")
+    assert std.text.from_utf8_lossy(article_page("題", long, .Some("ja"))).contains("長すぎるため") && !std.text.from_utf8_lossy(article_page("題", long, .Some("ja"))).contains("終")
     let address = "[x]: https://a.example/${std.text.repeat("a", 20_000)}\n\n"
-    assert article_page("題", "$address${std.text.repeat("[x] ", 5_000)}", "ja").len() < PAGE_BYTES + 200_000
-    assert article_page("題", "$address${std.text.repeat("[^1] ", 5)}\n\n[^1]: ${std.text.repeat("[x] ", 5_000)}", "ja").len() < PAGE_BYTES + 200_000
+    assert article_page("題", "$address${std.text.repeat("[x] ", 5_000)}", .Some("ja")).len() < PAGE_BYTES + 200_000
+    assert article_page("題", "$address${std.text.repeat("[^1] ", 5)}\n\n[^1]: ${std.text.repeat("[x] ", 5_000)}", .Some("ja")).len() < PAGE_BYTES + 200_000
     // One that is written whole does not say so.
-    let whole = article_page("題", "$address${std.text.repeat("[x] ", 130)}[^1]\n\n[^1]: 注", "ja")
+    let whole = article_page("題", "$address${std.text.repeat("[x] ", 130)}[^1]\n\n[^1]: 注", .Some("ja"))
     assert whole.len() > PAGE_BYTES / 2 && !std.text.from_utf8_lossy(whole).contains("長すぎるため")
 }

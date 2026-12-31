@@ -58,7 +58,7 @@ pub fn happens(env: u64, me: u64, what: app.Happening) {
     provide { std.Unsafe } {
         provide { jni.Vm } {
             let j = jni.Jni { env }
-            provide { std.sys.SystemFs, Player(j, me) } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs, Player(j, me) } {
                 let files = files_of(j, me)
                 let was = state_of(j, me)
                 let playing = try {
@@ -116,7 +116,7 @@ pub fn play_on_destroy(env: u64, me: u64) {
     provide { std.Unsafe } {
         provide { jni.Vm } {
             let j = jni.Jni { env }
-            provide { std.sys.SystemFs, Player(j, me) } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs, Player(j, me) } {
                 app.Player.release()
             }
             j.put_static_field(own(c"now"), 0)
@@ -141,7 +141,7 @@ pub fn play_on_start(env: u64, me: u64, intent: u64, _flags: i32, _start: i32) -
     provide { std.Unsafe } {
         provide { jni.Vm } {
             let j = jni.Jni { env }
-            provide { std.sys.SystemFs, Player(j, me) } {
+            provide { Tongue(language_of(j)), std.sys.SystemFs, Player(j, me) } {
                 let action = j.read(j.object(intent, jni.method(INTENT, c"getAction", c"()Ljava/lang/String;"), []))
                 if action == PLAY_POST {
                     play_asked(j, me, words_of(j, intent, EXTRA_ID), app.scope_of(words_of(j, intent, EXTRA_SCOPE)))
@@ -254,7 +254,7 @@ priv fn position_of(j: jni.Jni, me: u64) -> u64 needs { jni.Vm, std.Unsafe } {
 }
 
 /// The player of the service `me`.
-priv layer Player(j: jni.Jni, me: u64): app.Player needs { jni.Vm, std.Unsafe, std.sys.Fs } {
+priv layer Player(j: jni.Jni, me: u64): app.Player needs { app.Tongue, jni.Vm, std.Unsafe, std.sys.Fs } {
     fn load(item: contract.Item) {
         let p = j.field(me, own(c"player"))
         j.do(p, jni.method(MEDIA_PLAYER, c"reset", c"()V"), [])

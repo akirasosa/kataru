@@ -7,6 +7,7 @@ priv fn model(id: str, agent: str, name: str, effort: str) -> contract.Model {
 priv fn settings_with(chosen: str) -> contract.Settings {
     contract.Settings {
         model: chosen.clone()
+        language: .Some("English")
         models: [
             model("hydrogen-high", "agy", "Hydrogen", "High")
             model("hydrogen-low", "agy", "Hydrogen", "Low")
@@ -49,7 +50,7 @@ test "a chosen model that is no longer listed is told of, and its effort holds" 
 }
 
 test "the settings show the choice, change it once the server took it, and take one choice at a time" {
-    provide { std.sys.MemFs() } {
+    provide { InJapanese, std.sys.MemFs() } {
         assert then(app.Screen {}, .Settings) == .Settings
         let opened = app.settings_screen()
         assert app.opened(opened) == .Run { errand: .Settings }
@@ -78,5 +79,38 @@ test "the settings show the choice, change it once the server took it, and take 
         }
         let looks = app.pressed("/files", screen, .LookAt { agent: "codex" }).0
         assert shown(looks, .None).rows[2] is .Radio { name: "Six", chosen: false, on: true, .. }
+    }
+}
+
+test "the language is typed freely, sent when asked to, and not lost with the screen" {
+    provide { InJapanese, std.sys.MemFs() } {
+        let opened = app.settings_screen()
+        let screen = opened.clone()
+        provide { FakeApi(200, std.json.encode(settings_with("hydrogen-high"))) } { screen = app.arrived(opened, answer(.Settings)).0 }
+        let drawn = shown(screen, .None).note
+        assert drawn == [.Field { label: "記事の言語（自由に書けます）", value: "English", entry: .Language }]
+        assert shown(screen, .None).keeps_keyboard && then(screen, .WriteIn) == .Nothing
+        assert then(app.pressed("/files", screen, .Enter { entry: .Language, text: " " }).0, .WriteIn) == .Nothing
+        let typed = app.pressed("/files", screen, .Enter { entry: .Language, text: " 日本語\u{3000}" }).0
+        assert shown(typed, .None).note == drawn && texts(shown(typed, .None).rows).len() == texts(shown(screen, .None).rows).len()
+        assert shown(typed, .None).rows.len() == shown(screen, .None).rows.len() + 1
+        // Android ended the app, and the settings are read again.
+        provide { FakeApi(200, std.json.encode(settings_with("hydrogen-high"))) } {
+            let again = app.arrived(app.reopened(typed, false), answer(.Settings)).0
+            assert std.json.encode(shown(again, .None).note).contains(" 日本語")
+        }
+        provide { FakeApi(200, "{}") } {
+            let (during, after, next) = asked(typed, .WriteIn)
+            assert lines().contains("POST /settings {\"language\":\"日本語\"}")
+            assert shown(during, .None).rows[0] == .Spinner && next is .Say
+            assert after.settings is .Some(settings) && settings.language == .Some("日本語") && then(after, .WriteIn) == .Nothing
+        }
+        provide { FakeApi(400, "{\"error\":\"理由\"}") } {
+            let (_during, after, next) = asked(typed, .WriteIn)
+            assert next == .Say { words: "理由" } && after == typed
+        }
+        // An older server.
+        let old = app.Screen { settings: .Some(contract.Settings { language: .None, ..settings_with("x") }), ..opened }
+        assert shown(old, .None).note.is_empty()
     }
 }

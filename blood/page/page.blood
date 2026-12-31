@@ -6,6 +6,8 @@ namespace page
 pub const ARTICLE_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 
 priv struct Page {
+    /// Whether the page's own words are Japanese, and not English.
+    is_japanese: bool = false
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Text not yet written: a URL or a ** may lie across two pieces of it.
     run: str = ""
@@ -349,15 +351,17 @@ priv fn put_markdown(mut p: Page, markdown: str) {
     flush(mut p)
 }
 
-/// The page of an article, for the app's reader and for a shared link. `language` is letters and hyphens alone.
-pub fn article_page(title: str, markdown: str, language: str) -> Vec<u8> {
+/// The page of an article, for the app's reader and for a shared link. `language` is a tag of letters, digits and hyphens
+/// alone; the articles without one are the first ones, in Japanese.
+pub fn article_page(title: str, markdown: str, language: Option<str>) -> Vec<u8> {
     let cut = markdown.len() > ARTICLE_BYTES
     let end = if cut { std.text.floor_char_boundary(markdown, ARTICLE_BYTES) } else { markdown.len() }
     let (text, notes) = take_notes(without_title(cleaned(markdown[..end].clone()), title))
-    let p = Page { notes }
+    let tag = language ?? "ja"
+    let p = Page { notes, is_japanese: tag.lower() == "ja" || tag.lower().starts_with("ja-") }
     let name = std.bytes.Bytes.new()
     push_escaped(mut name, if title.is_empty() { "kataru" } else { title.clone() }, .Attribute)
-    p.out.push_str("<!DOCTYPE html>\n<html lang=\"$language\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")
+    p.out.push_str("<!DOCTYPE html>\n<html lang=\"$tag\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")
     p.out.push_bytes(name)
     p.out.push_str("</title>\n<meta property=\"og:title\" content=\"")
     p.out.push_bytes(name)
@@ -368,7 +372,7 @@ pub fn article_page(title: str, markdown: str, language: str) -> Vec<u8> {
     p.out.push_str("</h1>")
     put_markdown(mut p, text)
     put_notes(mut p)
-    if cut || is_full(p) { p.out.push_str("<p>長すぎるため、ここまでを表示しています。</p>") }
+    if cut || is_full(p) { p.out.push_str(if p.is_japanese { "<p>長すぎるため、ここまでを表示しています。</p>" } else { "<p>The rest is too long to show.</p>" }) }
     p.out.push_str("</article></body></html>\n")
     p.out.into_vec()
 }

@@ -73,6 +73,8 @@ priv fn item_at(st: bsqlite.Statement) -> Option<contract.Item> {
         archived: match int_at(st, 13) { .Some(n) => .Some(n != 0), .None => .None },
         share_id: text_at(st, 14),
         page_url: text_at(st, 15),
+        language: text_at(st, 16),
+        error_en: text_at(st, 17),
     })
 }
 
@@ -210,7 +212,7 @@ pub fn set_source(mut db: bsqlite.Database, id: str, source: contract.Source) ne
 
 /// Puts a failed item back in line; any other comes back as it is.
 pub fn retry(mut db: bsqlite.Database, id: str) -> contract.Item needs { std.sys.Fs } fails { Error } {
-    let again = one(mut db, "UPDATE items SET status = 'queued', error = NULL WHERE id = ? AND status = 'failed' RETURNING *", [.text(id)])?
+    let again = one(mut db, "UPDATE items SET status = 'queued', error = NULL, error_en = NULL WHERE id = ? AND status = 'failed' RETURNING *", [.text(id)])?
     again ?? get_item(mut db, id)?
 }
 
@@ -246,15 +248,16 @@ pub fn requeue_interrupted(mut db: bsqlite.Database) needs { std.sys.Fs } fails 
     run_sql(mut db, "UPDATE items SET status = 'queued' WHERE status = 'processing'", [])?
 }
 
-pub fn complete(mut db: bsqlite.Database, id: str, title: str, seconds: Option<i64>) -> contract.Item needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn complete(mut db: bsqlite.Database, id: str, title: str, language: Option<str>, seconds: Option<i64>) -> contract.Item needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let length: bsqlite.OwnedVal = match seconds { .Some(n) => .Int(n), .None => .Null }
-    one(mut db, "UPDATE items SET status = 'done', error = NULL, title = ?, duration_sec = ?, finished_at = ? WHERE id = ? RETURNING *",
-        [.text(title), length, .text(text.timestamp()), .text(id)])? ?? fail .NotFound
+    one(mut db, "UPDATE items SET status = 'done', error = NULL, error_en = NULL, title = ?, language = ?, duration_sec = ?, finished_at = ? WHERE id = ? RETURNING *",
+        [.text(title), text_param(language), length, .text(text.timestamp()), .text(id)])? ?? fail .NotFound
 }
 
-pub fn fail_item(mut db: bsqlite.Database, id: str, reason: str) -> contract.Item needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    one(mut db, "UPDATE items SET status = 'failed', error = ?, finished_at = ? WHERE id = ? RETURNING *",
-        [.text(reason), .text(text.timestamp()), .text(id)])? ?? fail .NotFound
+/// `english` is the reason in English, where it is known in both.
+pub fn fail_item(mut db: bsqlite.Database, id: str, reason: str, english: Option<str>) -> contract.Item needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    one(mut db, "UPDATE items SET status = 'failed', error = ?, error_en = ?, finished_at = ? WHERE id = ? RETURNING *",
+        [.text(reason), text_param(english), .text(text.timestamp()), .text(id)])? ?? fail .NotFound
 }
 
 pub fn mark_archived(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { Error } {
@@ -267,9 +270,9 @@ pub fn restore_item(mut db: bsqlite.Database, i: contract.Item) -> bool needs { 
     if !contract.is_item_id(i.id) { fail .Unreadable }
     let seconds: bsqlite.OwnedVal = match i.duration_sec { .Some(n) => .Int(n), .None => .Null }
     let added = one(mut db, """
-INSERT INTO items (id, url, status_id, note, created_at, status, listened, picked, source, title, duration_sec, error, finished_at, archived, share_id, page_url)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING *
+INSERT INTO items (id, url, status_id, note, created_at, status, listened, picked, source, title, duration_sec, error, finished_at, archived, share_id, page_url, language)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING *
 """, [.text(i.id), .text(i.url), text_param(i.status_id), .text(i.note), .text(i.created_at), .text(status_text(i.status)), .bool(i.listened), pick_param(i.picked),
-        source_param(i.source), text_param(i.title), seconds, text_param(i.error), text_param(i.finished_at), text_param(i.share_id), text_param(i.page_url)])?
+        source_param(i.source), text_param(i.title), seconds, text_param(i.error), text_param(i.finished_at), text_param(i.share_id), text_param(i.page_url), text_param(i.language)])?
     added is .Some(_)
 }

@@ -36,7 +36,7 @@ priv fn told_phones() -> Vec<str> needs { Asked } fails { std.json.Bad } {
         if !line.starts_with("https://fcm.googleapis.com/v1/projects/project/messages:send ") { continue }
         let sent = member(std.json.decode<std.json.Value>(line[std.text.find(line, "{") ?? 0..])?, "message") ?? .Null
         let data = member(sent, "data") ?? .Null
-        let words = ["id", "status", "title", "error"].to_vec().map { name => text_member(data, name) ?? "-" }
+        let words = ["id", "status", "title", "error", "error_en"].to_vec().map { name => text_member(data, name) ?? "-" }
         all.push("${text_member(sent, "token") ?? ""}: ${std.text.join(words, "|")}")
     }
     all
@@ -49,11 +49,11 @@ test "every phone is told of what the user sent, or asked for and could not have
         let making = test_making()?
         registered(app, ["phone", "tablet"])?
         let id = queued(app, "1")?
-        tell_phones(app, making, app.stored() { mut db => try store.complete(mut db, id, "題", .Some(1)) }?)
-        assert told_phones()? == ["phone: $id|done|題|", "tablet: $id|done|題|"]
-        let asked_for = contract.Item { picked: .Some(.Asked), ..app.stored() { mut db => try store.fail_item(mut db, id, "理由") }? }
+        tell_phones(app, making, app.stored() { mut db => try store.complete(mut db, id, "題", .None, .Some(1)) }?)
+        assert told_phones()? == ["phone: $id|done|題||", "tablet: $id|done|題||"]
+        let asked_for = contract.Item { picked: .Some(.Asked), ..app.stored() { mut db => try store.fail_item(mut db, id, "理由", .Some("Why")) }? }
         tell_phones(app, making, asked_for)
-        assert told_phones()?[0] == "phone: $id|failed|題|理由"
+        assert told_phones()?[0] == "phone: $id|failed|題|理由|Why"
         // The picker's own ends quietly, and a machine that is not the VM tells nobody.
         for picked in [contract.Pick.Similar, .Surprise] { tell_phones(app, making, contract.Item { picked: .Some(picked), ..asked_for.clone() }) }
         tell_phones(app, Making { on_vm: false, ..making }, asked_for)

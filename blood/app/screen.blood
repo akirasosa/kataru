@@ -55,6 +55,9 @@ pub struct Screen {
     /// The agent whose models are looked at. None is the chosen model's.
     pub looked_at: Option<str> = .None
     pub form: Form = Form {}
+    /// The language in its field of the settings: what it was drawn with, as in `Form`, and what is typed.
+    pub language_began: str = ""
+    pub language_typed: str = ""
     /// What is typed in the library to search for.
     pub query: str = ""
     pub found: Option<Found> = .None
@@ -104,6 +107,8 @@ pub enum Press {
     /// `push` says for which of the posts pushed away this is meant.
     Settle { push: u64 }
     Choose { model: str }
+    /// Has the articles written in the language typed.
+    WriteIn
     Play { id: str }
     Toggle
     Next
@@ -197,13 +202,14 @@ pub fn reopened(was: Screen, has_article: bool) -> Screen {
     screen.heard = .None
     screen.reading = if has_article { .Here } else { .Loading }
     screen.form.began = was.form.typed.clone()
+    screen.language_began = was.language_typed.clone()
     screen
 }
 
 /// The phone could not go on showing the article.
-pub fn lost_article(was: Screen) -> Screen {
+pub fn lost_article(was: Screen) -> Screen needs { Tongue } {
     let screen = was.clone()
-    screen.reading = .Failed { reason: "表示できませんでした" }
+    screen.reading = .Failed { reason: say("Could not show it", "表示できませんでした") }
     screen
 }
 
@@ -226,10 +232,15 @@ priv fn read(screen: Screen) -> Then {
     }
 }
 
+/// What is typed, less the space around it.
+priv fn trimmed(typed: str) -> str {
+    // A Japanese keyboard types a wide space.
+    std.text.trim(typed.replace("\u{3000}", " ")).clone()
+}
+
 /// What to search for. A space typed at the end starts no new search.
 priv fn wanted(screen: Screen) -> str {
-    // A Japanese keyboard types a wide space.
-    std.text.trim(screen.query.replace("\u{3000}", " ")).clone()
+    trimmed(screen.query)
 }
 
 /// Whether what was found is not for what is typed.
@@ -266,7 +277,7 @@ priv fn is_choosing(screen: Screen) -> bool {
     false
 }
 
-pub fn pressed(files: str, was: Screen, press: Press) -> (Screen, Then) needs { std.sys.Fs } {
+pub fn pressed(files: str, was: Screen, press: Press) -> (Screen, Then) needs { Tongue, std.sys.Fs } {
     let screen = was.clone()
     let then: Then = match press {
         .Show { tab } => {
@@ -300,6 +311,7 @@ pub fn pressed(files: str, was: Screen, press: Press) -> (Screen, Then) needs { 
             match entry {
                 .Address => { screen.form.typed.address = text.clone() }
                 .Key => { screen.form.typed.key = text.clone() }
+                .Language => { screen.language_typed = text.clone() }
             }
             .Nothing
         }
@@ -328,12 +340,12 @@ pub fn pressed(files: str, was: Screen, press: Press) -> (Screen, Then) needs { 
                 screen.pushes += 1
                 .RefreshAndLater { press: .Settle { push: screen.pushes }, ms: UNDO_MS }
             } else {
-                .Say { words: "保存できませんでした" }
+                .Say { words: say("Could not save it", "保存できませんでした") }
             }
         }
         .Unhear => {
             screen.heard = .None
-            if was.heard is .Some(id) && !marked(files, id, false) { .Say { words: "保存できませんでした" } } else { .Refresh }
+            if was.heard is .Some(id) && !marked(files, id, false) { .Say { words: say("Could not save it", "保存できませんでした") } } else { .Refresh }
         }
         .Settle { push } => {
             if push == was.pushes {
@@ -349,6 +361,7 @@ pub fn pressed(files: str, was: Screen, press: Press) -> (Screen, Then) needs { 
             let is_chosen = was.settings is .Some(settings) && settings.model == model
             if is_chosen { .Nothing } else { start(mut screen, .Choose { model: model.clone() }) }
         }
+        .WriteIn => if new_language(was) is .Some(language) { start(mut screen, .WriteIn { language: language.clone() }) } else { .Nothing }
         .Play { id } => {
             // A notification may be quicker than the list.
             if can_play(files, id) {
@@ -370,15 +383,15 @@ priv fn can_play(files: str, id: str) -> bool needs { std.sys.Fs } {
 }
 
 /// What becomes of a post that the user wanted to hear before the phone knew it, now that the list was read for it.
-pub fn after_refresh(files: str, wanted: Wanted, got: Refreshed) -> Then needs { std.sys.Fs } {
+pub fn after_refresh(files: str, wanted: Wanted, got: Refreshed) -> Then needs { Tongue, std.sys.Fs } {
     if queue(files).current() != wanted.instead_of {
         .Nothing
     } else if can_play(files, wanted.id) {
         .Play { id: wanted.id.clone(), scope: .All }
     } else if got == .Kept {
-        .Say { words: "サーバーにつながりません" }
+        .Say { words: say("Cannot reach the server", "サーバーにつながりません") }
     } else {
-        .Say { words: "再生できませんでした" }
+        .Say { words: say("Could not play it", "再生できませんでした") }
     }
 }
 
@@ -403,16 +416,16 @@ pub fn is_inside(url: str) -> bool {
 }
 
 /// An address may come from a page that the agent read, so nothing but a web page opens.
-pub fn browse_url(url: str) -> Then {
+pub fn browse_url(url: str) -> Then needs { Tongue } {
     let start = url.lower()
     if start.starts_with("https://") || start.starts_with("http://") {
         .Browse { url: url.clone() }
     } else {
-        .Say { words: "開けるアプリがありません" }
+        .Say { words: say("No app can open it", "開けるアプリがありません") }
     }
 }
 
-priv fn browse(item: Option<contract.Item>) -> Then {
+priv fn browse(item: Option<contract.Item>) -> Then needs { Tongue } {
     let .Some(found) = item else { return .Nothing }
     browse_url(found.url)
 }
@@ -427,7 +440,7 @@ priv fn scope_after(files: str, screen: Screen, id: str) -> Scope needs { std.sy
     if in_scope(item, screen.scope) { screen.scope } else { .All }
 }
 
-pub fn arrived(was: Screen, arrival: Arrival) -> (Screen, Then) {
+pub fn arrived(was: Screen, arrival: Arrival) -> (Screen, Then) needs { Tongue } {
     let screen = was.clone()
     let then: Then = match arrival {
         .List { is_offline, is_shown } => {
@@ -448,7 +461,7 @@ pub fn arrived(was: Screen, arrival: Arrival) -> (Screen, Then) {
     (move screen, move then)
 }
 
-priv fn answered(mut screen: Screen, errand: Errand, got: Got) -> Then {
+priv fn answered(mut screen: Screen, errand: Errand, got: Got) -> Then needs { Tongue } {
     screen.waiting.retain { one => one != errand }
     if got is .Body && (errand is .Ask || errand is .Retry || errand is .Remove) {
         screen.settling.push(errand.clone())
@@ -472,6 +485,11 @@ priv fn answered(mut screen: Screen, errand: Errand, got: Got) -> Then {
         }
         .Settings => {
             if value<contract.Settings>(got) is .Some(value) {
+                // What was typed and not yet sent stays, also when Android had ended the app.
+                if screen.language_typed == language_of(screen.settings) {
+                    screen.language_typed = language_of(.Some(value.clone()))
+                    screen.language_began = screen.language_typed.clone()
+                }
                 screen.settings = .Some(value.clone())
             }
             screen.reading = read_as<contract.Settings>(got)
@@ -487,7 +505,7 @@ priv fn answered(mut screen: Screen, errand: Errand, got: Got) -> Then {
         }
         .Connect { to } => {
             if got is .Body && value<contract.Items>(got) is .None {
-                screen.reading = .Failed { reason: "kataru のサーバーではないようです" }
+                screen.reading = .Failed { reason: say("This does not look like a kataru server", "kataru のサーバーではないようです") }
                 return .Nothing
             }
             screen.reading = reading_of(got)
@@ -503,6 +521,15 @@ priv fn answered(mut screen: Screen, errand: Errand, got: Got) -> Then {
                 .Nothing
             }
         }
+        .WriteIn { language } => match got {
+            .Failed { reason } => .Say { words: reason.clone() }
+            .Body => {
+                if screen.settings is .Some(settings) {
+                    screen.settings = .Some(contract.Settings { language: .Some(language.clone()), ..settings.clone() })
+                }
+                .Say { words: say("The next article will be in this language", "次に作る記事から変わります") }
+            }
+        }
         .Share => match got {
             .Failed { reason } => .Say { words: reason.clone() }
             .Body => {
@@ -510,13 +537,13 @@ priv fn answered(mut screen: Screen, errand: Errand, got: Got) -> Then {
                 if item is .Some(shared) && shared.page_url is .Some(url) {
                     .Share { url: url.clone(), title: title_of(shared) }
                 } else {
-                    .Say { words: "共有のリンクを作れませんでした" }
+                    .Say { words: say("Could not make a link to share", "共有のリンクを作れませんでした") }
                 }
             }
         }
         .Ask => match got {
             .Failed { reason } => .RefreshAndSay { words: reason.clone() }
-            .Body => .RefreshAndSay { words: "作ります。できたら通知します" }
+            .Body => .RefreshAndSay { words: say("Making it. You will be notified when it is ready", "作ります。できたら通知します") }
         }
         .Retry | .Remove => match got {
             .Failed { reason } => .RefreshAndSay { words: reason.clone() }
@@ -547,9 +574,9 @@ priv fn value<T: std.Json>(got: Got) -> Option<T> {
     if (try std.json.decode<T>(text)) is .Ok(value) { .Some(value) } else { .None }
 }
 
-priv fn read_as<T: std.Json>(got: Got) -> Reading {
+priv fn read_as<T: std.Json>(got: Got) -> Reading needs { Tongue } {
     if got is .Body && value<T>(got) is .None {
-        return .Failed { reason: "サーバーの返事を読めませんでした" }
+        return .Failed { reason: say("Could not read the server's answer", "サーバーの返事を読めませんでした") }
     }
     reading_of(got)
 }
@@ -569,7 +596,7 @@ priv fn is_in_making(item: contract.Item) -> bool {
 }
 
 /// `zone_sec` is how far the phone's clock is ahead of UTC.
-pub fn page(files: str, screen: Screen, now: Option<Now>, zone_sec: i64) -> Page needs { std.sys.Fs } {
+pub fn page(files: str, screen: Screen, now: Option<Now>, zone_sec: i64) -> Page needs { Tongue, std.sys.Fs } {
     let all = items(files)
     match screen.over {
         .Article { id } => return article_page(screen, item_of(all, id), now)
@@ -578,19 +605,19 @@ pub fn page(files: str, screen: Screen, now: Option<Now>, zone_sec: i64) -> Page
         .Nothing => {}
     }
     let title = match screen.tab {
-        .Listen => "聴く"
-        .Candidates => "候補"
-        .Library => "書庫"
+        .Listen => say("Listen", "聴く")
+        .Candidates => say("Candidates", "候補")
+        .Library => say("Library", "書庫")
     }
     let note: Vec<Node> = []
     if screen.is_offline {
-        note.push(.Row { of: [.Sign { icon: .CloudOff, tone: .Muted }, words("サーバーにつながりません", .Small, .Muted, 0)] })
+        note.push(.Row { of: [.Sign { icon: .CloudOff, tone: .Muted }, words(say("Cannot reach the server", "サーバーにつながりません"), .Small, .Muted, 0)] })
     }
     let footer: Vec<Node> = []
     if screen.heard is .Some(_) {
         footer.push(.Notice { of: [
-            .Inset { of: [words("書庫へ移しました", .Body, .Normal, 1)] }
-            .Action { words: "元に戻す", label: "元に戻す", on: true, press: .Unhear }
+            .Inset { of: [words(say("Moved to the library", "書庫へ移しました"), .Body, .Normal, 1)] }
+            .Action { words: say("Undo", "元に戻す"), label: say("Undo", "元に戻す"), on: true, press: .Unhear }
         ] })
     }
     if now is .Some(playing) {
@@ -599,7 +626,7 @@ pub fn page(files: str, screen: Screen, now: Option<Now>, zone_sec: i64) -> Page
     }
     footer.push(tabs(screen.tab))
     Page {
-        header: .Row { of: [.Inset { of: [words(title, .Heading, .Normal, 1)] }, button(.Settings, "設定", .Settings)] }
+        header: .Row { of: [.Inset { of: [words(title, .Heading, .Normal, 1)] }, button(.Settings, say("Settings", "設定"), .Settings)] }
         search: if screen.tab == .Library { .Some(screen.query.clone()) } else { .None }
         note: move note
         rows: match screen.tab {
@@ -626,25 +653,25 @@ pub fn can_pull(screen: Screen) -> bool {
 }
 
 /// Beside the field for searching, once something is in it.
-pub fn clear_button() -> Node {
-    button(.Close, "検索をやめる", .Type { query: "" })
+pub fn clear_button() -> Node needs { Tongue } {
+    button(.Close, say("Clear the search", "検索をやめる"), .Type { query: "" })
 }
 
 priv fn column(move of: Vec<Node>) -> Node {
     .Column { of: move of, press: .None }
 }
 
-priv fn tabs(chosen: Tab) -> Node {
+priv fn tabs(chosen: Tab) -> Node needs { Tongue } {
     let of: Vec<Node> = []
-    for (tab, icon, name) in [(Tab.Listen, Icon.Headphones, "聴く"), (.Candidates, .Candidates, "候補"), (.Library, .Book, "書庫")] {
+    for (tab, icon, name) in [(Tab.Listen, Icon.Headphones, say("Listen", "聴く")), (.Candidates, .Candidates, say("Candidates", "候補")), (.Library, .Book, say("Library", "書庫"))] {
         of.push(.Tab { icon, name: name.clone(), chosen: tab == chosen, press: .Show { tab } })
     }
     .Row { of: move of }
 }
 
 /// What is not heard yet, in the order it plays, after what is being made and what could not be.
-priv fn listen_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>) -> Vec<Node> {
-    let scopes = [(Scope.All, "すべて"), (.Sent, "送ったもの"), (.Picked, "おすすめ")]
+priv fn listen_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>) -> Vec<Node> needs { Tongue } {
+    let scopes = [(Scope.All, say("All", "すべて")), (.Sent, say("Sent", "送ったもの")), (.Picked, say("Picks", "おすすめ"))]
     let chips = [Chip { name: name.clone(), chosen: scope == screen.scope, press: .Within { scope } } for (scope, name) in scopes]
     let rows: Vec<Node> = [.Choice { of: move chips, on: true }]
     let here = [item.clone() for item in all if in_scope(item, screen.scope)]
@@ -652,14 +679,14 @@ priv fn listen_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>) -
     if !making.is_empty() {
         let icon: Icon = if screen.is_making_open { .Less } else { .More }
         rows.push(.Row { of: [
-            .Column { of: [words("${making.len()} 件を作っています", .Body, .Primary, 1)], press: .Some(.Making) }
+            .Column { of: [words(say("Being made: ${making.len()}", "${making.len()} 件を作っています"), .Body, .Primary, 1)], press: .Some(.Making) }
             .Sign { icon, tone: .Muted }
         ] })
         rows.push(.Working)
     }
     if screen.is_making_open {
         for item in making {
-            let state = if item.status == .Queued { "順番待ち" } else { "記事を作っています" }
+            let state = if item.status == .Queued { say("Waiting", "順番待ち") } else { say("Writing the article", "記事を作っています") }
             rows.push(unfinished(item, [words(state, .Small, .Primary, 0)]))
         }
     }
@@ -670,7 +697,7 @@ priv fn listen_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>) -
     let unheard = unheard_in(all, screen.scope)
     for id in unheard {
         if item_of(all, id) is .Some(item) {
-            rows.push(.Swipe { card: [item_row(item, now, .None)], icon: .Check, behind: "聴いた", away: .Hear { id: id.clone() } })
+            rows.push(.Swipe { card: [item_row(item, now, .None)], icon: .Check, behind: say("Heard", "聴いた"), away: .Hear { id: id.clone() } })
         }
     }
     if unheard.is_empty() && making.is_empty() && failed.is_empty() {
@@ -679,19 +706,19 @@ priv fn listen_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>) -
     rows
 }
 
-priv fn nothing_here(scope: Scope, none: bool) -> str {
+priv fn nothing_here(scope: Scope, none: bool) -> str needs { Tongue } {
     if !none {
-        "まだ聴いていないものはありません。"
+        say("You have heard everything.", "まだ聴いていないものはありません。")
     } else if scope == .Picked {
-        "毎朝、読みそうな投稿やページを選んで、ここに並べます。"
+        say("Each morning, posts and pages you may like are picked and listed here.", "毎朝、読みそうな投稿やページを選んで、ここに並べます。")
     } else {
-        "X の投稿を共有メニューから「kataru に送る」で送ると、ここに並びます。"
+        say("Share a post from X and choose “Send to kataru”, and it is listed here.", "X の投稿を共有メニューから「kataru に送る」で送ると、ここに並びます。")
     }
 }
 
 /// Every finished post, newest first, or what the search found, best first. Without an answer, as without a signal, it
 /// is the posts the phone has that hold every word.
-priv fn library_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>, zone_sec: i64) -> Vec<Node> {
+priv fn library_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>, zone_sec: i64) -> Vec<Node> needs { Tongue } {
     if is_searching(screen) {
         return [.Spinner]
     }
@@ -712,36 +739,36 @@ priv fn library_rows(screen: Screen, all: Vec<contract.Item>, now: Option<Now>, 
     }
     let rows = [item_row(item, now, .Some(zone_sec)) for item in shown]
     if rows.is_empty() && query != "" {
-        return [words("見つかりませんでした。", .Body, .Muted, 0)]
+        return [words(say("Nothing found.", "見つかりませんでした。"), .Body, .Muted, 0)]
     }
     if rows.is_empty() {
-        return [words("できた記事がここに並びます。", .Body, .Muted, 0)]
+        return [words(say("Finished articles are listed here.", "できた記事がここに並びます。"), .Body, .Muted, 0)]
     }
     rows
 }
 
 /// A post that could not be made, to try again or to remove.
-priv fn failed_row(screen: Screen, item: contract.Item) -> Node {
+priv fn failed_row(screen: Screen, item: contract.Item) -> Node needs { Tongue } {
     let retry = Errand.Retry { id: item.id.clone() }
     let remove = Errand.Remove { id: item.id.clone() }
     let on = !is_busy(screen, retry) && !is_busy(screen, remove)
     let name = if item.source is .Some(source) { source.author.clone() } else { item.url.clone() }
     unfinished(item, [
-        words(item.error ?? "うまく作れませんでした", .Small, .Error, 0)
+        words(if item.error is .Some(error) { said_by_server(error, item.error_en) } else { say("Could not be made", "うまく作れませんでした") }, .Small, .Error, 0)
         .Row { of: [
-            .Action { words: "もう一度", label: "もう一度作る: $name", on, press: .Retry { id: item.id.clone() } }
-            .Action { words: "消す", label: "消す: $name", on, press: .Remove { id: item.id.clone() } }
+            .Action { words: say("Try again", "もう一度"), label: say("Try again: $name", "もう一度作る: $name"), on, press: .Retry { id: item.id.clone() } }
+            .Action { words: say("Remove", "消す"), label: say("Remove: $name", "消す: $name"), on, press: .Remove { id: item.id.clone() } }
         ] }
     ])
 }
 
 /// What this morning's pick left out, to have made after all.
-priv fn candidate_rows(screen: Screen) -> Vec<Node> {
+priv fn candidate_rows(screen: Screen) -> Vec<Node> needs { Tongue } {
     let .Some(candidates) = screen.candidates else { return not_here(screen.reading) }
     if candidates.is_empty() {
-        return [words("今は候補がありません。", .Body, .Muted, 0)]
+        return [words(say("No candidates now.", "今は候補がありません。"), .Body, .Muted, 0)]
     }
-    let rows: Vec<Node> = [words("今朝選ばなかったものです。押すと作ります。", .Body, .Muted, 0)]
+    let rows: Vec<Node> = [words(say("What this morning's pick left out. Tap one to have it made.", "今朝選ばなかったものです。押すと作ります。"), .Body, .Muted, 0)]
     for one in candidates {
         let is_asked = is_busy(screen, .Ask { url: one.url.clone() })
         let state: Node = if is_asked { .Spinner } else { .Sign { icon: .Add, tone: .Primary } }
@@ -755,22 +782,55 @@ priv fn candidate_rows(screen: Screen) -> Vec<Node> {
 }
 
 /// In place of what the server has not given.
-priv fn not_here(reading: Reading) -> Vec<Node> {
+priv fn not_here(reading: Reading) -> Vec<Node> needs { Tongue } {
     match reading {
         .Failed { reason } => [
             words(reason, .Body, .Error, 0)
-            .Row { of: [.Action { words: "もう一度", label: "もう一度", on: true, press: .Again }] }
+            .Row { of: [.Action { words: say("Try again", "もう一度"), label: say("Try again", "もう一度"), on: true, press: .Again }] }
         ]
         _ => [.Spinner]
     }
 }
 
-priv fn settings_page(screen: Screen, zone_sec: i64) -> Page {
-    let rows = if screen.settings is .Some(settings) { settings_rows(settings, screen.looked_at, !is_choosing(screen), zone_sec) } else { not_here(screen.reading) }
+/// The language that articles are written in, or "" while it is not known.
+priv fn language_of(settings: Option<contract.Settings>) -> str {
+    if settings is .Some(all) && all.language is .Some(language) { language.clone() } else { "" }
+}
+
+/// The language typed in the settings, if it is another than the one there is.
+priv fn new_language(screen: Screen) -> Option<str> {
+    let typed = trimmed(screen.language_typed)
+    if typed == "" || typed == language_of(screen.settings) { .None } else { .Some(typed) }
+}
+
+priv fn settings_page(screen: Screen, zone_sec: i64) -> Page needs { Tongue } {
+    let note: Vec<Node> = []
+    let is_sending = false
+    for one in screen.waiting {
+        if one is .WriteIn {
+            is_sending = true
+        }
+    }
+    // An older server has no language to change.
+    let has_language = language_of(screen.settings) != ""
+    if has_language {
+        note.push(.Field { label: say("Language of the articles (any you like)", "記事の言語（自由に書けます）"), value: screen.language_began.clone(), entry: .Language })
+    }
+    let rows: Vec<Node> = []
+    // Not beside the field, which would be drawn anew with it at each letter.
+    if has_language && is_sending {
+        rows.push(.Spinner)
+    } else if has_language && new_language(screen) is .Some(_) {
+        rows.push(.Row { of: [.Action { words: say("Use this language", "この言語にする"), label: say("Use this language", "この言語にする"), on: true, press: .WriteIn }] })
+    }
+    let models = if screen.settings is .Some(settings) { settings_rows(settings, screen.looked_at, !is_choosing(screen), zone_sec) } else { not_here(screen.reading) }
+    for one in models {
+        rows.push(one.clone())
+    }
     // Also without an answer: the server may be the wrong one.
-    rows.push(.Row { of: [.Action { words: "接続先を変える", label: "接続先を変える", on: true, press: .Reconnect }] })
-    let header: Node = .Row { of: [button(.Back, "戻る", .Back), column([words("設定", .Title, .Normal, 1)])] }
-    Page { header: move header, search: .None, note: [], rows: move rows, article: .None, footer: [] }
+    rows.push(.Row { of: [.Action { words: say("Change the server", "接続先を変える"), label: say("Change the server", "接続先を変える"), on: true, press: .Reconnect }] })
+    let header: Node = .Row { of: [button(.Back, say("Back", "戻る"), .Back), column([words(say("Settings", "設定"), .Title, .Normal, 1)])] }
+    Page { header: move header, search: .None, note: move note, keeps_keyboard: has_language && !is_sending, rows: move rows, article: .None, footer: [] }
 }
 
 /// Whether a post has every word of the query in it.
@@ -805,7 +865,7 @@ priv fn unfinished(item: contract.Item, state: Vec<Node>) -> Node {
 
 /// A finished post: a tap opens its article, and the button plays it. With `zone_sec` it has its day, and is faded once
 /// heard.
-priv fn item_row(item: contract.Item, now: Option<Now>, zone_sec: Option<i64>) -> Node {
+priv fn item_row(item: contract.Item, now: Option<Now>, zone_sec: Option<i64>) -> Node needs { Tongue } {
     let is_current = now is .Some(playing) && playing.item.id == item.id
     let sounds = now is .Some(playing) && is_current && playing.is_playing
     let facts: Vec<str> = []
@@ -822,7 +882,7 @@ priv fn item_row(item: contract.Item, now: Option<Now>, zone_sec: Option<i64>) -
     let tone: Tone = if is_current { .Primary } else { .Normal }
     let of: Vec<Node> = []
     if has_audio(item) {
-        of.push(.Button { icon, label: "再生", tone: .Primary, large: false, on: true, press: .Play { id: item.id.clone() } })
+        of.push(.Button { icon, label: say("Play", "再生"), tone: .Primary, large: false, on: true, press: .Play { id: item.id.clone() } })
     }
     of.push(column([words(title_of(item), .Title, tone, 2), words(std.text.join(facts, " · "), .Small, .Muted, 1)]))
     .Card {
@@ -837,22 +897,22 @@ pub fn title_of(item: contract.Item) -> str {
     if item.title is .Some(title) { title.clone() } else { item.url.clone() }
 }
 
-priv fn article_page(screen: Screen, item: Option<contract.Item>, now: Option<Now>) -> Page {
-    let back = button(.Back, "戻る", .Back)
+priv fn article_page(screen: Screen, item: Option<contract.Item>, now: Option<Now>) -> Page needs { Tongue } {
+    let back = button(.Back, say("Back", "戻る"), .Back)
     let post = match item {
         .Some(one) if one.status == .Done => one.clone()
         _ =>
-        return Page { header: .Row { of: [move back] }, search: .None, note: [], rows: [words("記事が見つかりません", .Body, .Muted, 0)], article: .None, footer: [] }
+        return Page { header: .Row { of: [move back] }, search: .None, note: [], rows: [words(say("No such article", "記事が見つかりません"), .Body, .Muted, 0)], article: .None, footer: [] }
     }
     let footer = if now is .Some(playing) { large_player(playing) } else { [] }
     let rows: Vec<Node> = if screen.reading is .Here { [] } else { not_here(screen.reading) }
     let is_sharing = is_busy(screen, .Share { id: post.id.clone() })
     let header: Vec<Node> = [move back, column([words(title_of(post), .Title, .Normal, 1)])]
     if has_audio(post) {
-        header.push(button(.Headphones, "聴く", .Play { id: post.id.clone() }))
+        header.push(button(.Headphones, say("Listen", "聴く"), .Play { id: post.id.clone() }))
     }
-    header.push(button(.Browser, "元の投稿", .Source))
-    header.push(.Button { icon: .Share, label: "共有", tone: .Muted, large: false, on: !is_sharing, press: .Share })
+    header.push(button(.Browser, say("Original post", "元の投稿"), .Source))
+    header.push(.Button { icon: .Share, label: say("Share", "共有"), tone: .Muted, large: false, on: !is_sharing, press: .Share })
     Page {
         header: .Row { of: move header }
         search: .None
@@ -863,20 +923,20 @@ priv fn article_page(screen: Screen, item: Option<contract.Item>, now: Option<No
     }
 }
 
-priv fn controls(now: Now, large: bool) -> Vec<Node> {
+priv fn controls(now: Now, large: bool) -> Vec<Node> needs { Tongue } {
     let icon: Icon = if now.is_playing { .Pause } else { .Play }
-    let label = if now.is_playing { "止める" } else { "再生" }
+    let label = if now.is_playing { say("Pause", "止める") } else { say("Play", "再生") }
     let speed = speed_name(now.percent)
     [
-        .Action { words: "${speed}x", label: "速さ ${speed}倍", on: true, press: .Speed }
-        button(.Replay, "15 秒戻る", .Rewind)
+        .Action { words: "${speed}x", label: say("Speed ${speed}x", "速さ ${speed}倍"), on: true, press: .Speed }
+        button(.Replay, say("Back 15 seconds", "15 秒戻る"), .Rewind)
         .Button { icon, label, tone: .Normal, large, on: true, press: .Toggle }
-        .Button { icon: .Next, label: "次へ", tone: .Muted, large: false, on: now.has_next, press: .Next }
+        .Button { icon: .Next, label: say("Next", "次へ"), tone: .Muted, large: false, on: now.has_next, press: .Next }
     ]
 }
 
 /// The player under a list.
-priv fn player_bar(now: Now) -> Node {
+priv fn player_bar(now: Now) -> Node needs { Tongue } {
     let of: Vec<Node> = [
         .Inset { of: [.Column { of: [words(title_of(now.item), .Title, .Normal, 1), .Times], press: .Some(.Read { id: now.item.id.clone() }) }] }
     ]
@@ -887,7 +947,7 @@ priv fn player_bar(now: Now) -> Node {
 }
 
 /// The player under an article.
-priv fn large_player(now: Now) -> Vec<Node> {
+priv fn large_player(now: Now) -> Vec<Node> needs { Tongue } {
     let of: Vec<Node> = [.Inset { of: [.Times] }]
     for node in controls(now, true) {
         of.push(node.clone())

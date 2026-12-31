@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS items (
   finished_at TEXT,
   archived INTEGER,
   share_id TEXT,
-  page_url TEXT
+  page_url TEXT,
+  language TEXT,
+  error_en TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS items_status ON items (status);
 CREATE INDEX IF NOT EXISTS items_picked ON items (picked);
@@ -87,8 +89,20 @@ pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqli
     db.exec("PRAGMA cache_size = -$CACHE_KIB")?
     db.exec("BEGIN IMMEDIATE")?
     db.exec(TABLES)?
+    // For a file made before items had these. The order is that of the table, which `item_at` reads by.
+    for column in ["language", "error_en"] { if !has_column(mut db, column)? { db.exec("ALTER TABLE items ADD COLUMN $column TEXT")? } }
     db.exec("COMMIT")?
     db
+}
+
+priv fn has_column(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = false
+    each_row(mut db, "PRAGMA table_info(items)", []) { st => if text_at(st, 1) == .Some(name.clone()) { found = true }; true } catch {
+        Error.Sqlite(e) => fail e,
+        // Adding the column then says what is wrong, if anything.
+        Error.NotFound | Error.Processing | Error.NotDone | Error.Unreadable | Error.Disk | Error.NoDigits => return false,
+    }
+    found
 }
 
 

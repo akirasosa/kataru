@@ -24,11 +24,11 @@ priv fn turn(app: App, making: Making) -> bool
     log(.Info, "making an article", [("id", item.id.clone()), ("url", item.url.clone())])
     let ended = match (try make(app, making, item)) {
         .Ok(made) => {
-            let done = app.stored() { mut db => try store.complete(mut db, item.id, made.title, .Some(made.seconds)) }?
+            let done = app.stored() { mut db => try store.complete(mut db, item.id, made.title, .Some(made.language.clone()), .Some(made.seconds)) }?
             let _ = app.finished.try_send(())
             done
         },
-        .Err(.Failed { why }) => app.stored() { mut db => try store.fail_item(mut db, item.id, why) }?,
+        .Err(.Failed { why, english }) => app.stored() { mut db => try store.fail_item(mut db, item.id, why, english) }?,
         // Left as it is, for `requeue_interrupted` to put it back in line.
         .Err(.CalledOff) => return true,
     }
